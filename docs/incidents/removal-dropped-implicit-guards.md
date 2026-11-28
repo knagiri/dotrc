@@ -17,7 +17,7 @@
   指定していたので、代替のガードも許容の明示も無いまま落ちた。全 caller が既定値だけを渡す
   ようになった引数も残った
 - 機能を撤去する際、機微な中身を持つ gitignore 済みファイルの ignore 行まで消した。旧手順で
-  作られたファイルが他ホストに残っていれば、untracked として現れ public repo へ commit されうる
+  作られたファイルが他ホストに残っていれば、untracked として現れ public repo へ commit されうる（推定。再現はしていない）
 - `git stash` の保存先を per-worktree ref（`refs/worktree/stash`）で代替する wrapper を作った。
   `refs/stash` が受けている reflog 期限切れの特別扱いが移らず、worktree 削除で ref ごと消える
   ことにも気づかなかった
@@ -37,8 +37,11 @@
 ## 観測
 
 この doc の作成時に、`refs/stash` の特別扱いを使い捨て repo で確かめた（git 2.56.1）。
-2020 年の日付で stash を 2 件作り、同じ commit を指す reflog を `refs/worktree/stash` にも
-作ってから、既定設定で期限切れを流した:
+user・system の git 設定を外し（`GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1`）、
+`GIT_COMMITTER_DATE='2020-01-01 00:00:00 +0000'`・`2020-01-02 ...` を付けて `git stash push` で
+stash を 2 件作った。その reflog（`.git/logs/refs/stash`）を `.git/logs/refs/worktree/stash` に
+コピーして `refs/worktree/stash` 側にも同じ entry を作り（`git update-ref --create-reflog
+refs/worktree/stash <stash の commit>` で ref を作ってから上書き）、既定設定で期限切れを流した:
 
 ```
 $ git stash list | wc -l; git reflog show refs/worktree/stash | wc -l
@@ -52,10 +55,13 @@ $ git stash list | wc -l; git reflog show refs/worktree/stash | wc -l
 
 `refs/stash` の entry は残り、自前 ref の entry は既定の期限（`gc.reflogExpire` 等）で消えた。
 man の `gc.reflogExpireUnreachable` 等の項には `refs/stash` の特別扱いが書かれておらず、
-設定値を読むだけでは分からない。
+設定値を読むだけでは分からない。git のソース（`reflog.c` の
+`reflog_expire_options_set_refname()`）では、パターン別の設定が一致しなければ `refs/stash`
+だけ期限切れの対象外になる（`gc.<pattern>.reflogExpire` 等で明示すれば従う）。
 
 `refs/worktree/*` が worktree ごとに置かれ共有されないことは `git-worktree(1)` の「Refs」節に
-ある。linked worktree に作った ref は、`git worktree remove` で警告無しに消える:
+ある。linked worktree に作った ref は、`git worktree remove` で警告無しに消える。
+`git worktree add ../w2 -b w2` で worktree を作ってから確かめた:
 
 ```
 $ git -C ../w2 update-ref --create-reflog refs/worktree/stash HEAD
