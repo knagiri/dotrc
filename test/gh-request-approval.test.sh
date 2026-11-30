@@ -19,9 +19,9 @@ sandbox_assert
 bindir="$here/../bin"
 fail=0
 
-tmp="$(mktemp -d)"
+tmp="$(mktemp -d)" || { echo 'FAIL: mktemp -d failed'; exit 1; }
 trap 'sandbox_cleanup; rm -rf "$tmp"' EXIT
-tmp="$(cd "$tmp" && pwd -P)"
+tmp="$(cd "$tmp" && pwd -P)" || { echo 'FAIL: cannot resolve tmp'; exit 1; }
 
 sha="$(printf '%040d' 0 | tr 0 a)"
 other_sha="$(printf '%040d' 0 | tr 0 b)"
@@ -68,7 +68,10 @@ case "$1 $2" in
   "api user") emit "{\"login\":\"$(cat "$GRA_STATE/login")\"}" ;;
   "api graphql") pop threads ;;
   "api repos/"*/branches/*) emit "{\"commit\":{\"sha\":\"$(cat "$GRA_STATE/branch_sha")\"}}" ;;
-  "api repos/"*compare/*) jq -c '{files: .}' "$GRA_STATE/files.json" ;;
+  "api repos/"*compare/*)
+    # head_after_compare: the PR's head moves while the compare is being read
+    [ ! -f "$GRA_STATE/head_after_compare" ] || cp "$GRA_STATE/head_after_compare" "$GRA_STATE/head"
+    jq -c '{files: .}' "$GRA_STATE/files.json" ;;
   "pr view")
     case "$*" in
       *headRefOid*) emit "$(jq -cn --arg h "$(cat "$GRA_STATE/head")" '{headRefOid: $h}')" ;;
@@ -103,7 +106,7 @@ reset_state() {
   rm -rf "$state" "$cfg"; mkdir -p "$state" "$conf"
   printf 'approve.yml\n' >"$conf/workflow"
   printf 'docs/\n' >"$conf/paths"
-  printf '%s\n' "{\"nameWithOwner\":\"$nwo\",\"defaultBranchRef\":{\"name\":\"main\"}}" >"$state/repo.json"
+  printf '%s\n' "{\"nameWithOwner\":\"$nwo\",\"defaultBranchRef\":{\"name\":\"main\"},\"url\":\"https://github.com/$nwo\"}" >"$state/repo.json"
   echo example-bot >"$state/login"
   printf '%s\n' '{"author":{"login":"example-bot"},"isCrossRepository":false,"baseRefName":"main","state":"OPEN"}' >"$state/gate1"
   echo "$sha" >"$state/head"
@@ -168,7 +171,7 @@ ck_enabled() {  # --enabled: 0 with both files, 4 without, 3 unusable; never tou
   reset_state; rm "$conf/workflow"; gra "$1" -- --enabled; [ "$rc" -eq 4 ] || return 1
   reset_state; rm -r "$conf"; gra "$1" -- --enabled; [ "$rc" -eq 4 ] || return 1
   local w
-  for w in "" "approve" "a b.yml" "../x.yml" $'a.yml\nb.yml'; do
+  for w in "" "approve" "a b.yml" "../x.yml" "-approve.yml" $'a.yml\nb.yml'; do
     reset_state; printf '%s\n' "$w" >"$conf/workflow"; gra "$1" -- --enabled
     [ "$rc" -eq 3 ] || return 1
   done
@@ -239,13 +242,26 @@ ck_paths() {  # changed files outside the list, or under a fixed refusal -> 4
   gra "$1" -- 42 "$sha"; [ "$rc" -eq 4 ] && ! started || return 1
   reset_state; printf '# nothing yet\n\n' >"$conf/paths"
   gra "$1" -- 42 "$sha"; [ "$rc" -eq 4 ] && ! started || return 1
+  # a '#' after a space is a pattern, not a comment: the refusal comes from the
+  # path check (docs/a.md matches nothing), not from "no patterns"
+  reset_state; printf ' #x\n' >"$conf/paths"
+  gra "$1" -- 42 "$sha"
+  [ "$rc" -eq 4 ] && ! started && grep -q 'not in the path list' "$tmp/err" || return 1
   reset_state; jq -n '[range(100) | {filename: "docs/f\(.).md", status: "added"}]' >"$state/files.json"
   gra "$1" -- 42 "$sha"; [ "$rc" -eq 4 ] && ! started || return 1
   reset_state; files_of docs/a/b/c.md docs/x.md; gra "$1" -- 42 "$sha"; [ "$rc" -eq 0 ]
 }
-ck_head() {  # head is not the SHA -> 5 before the workflow
+ck_head() {  # head is not the SHA -> 5 before the workflow; no 40-hex head -> 1
   reset_state; echo "$other_sha" >"$state/head"; gra "$1" -- 42 "$sha"
-  [ "$rc" -eq 5 ] && ! started
+  [ "$rc" -eq 5 ] && ! started || return 1
+  # the head moves while the compare is read: it is read again after the paths
+  reset_state; echo "$other_sha" >"$state/head_after_compare"; gra "$1" -- 42 "$sha"
+  [ "$rc" -eq 5 ] && called 'api repos/.*/compare/' && ! started || return 1
+  local h
+  for h in "" "main" "${sha:0:39}"; do
+    reset_state; printf '%s\n' "$h" >"$state/head"; gra "$1" -- 42 "$sha"
+    [ "$rc" -eq 1 ] && ! started || return 1
+  done
 }
 ck_workflow_fail() {  # a failed workflow start -> 6
   reset_state; echo 1 >"$state/workflow_rc"; gra "$1" -- 42 "$sha"
@@ -277,9 +293,42 @@ ck_login() {  # no token login and a deleted PR author must not match each other
 }
 ck_repoview() {  # an unusable repo view -> 1 before anything else
   local j
-  for j in "{\"nameWithOwner\":\"example-org/..\",\"defaultBranchRef\":{\"name\":\"main\"}}" \
-           "{\"nameWithOwner\":\"$nwo\",\"defaultBranchRef\":null}"; do
+  for j in "{\"nameWithOwner\":\"example-org/..\",\"defaultBranchRef\":{\"name\":\"main\"},\"url\":\"https://github.com/example-org/..\"}" \
+           "{\"nameWithOwner\":\"$nwo\",\"defaultBranchRef\":null,\"url\":\"https://github.com/$nwo\"}"; do
     reset_state; printf '%s\n' "$j" >"$state/repo.json"; gra "$1" -- 42 "$sha"
+    [ "$rc" -eq 1 ] && ! started || return 1
+  done
+}
+ck_repohost() {  # a repo not on github.com -> 1 before the settings are looked up
+  local u
+  for u in "https://ghe.example.invalid/$nwo" "ghe.example.invalid/$nwo" ""; do
+    reset_state
+    jq -c --arg u "$u" '.url = $u' "$state/repo.json" >"$state/r" && mv "$state/r" "$state/repo.json"
+    gra "$1" -- 42 "$sha"
+    [ "$rc" -eq 1 ] && ! started && [ "$(grep -vc '^repo view' "$tmp/log")" -eq 0 ] || return 1
+    # not even --enabled, and not behind a missing settings dir (4)
+    rm -r "$conf"; gra "$1" -- --enabled; [ "$rc" -eq 1 ] || return 1
+  done
+  reset_state; jq -c '.url = "https://ghe.example.invalid/x"' "$state/repo.json" >"$state/r" \
+    && mv "$state/r" "$state/repo.json"; gra "$1" -- 42 "$sha"
+  grep -q 'ghe.example.invalid is not github.com' "$tmp/err"
+}
+ck_defaultbranch() {  # a default branch name outside the narrow form -> 1, no URL built from it
+  local b
+  for b in 'release#1' 'a..b' '-x' 'a b'; do
+    reset_state
+    jq -c --arg b "$b" '.defaultBranchRef.name = $b' "$state/repo.json" >"$state/r" && mv "$state/r" "$state/repo.json"
+    pr_set ".baseRefName = \"$b\""
+    gra "$1" -- 42 "$sha"
+    [ "$rc" -eq 1 ] && ! called 'api repos/' && ! started || return 1
+  done
+}
+ck_compare_shape() {  # a compare entry without a name (or a rename without the old one) -> 1
+  local f
+  for f in '[{"status":"modified"}]' '[{"filename":"","status":"modified"}]' '[{"filename":7,"status":"modified"}]' \
+           '[{"filename":"docs/a.md","status":"renamed"}]' '[{"filename":"docs/a.md","status":"copied","previous_filename":""}]' \
+           '[{"filename":"docs/a.md","status":"modified"},null]'; do
+    reset_state; printf '%s\n' "$f" >"$state/files.json"; gra "$1" -- 42 "$sha"
     [ "$rc" -eq 1 ] && ! started || return 1
   done
 }
@@ -288,12 +337,21 @@ ck_pr_short() {  # a pr view output without a state line is unexpected output ->
   gra "$1" -- 42 "$sha"
   [ "$rc" -eq 1 ] && ! started
 }
-ck_graphql_null() {  # a null pullRequest is no review state -> 1, no workflow
-  reset_state; printf '%s\n' '{"data":{"repository":{"pullRequest":null}}}' >"$state/threads"
-  gra "$1" -- 42 "$sha"
-  [ "$rc" -eq 1 ] && ! started
+ck_graphql_null() {  # a null pullRequest or a malformed connection is no review state -> 1, no workflow
+  local t
+  for t in '{"data":{"repository":{"pullRequest":null}}}' \
+           "$(jq -c 'del(.data.repository.pullRequest.reviewThreads.pageInfo.hasNextPage)' <<<"$no_threads")" \
+           "$(jq -c 'del(.data.repository.pullRequest.latestOpinionatedReviews.pageInfo.hasNextPage)' <<<"$no_threads")" \
+           "$(jq -c '.data.repository.pullRequest.latestOpinionatedReviews.nodes = [null]' <<<"$no_threads")" \
+           "$(jq -c '.data.repository.pullRequest.latestOpinionatedReviews.nodes = [{author:{__typename:"User"}}]' <<<"$no_threads")" \
+           "$(jq -c '.data.repository.pullRequest.reviewThreads.nodes = [null]' <<<"$no_threads")" \
+           "$(jq -c '.data.repository.pullRequest.reviewThreads.nodes = [{comments:{nodes:[]}}]' <<<"$no_threads")" \
+           "$(jq -c '.data.repository.pullRequest.reviewThreads.nodes = null' <<<"$no_threads")"; do
+    reset_state; printf '%s\n' "$t" >"$state/threads"; gra "$1" -- 42 "$sha"
+    [ "$rc" -eq 1 ] && ! started || return 1
+  done
 }
-checks="ck_mainroot ck_args ck_enabled ck_notenabled ck_pr_gate ck_human ck_paths ck_head ck_workflow_fail ck_stops ck_calls ck_compare_pin ck_login ck_repoview ck_graphql_null ck_pr_short"
+checks="ck_mainroot ck_args ck_enabled ck_notenabled ck_pr_gate ck_human ck_paths ck_head ck_workflow_fail ck_stops ck_calls ck_compare_pin ck_login ck_repoview ck_graphql_null ck_pr_short ck_repohost ck_defaultbranch ck_compare_shape"
 for c in $checks; do
   if "$c" "$bindir/lib"; then echo "ok: $c"
   else echo "FAIL: $c rc=$rc log=$(cat "$tmp/log") err=$(cat "$tmp/err")"; fail=1; fi
@@ -322,7 +380,8 @@ expect_broken() {  # expect_broken <name> <sed> <check>
 expect_broken reporoot 's|root="$(gh_mise_main_root)"|root="$(gh_mise_repo_root)"|' ck_mainroot
 expect_broken noargsha 's|\[\[ "\$sha" =~ ^\[0-9a-f\]{40}\$ \]\] \|\||true \|\||' ck_args
 expect_broken noenabledexit '/echo "\$gra_me: \$nwo is enabled/{n;s|exit 0|:|}' ck_enabled
-expect_broken nowfcheck 's|\[\[ "\$workflow" =~ ^\[A-Za-z0-9_.-\]+\\.ya?ml\$ \]\]|true|' ck_enabled
+expect_broken nowfcheck 's|\[\[ "\$workflow" =~ ^\[A-Za-z0-9_\]\[A-Za-z0-9_.-\]\*\\.ya?ml\$ \]\]|true|' ck_enabled
+expect_broken wfdashfirst 's|\[A-Za-z0-9_\]\[A-Za-z0-9_.-\]\*\\.ya?ml|[A-Za-z0-9_.-]+\\.ya?ml|' ck_enabled
 expect_broken nobothfiles 's|\[ -e "\$workflow" \] && \[ -e "\$paths_file" \]|true|' ck_notenabled
 expect_broken noshort 's|^  \[ -n "\$state" \] \|\| gra_die 1 "unexpected gh pr view output for #\$pr"$|  true|' ck_pr_short
 expect_broken nostate 's|\[ "\$state" = OPEN \] \|\| gra_die 4 "#\$pr is|true \|\| gra_die 4 "#$pr is|' ck_pr_gate
@@ -356,11 +415,20 @@ expect_broken nobasehex 's|\[\[ "\$base_sha" =~ ^\[0-9a-f\]{40}\$ \]\] \|\||true
 expect_broken norinpr 's|gh_mise pr view "\$pr" -R "\$nwo" --json headRefOid|gh_mise pr view "$pr" --json headRefOid|' ck_calls
 # A logic that goes on after the workflow start (merging, or polling reviews)
 # must break ck_stops; the stub accepts the merge, so only the log can show it.
-expect_broken mergesafter '/echo "\$gra_me: started \$workflow for/a\  gh_mise pr merge "$pr" -R "$nwo" --auto --merge --match-head-commit "$sha"' ck_stops
-expect_broken pollsafter '/echo "\$gra_me: started \$workflow for/a\  gh_mise api "repos/$nwo/pulls/$pr/reviews" || true' ck_stops
+expect_broken mergesafter '/echo "\$gra_me: dispatched \$workflow for/a\  gh_mise pr merge "$pr" -R "$nwo" --auto --merge --match-head-commit "$sha"' ck_stops
+expect_broken pollsafter '/echo "\$gra_me: dispatched \$workflow for/a\  gh_mise api "repos/$nwo/pulls/$pr/reviews" || true' ck_stops
 expect_broken nologin 's|\[ -n "\$me_login" \] \|\| gra_die 1|true \|\| gra_die 1|' ck_login
 expect_broken nodotdot 's,|\*/\.\./\*) gra_die,|*/.nothing/*) gra_die,' ck_repoview
-expect_broken nodefaultbranch 's|\[ -n "\$default_branch" \] \|\| gra_die 1|true \|\| gra_die 1|' ck_repoview
+expect_broken nohost 's|\[ "\$host" = github.com \]|true|' ck_repohost
+expect_broken nobranchname 's|\|\| gra_die 1 "unexpected default branch name|\|\| true "unexpected default branch name|' ck_defaultbranch
+expect_broken nofilecheck 's#else error("bad file entry") end#else .files | length end#' ck_compare_shape
+expect_broken noshapecheck 's#error("unexpected review state shape")#"0 0"#' ck_graphql_null
+# the head is read before the paths and not again: the move during the compare goes unseen
+expect_broken headbeforepaths '/^  head="\$(gh_mise pr view/,/gra_die 5/d;/^  gra_check_paths "\$nwo"/i\  head="$(gh_mise pr view "$pr" -R "$nwo" --json headRefOid --jq .headRefOid)"; [ "$head" = "$sha" ] || gra_die 5 moved' ck_head
+expect_broken noheadhex 's|\[\[ "\$head" =~ ^\[0-9a-f\]{40}\$ \]\]|true|' ck_head
+expect_broken hashcomment 's,\^(\[\[:space:\]\]\*|#\.\*)\$,^[[:space:]]*(#.*)?$,' ck_paths
+# an empty default branch is stopped twice (not empty, then the name form): both go
+expect_broken nodefaultbranch 's|\[ -n "\$default_branch" \] \|\| gra_die 1|true \|\| gra_die 1|;s|\|\| gra_die 1 "unexpected default branch name|\|\| true "unexpected default branch name|' ck_repoview
 
 # --- token resolution with the real mise --------------------------------------
 # The logic resolves the token at the main checkout: its mise.gh.local.toml PAT
@@ -378,7 +446,7 @@ else
 #!/usr/bin/env bash
 printf 'ran:%s\n' "${GH_TOKEN:-}" >"$GRA_TOKEN_FILE"
 case "$1 $2" in
-  "repo view") printf 'example-org/example-repo\nmain\n' ;;
+  "repo view") printf 'example-org/example-repo\nmain\nhttps://github.com/example-org/example-repo\n' ;;
   *) echo "gh stub: unexpected call: $*" >&2; exit 99 ;;
 esac
 STUB
@@ -431,17 +499,20 @@ ck_entry_help() {  # -h names the settings under getent's HOME, not $HOME or XDG
 }
 ck_entry_path() {  # the logic runs the system git, not the caller's PATH; GIT_DIR does not select a repo
   entry "$1" --enabled
-  [ "$rc" -eq 1 ] && grep -q 'is not in a git working tree' "$tmp/err" && [ ! -s "$tmp/leak.log" ]
+  [ "$rc" -eq 1 ] && grep -q 'cannot resolve the main working tree' "$tmp/err" && [ ! -s "$tmp/leak.log" ]
 }
-ck_entry_forged() {  # a forged marker with a dirty environment is refused before anything runs
-  entry "$1" -h; local clean_rc=$rc
+ck_entry_forged() {  # a forged marker with any other exported variable is refused before anything runs
   : >"$tmp/leak.log"; rc=0
-  (cd "$tmp/nogit" && env DOTRC_GH_REQUEST_APPROVAL_CLEAN=1 HOME="$tmp/fakehome" PATH="$leak:$PATH" \
-    "$1/gh-request-approval" -h) >/dev/null 2>"$tmp/err" || rc=$?
-  [ "$clean_rc" -eq 0 ] && [ "$rc" -eq 1 ] && grep -q 'despite DOTRC_GH_REQUEST_APPROVAL_CLEAN' "$tmp/err"
+  (cd "$tmp/nogit" && env -i DOTRC_GH_REQUEST_APPROVAL_CLEAN=1 HOME="$real_home" PATH="$real_home/.local/bin:/usr/local/bin:/usr/bin:/bin" \
+    EXTRA=1 "$1/gh-request-approval" -h) >/dev/null 2>"$tmp/err" || rc=$?
+  [ "$rc" -eq 1 ] && grep -q 'EXTRA is set despite DOTRC_GH_REQUEST_APPROVAL_CLEAN' "$tmp/err"
+}
+ck_entry_args() {  # every argument reaches the logic through the re-exec: -h with an extra one is a usage error
+  entry "$1" -h extra
+  [ "$rc" -eq 1 ] && grep -q '^usage:' "$tmp/err"
 }
 ck_entry_bashhooks() {  # an exported function (even with a forged marker) and BASH_ENV never run in either bash
-  local fixed="$real_home/.local/bin:$real_home/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin"
+  local fixed="$real_home/.local/bin:/usr/local/bin:/usr/bin:/bin"
   : >"$tmp/leak.log"; rc=0
   (cd "$tmp/nogit" && env -i DOTRC_GH_REQUEST_APPROVAL_CLEAN=1 HOME="$real_home" PATH="$fixed" \
     "BASH_FUNC_dirname%%=() { echo LEAKED dirname >>\"$tmp/leak.log\"; }" \
@@ -452,7 +523,7 @@ ck_entry_bashhooks() {  # an exported function (even with a forged marker) and B
   (cd "$tmp/nogit" && env BASH_ENV="$tmp/bashenv" "$1/gh-request-approval" -h) >/dev/null 2>"$tmp/err" || rc=$?
   [ "$rc" -eq 0 ] && [ ! -s "$tmp/leak.log" ]
 }
-for c in ck_entry_help ck_entry_path ck_entry_forged ck_entry_bashhooks; do
+for c in ck_entry_help ck_entry_path ck_entry_forged ck_entry_args ck_entry_bashhooks; do
   if "$c" "$bindir"; then echo "ok: $c"
   else echo "FAIL: $c rc=$rc err=$(cat "$tmp/err") leak=$(cat "$tmp/leak.log" 2>/dev/null)"; fail=1; fi
 done
@@ -481,9 +552,14 @@ entry_mutant noenvi 's|exec /usr/bin/env -i |exec /usr/bin/env |'; d="$tmp/emuta
 if ! ck_entry_help "$d"; then
   echo "ok: entry mutant 'noenvi' is refused by the dirty-environment check (ck_entry_help is discriminating)"
 else echo "FAIL: entry mutant 'noenvi' still passed ck_entry_help"; fail=1; fi
-entry_mutant nodirtycheck 's|\*) echo "gh-request-approval: \$v is set despite|*) : "|'; d="$tmp/emutant-nodirtycheck"
+# the whole `*)` arm of the case goes, so the loop accepts every variable
+entry_mutant nodirtycheck 's|^    \*) echo "gh-request-approval: \$v is set despite.*|    *) ;;|'; d="$tmp/emutant-nodirtycheck"
 if ! ck_entry_forged "$d"; then
   echo "ok: entry mutant 'nodirtycheck' runs with a forged marker (ck_entry_forged is discriminating)"
 else echo "FAIL: entry mutant 'nodirtycheck' still refused the forged marker"; fail=1; fi
+entry_mutant noargfwd 's|"\$self" "\$@"|"$self" "$1"|'; d="$tmp/emutant-noargfwd"
+if ! ck_entry_args "$d"; then
+  echo "ok: entry mutant 'noargfwd' drops the arguments after the first (ck_entry_args is discriminating)"
+else echo "FAIL: entry mutant 'noargfwd' still passed ck_entry_args"; fail=1; fi
 
 exit "$fail"

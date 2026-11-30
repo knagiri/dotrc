@@ -17,9 +17,9 @@ set -euo pipefail
 # Environment: the caller's environment takes no part. The script first
 # re-executes itself under `env -i` with only
 #   HOME  the login's home directory from `getent passwd <uid>`
-#   PATH  $HOME/.local/bin:$HOME/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin
-#         ($HOME/.local/bin is where mise is installed, the shims carry any
-#         mise-managed gh/jq/git, the rest are the system locations)
+#   PATH  $HOME/.local/bin:/usr/local/bin:/usr/bin:/bin
+#         ($HOME/.local/bin is where mise is installed; git and jq are the
+#         system ones, and gh is resolved by `mise exec`, not through PATH)
 # and a marker that it has done so. XDG_CONFIG_HOME, a PATH prefix, GH_*,
 # GIT_*, MISE_*, ... are therefore all without effect. getent, id, readlink
 # and env are called by absolute path. The shebang is `/bin/bash -p` (not
@@ -35,8 +35,10 @@ set -euo pipefail
 # the main checkout, its ancestor directories and the global one, never a linked
 # worktree's own. The token is
 # the main checkout's mise.gh.local.toml if it has one, otherwise hosts.yml.
-# The repo is resolved once (`gh repo view`) and pinned with -R on every later
-# call.
+# The repo is resolved once (`gh repo view`) and then fixed on every later call:
+# `pr view` and `workflow run` with -R, REST by the repo in the endpoint path,
+# GraphQL by the owner/name variables; `api user` takes no repo. Only github.com
+# repos are supported (a repo on another host is refused, exit 1).
 #
 # Settings (outside every checkout; neither this script nor an agent writes
 # them): $HOME/.config/dotrc/bot-approve/<OWNER>/<NAME>/, with OWNER/NAME
@@ -73,13 +75,15 @@ set -euo pipefail
 #      case-insensitive), whatever `paths` says
 #   4. the PR head is <SHA>
 # Then: `gh workflow run <workflow> -R <nwo> --ref refs/heads/<default> -f pr=<PR>
-# -f head_sha=<SHA>`, and exit 0 once gh reports the run as started.
+# -f head_sha=<SHA>`, and exit 0 once gh accepts the dispatch (the registration
+# of the run is not checked).
 #
-# Exit codes (the reason is printed to stderr in one line):
-#   0  the approve workflow was started (--enabled: the repo is enabled)
-#   1  bad arguments, not in a git working tree (a submodule, a bare repo or a
-#      separate git dir included), an unexpected gh or git failure or output, a
-#      dirty environment despite the marker
+# Exit codes (the reason is printed to stderr):
+#   0  the approve workflow was dispatched (--enabled: the repo is enabled)
+#   1  bad arguments, the main working tree cannot be resolved (not a checkout, a
+#      submodule, a bare repo or a separate git dir, or git failed), a repo not on
+#      github.com, an unexpected gh or git failure or output, a dirty environment
+#      despite the marker
 #   3  the settings are unusable (unreadable, not one workflow file name)
 #   4  a gate refused, including a repo that is not enabled or a `paths` that
 #      allows nothing
@@ -99,7 +103,7 @@ pw="$(/usr/bin/getent passwd "$(/usr/bin/id -u)")" \
 IFS=: read -r _ _ _ _ _ home _ <<<"$pw"
 [ -n "$home" ] && [ "${home:0:1}" = / ] \
   || { echo "gh-request-approval: no home directory in the passwd entry" >&2; exit 1; }
-fixed_path="$home/.local/bin:$home/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin"
+fixed_path="$home/.local/bin:/usr/local/bin:/usr/bin:/bin"
 self="$(/usr/bin/readlink -f "${BASH_SOURCE[0]}")"
 
 if [ "${!marker:-}" != 1 ]; then

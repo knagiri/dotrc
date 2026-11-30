@@ -143,13 +143,13 @@ approve を待たず、merge にも auto-merge の有効化にも触れない（
 張り、merge の成否は branch protection と auto-merge が決める。
 
 `gh-request-approval <PR> <SHA>` は env を空にして自分を re-exec し、main working tree 基準の `gh_mise` で
-repo を解決して `-R` に固定する。PR のゲート（OPEN・author が token の本人・fork でない・base が
+repo を解決して以降の呼び出しに固定する（github.com の repo だけ）。PR のゲート（OPEN・author が token の本人・fork でない・base が
 default branch・人間の未解決 thread と author を問わない CHANGES_REQUESTED が無い・変更パスが設定の
 許可リストに収まり、常に拒否するパスに触れない）と head の一致を確かめてから
 `gh workflow run <workflow> -R <nwo> --ref refs/heads/<default> -f pr=<PR> -f head_sha=<SHA>` を撃って
 終わる。常に拒否するパスは root の `.github/`・`.codex/`・`.githooks/`・`.mcp.json`、深さを問わず
 パスの 1 要素として現れる `.claude/`・`.agents/`、root と `docs/` の CODEOWNERS、`:` 始まりのパスで、
-rename 元も含めて見る。終了コードは 0 起動した・1 引数や gh の想定外・3 設定不備・4 ゲート拒否・
+rename 元も含めて見る。終了コードは 0 dispatch した・1 引数や gh の想定外・3 設定不備・4 ゲート拒否・
 5 head 不一致・6 起動失敗。
 
 `--enabled` は `gh repo view` で repo を解決し、設定の 2 ファイルがあることとワークフロー名の形を
