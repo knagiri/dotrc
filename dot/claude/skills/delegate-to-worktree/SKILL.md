@@ -98,7 +98,7 @@ allowed-tools: Bash(claude-worktree *), Bash(claude-stop-bg *), Bash(git worktre
    `status/triage` の issue は HOW が未確定でありうるので委譲しない（上の「WHAT と HOW が固まって
    いるか確認」を label で表現したもの）。`triage → ready` の遷移は人間が行う。
 
-   - `gh issue view -R <repo> <N> --json title,body`（`<repo>` は `gh-issue-file --repo`）の body をそのまま手順 2 の `## やること（WHAT）` /
+   - `gh-issue-read view <N> --json title,body` の body をそのまま手順 2 の `## やること（WHAT）` /
      `## 設計（HOW）` として畳む。issue template の `## やること（WHAT）` / `## 設計（HOW）` は手順 2 の雛形と
      一致させてあるので加工は要らない。issue template に `## 禁止事項` は無いので、該当する
      破壊的操作があれば委譲元が書き足す。

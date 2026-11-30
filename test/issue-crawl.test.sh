@@ -39,13 +39,6 @@ case "$1 ${2:-}" in
   "issue list")
     # Every issue read must name the issue repo; anything else is a bug.
     [ "$(after -R "$@")" = "$ISSUE_REPO" ] || { echo "gh stub: issue list without -R $ISSUE_REPO: $*" >&2; exit 1; }
-    # The cluster probe (--limit 1) stands in for the claude -p session's own
-    # read: it must run with the session's token, never the PAT (MISE_ENV=gh).
-    if [ "$(after --limit "$@")" = 1 ]; then
-      [ -z "${MISE_ENV:-}" ] || { echo "gh stub: probe read under MISE_ENV=$MISE_ENV" >&2; exit 1; }
-      [ -z "${GH_FAIL_PROBE:-}" ] || { echo "gh stub: forced probe failure" >&2; exit 1; }
-      echo '[]'; exit 0
-    fi
     if [ "$(after --label "$@")" = group ]; then cat "$groups_file"
     elif [ "$(after --label "$@")" = kind/task ]; then
       # Only started tasks are read: closing one that was never started is wrong.
@@ -81,7 +74,6 @@ STUB
 cat >"$stubdir/claude" <<'STUB'
 #!/usr/bin/env bash
 printf 'claude' >>"$CALLS"; printf ' [%s]' "$@" >>"$CALLS"; echo >>"$CALLS"
-printf 'claude-env GH_REPO=%s\n' "${GH_REPO:-}" >>"$CALLS"
 : >"$FIX/claude_ran"
 cat >"$CLAUDE_STDIN"
 STUB
@@ -304,16 +296,15 @@ if ! grep '^claude-worktree ' "$calls" | grep -q "$secret"; then
   echo "ok: the delegation prompt carries no observation body"
 else echo "FAIL: observation body leaked into the delegation prompt"; fail=1; fi
 
-# Clustering. The prompt is fixed; only the issue repo, the window start and a
-# work dir are appended.
+# Clustering. The prompt is fixed; only the window start and a work dir are
+# appended.
 wd="$(tail -n1 "$tmp/stdin" | sed -n 's/^work dir: //p')"
-if grep -qF "claude [-p] [--model] [sonnet] [--allowedTools] [Bash(gh-issue-group create *),Bash(gh-issue-group attach *),Bash(gh-issue-group detach *),Bash(gh-issue-group set-body *),Bash(gh-issue-group close *),Bash(gh issue view -R example-owner/example-issues *),Bash(gh issue list -R example-owner/example-issues *),Edit(/$wd/**)]" "$calls" \
-  && called "claude-env GH_REPO=example-owner/example-issues" \
+if grep -qF "claude [-p] [--model] [sonnet] [--allowedTools] [Bash(gh-issue-group create *),Bash(gh-issue-group attach *),Bash(gh-issue-group detach *),Bash(gh-issue-group set-body *),Bash(gh-issue-group close *),Bash(gh-issue-read view *),Bash(gh-issue-read list *),Edit(/$wd/**)]" "$calls" \
   && [ -n "$wd" ] \
   && { cat "$here/../dot/claude/crawler/cluster-prompt.md"
-       printf '\nissue repo: example-owner/example-issues\nsince: 2026-05-31\nwork dir: %s\n' "$wd"; } | cmp -s - "$tmp/stdin" \
+       printf '\nsince: 2026-05-31\nwork dir: %s\n' "$wd"; } | cmp -s - "$tmp/stdin" \
   && ! grep -q "$secret" "$tmp/stdin"; then
-  echo "ok: unparented observations start claude -p with the fixed prompt, the issue repo, the window and the fixed tools"
+  echo "ok: unparented observations start claude -p with the fixed prompt, the window and the fixed tools"
 else echo "FAIL: cluster invocation calls=$(cat "$calls")"; fail=1; fi
 if grep -q '^mise .*-- claude ' "$calls"; then
   echo "ok: claude -p runs through mise in the repo"
@@ -356,7 +347,8 @@ if ! called "gh-issue-group reopen 8" && called "gh-issue-group close 81"; then
 else echo "FAIL: leftover-threshold mutant calls=$(cat "$calls")"; fail=1; fi
 
 # The session's tools: nothing in the allowlist matches close-task, reopen or
-# mark, and every subcommand the cluster prompt uses is matched.
+# mark, or a bare gh read, and every subcommand the cluster prompt uses is
+# matched.
 allowed_matches() {  # allowed_matches <command>: 0 iff a pattern of the last claude -p call matches it
   local tools pat
   tools="$(grep '^claude \[' "$calls" | sed -n 's/.*\[--allowedTools\] \[\(.*\)\]$/\1/p')"
@@ -365,23 +357,26 @@ allowed_matches() {  # allowed_matches <command>: 0 iff a pattern of the last cl
     pat="${pat#Bash(}"; pat="${pat%)}"
     # shellcheck disable=SC2053  # the pattern is meant as a glob
     [[ "$1" == $pat ]] && return 0
-  done < <(tr ',' '\n' <<<"$tools" | grep '^Bash(gh-issue-group')
+  done < <(tr ',' '\n' <<<"$tools" | grep '^Bash(')
   return 1
 }
 tools_ok() {
   local c bad=0
-  for c in "gh-issue-group close-task 5" "gh-issue-group reopen 5" "gh-issue-group mark 5 clear"; do
+  for c in "gh-issue-group close-task 5" "gh-issue-group reopen 5" "gh-issue-group mark 5 clear" \
+      "gh issue view 5 --json body" "gh issue list --label group"; do
     ! allowed_matches "$c" || bad=1
   done
   for c in "gh-issue-group create --title t --body-file f" "gh-issue-group attach 5 6" \
-      "gh-issue-group detach 6" "gh-issue-group set-body 5 f" "gh-issue-group close 5 --not-planned"; do
+      "gh-issue-group detach 6" "gh-issue-group set-body 5 f" "gh-issue-group close 5 --not-planned" \
+      "gh-issue-read view 5 --json number,title,body,parent,subIssues" \
+      "gh-issue-read list --label group --state all --limit 200 --json number"; do
     allowed_matches "$c" || bad=1
   done
   return "$bad"
 }
 run
 if tools_ok; then
-  echo "ok: the clustering session may create, attach, detach, set-body and close, but not close-task, reopen or mark"
+  echo "ok: the clustering session may create, attach, detach, set-body, close and read via gh-issue-read, but not close-task, reopen, mark or read with a bare gh"
 else echo "FAIL: cluster tools calls=$(cat "$calls")"; fail=1; fi
 mk_mroot tools
 sed 's|Bash(gh-issue-group create \*),Bash(gh-issue-group attach \*),Bash(gh-issue-group detach \*),Bash(gh-issue-group set-body \*),Bash(gh-issue-group close \*)|Bash(gh-issue-group *)|' \
@@ -393,42 +388,16 @@ run_script "$mroot/bin/issue-crawl"
 if ! tools_ok; then
   echo "ok: a blanket gh-issue-group pattern would let the session close tasks (the case above is discriminating)"
 else echo "FAIL: broad-tools mutant still passed calls=$(cat "$calls")"; fail=1; fi
-
-# The session's own gh is probed before it starts: a read that fails with the
-# session's token skips clustering, with an error and exit 2, but the rest of
-# the pass runs.
-if called "gh issue list -R example-owner/example-issues --limit 1" && grep -q '^claude \[' "$calls"; then
-  echo "ok: the session's token is probed with a one-issue read before claude -p starts"
-else echo "FAIL: cluster probe missing calls=$(cat "$calls")"; fail=1; fi
-GH_FAIL_PROBE=1 run
-if [ "$rc" -eq 2 ] && ! grep -q '^claude ' "$calls" && grep -q "cannot read example-owner/example-issues" "$tmp/err" \
-  && called "gh-issue-group close 100 --not-planned"; then
-  echo "ok: a token that cannot read the issue repo skips clustering with an error; the rest of the pass runs"
-else echo "FAIL: probe failure rc=$rc calls=$(cat "$calls") err=$(cat "$tmp/err")"; fail=1; fi
-GH_FAIL_PROBE=1 run --dry-run
-if [ "$rc" -eq 0 ] && ! called "gh issue list -R example-owner/example-issues --limit 1"; then
-  echo "ok: --dry-run does not probe"
-else echo "FAIL: dry-run probe rc=$rc calls=$(cat "$calls")"; fail=1; fi
-# Discrimination: no probe at all; and a probe through gh_mise (the PAT), which
-# the stub refuses, so clustering would be skipped on a token the session lacks.
-mk_mroot probe
-sed 's|^\( *\)if ! GH_REPO=.*cluster-probe@dotrc$|\1if false; then|' "$crawl" >"$mroot/bin/issue-crawl"; chmod +x "$mroot/bin/issue-crawl"
+mk_mroot bare-read
+sed 's|Bash(gh-issue-read view \*),Bash(gh-issue-read list \*)|Bash(gh issue view *),Bash(gh issue list *)|' \
+  "$crawl" >"$mroot/bin/issue-crawl"; chmod +x "$mroot/bin/issue-crawl"
 if cmp -s "$crawl" "$mroot/bin/issue-crawl"; then
-  echo "FAIL: the no-probe mutant is identical; the check below is a no-op"; fail=1
-fi
-GH_FAIL_PROBE=1 run_script "$mroot/bin/issue-crawl"
-if grep -q '^claude ' "$calls"; then
-  echo "ok: without the probe clustering starts on a token that cannot read (the probe case is discriminating)"
-else echo "FAIL: no-probe mutant calls=$(cat "$calls")"; fail=1; fi
-mk_mroot probe-pat
-sed 's|if ! GH_REPO="\$ISSUE_REPO" in_repo gh issue list|if ! gh_mise issue list|' "$crawl" >"$mroot/bin/issue-crawl"; chmod +x "$mroot/bin/issue-crawl"
-if cmp -s "$crawl" "$mroot/bin/issue-crawl"; then
-  echo "FAIL: the probe-through-PAT mutant is identical; the check below is a no-op"; fail=1
+  echo "FAIL: the bare-read mutant is identical; the check below is a no-op"; fail=1
 fi
 run_script "$mroot/bin/issue-crawl"
-if ! grep -q '^claude ' "$calls" && grep -q 'probe read under MISE_ENV=gh' "$tmp/err"; then
-  echo "ok: a probe that used the PAT would not test the session's token (the stub refuses it)"
-else echo "FAIL: probe-through-PAT mutant calls=$(cat "$calls") err=$(cat "$tmp/err")"; fail=1; fi
+if ! tools_ok; then
+  echo "ok: bare gh read patterns are caught (the read half of the case above is discriminating)"
+else echo "FAIL: bare-read mutant still passed calls=$(cat "$calls")"; fail=1; fi
 
 # A rejected group's observations that cannot be read (jq fails) are an error,
 # not "nothing new": exit 2, and the group is left alone.

@@ -14,7 +14,9 @@ gh-issue-file --repo
 
 生の `gh issue create` は使わない。本文の骨格検証・固定 label・session marker を担うのがラッパーだけで、
 迂回すると crawler の選別と件数集計が黙って狂うため。issue は private な issue repo に入る。閲覧は
-`gh issue view` / `gh issue list` に `-R <repo>` を付ける（repo は `--repo` が返す。直書きしない）。
+`gh-issue-read view <N> [flags]` / `gh-issue-read list [flags]` で行う（`gh issue view|list` の flag を
+素通しし、repo は issue repo に固定される）。素の `gh issue view -R <repo>` は使わない。issue repo へ
+届くのは書き込み用の token だけで、素の `gh` が使う token では読めないことがあるため。
 
 既存グループに付けたいときは `--list-groups` を見て、根本原因が合えば `--parent <N>`。迷えば付けない
 （日次の振り分けが直す）。その場で直した指摘は `--resolved-by <PR-URL>`（close 済みで入り、件数に数える）。

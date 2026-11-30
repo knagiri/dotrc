@@ -17,7 +17,7 @@ GitHub CLI (`gh`) を使うときの方針。permission rule との整合性の�
 | PR を作る | `gh-pr-create [flags]`（`gh pr create` にフラグを素通しし、書き込み用 token を載せる）。作法は `my-create-pr` skill |
 | PR 本文を置き換える | `gh-pr-edit-body <N> <body-file>`（追記は `gh pr view <N> --json body` で現本文を取って編集したファイルを渡す）。素の `gh pr edit` は使わない |
 | PR にコメント・review を投げる | `gh pr comment` / `gh pr review`（§3 のとおり明示指示があるときだけ） |
-| Issue 操作 | 起票・label 遷移は [issue-workflow.md](./issue-workflow.md) のラッパー。閲覧は `gh issue view` / `gh issue list` に `-R <repo>`（repo は `gh-issue-file --repo`） |
+| Issue 操作 | 起票・label 遷移は [issue-workflow.md](./issue-workflow.md) のラッパー。issue repo の閲覧は `gh-issue-read view <N>` / `gh-issue-read list`（他 repo の閲覧は素の `gh issue view` / `gh issue list`） |
 | Run・Repo 情報を見る | `gh run view *` / `gh repo view *` |
 
 `gh pr checks` は使わない。内部で読む statusCheckRollup を fine-grained PAT では読めず必ず失敗する。

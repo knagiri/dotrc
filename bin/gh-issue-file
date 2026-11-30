@@ -34,7 +34,7 @@ set -euo pipefail
 # pointing at the PR that already fixed it.
 # --list-groups prints the open groups as `#N<TAB>title`, one per line, to
 # choose --parent from.
-# --repo prints the issue repo as OWNER/NAME, for `gh issue view -R <it>`.
+# --repo prints the issue repo as OWNER/NAME.
 # --global is accepted and ignored (compatibility).
 #
 # Arguments are validated first, so bad input exits 1 whether or not the issue
