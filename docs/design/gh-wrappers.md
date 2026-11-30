@@ -111,8 +111,8 @@ gh はこの SHA を `expectedHeadOid` として auto-merge 有効化と直接 m
 直接 merge では GitHub が head の一致を merge の条件として明記しているが、auto-merge 有効化では
 「期待する head OID」としか書かれておらず、後の push での挙動は文書化されていない。そのため
 auto 経路では保証ではなく打てる最善の手当てであり、auto-merge が有効な PR へ push する側は先に
-`--disable` で解除する（下記）。`--match-head-commit` が確かめられるのは auto-merge の有効化時と
-fallback の直接 merge 時だけで、有効化された auto-merge の要求は期待する head を保持しない。有効化後に
+`--disable` で解除する（下記）。`--match-head-commit` が確かめられるのは auto-merge 有効化か直接 merge のリクエスト時
+（gh が `--auto` で即時 merge する場合を含む）だけで、有効化された auto-merge の要求は期待する head を保持しない。有効化後に
 push された head を締め出すのは `--disable` の規約と、repo が有効にしていれば push 時の stale review の
 dismiss である。
 
@@ -142,18 +142,9 @@ approve を待たず、merge にも auto-merge の有効化にも触れない（
 出すのは repo 側のワークフロー（GitHub App）で、auto-merge は通常どおり `gh-automerge <PR> <SHA>` で
 張り、merge の成否は branch protection と auto-merge が決める。
 
-`gh-request-approval <PR> <SHA>` は env を空にして自分を re-exec し、main working tree 基準の `gh_mise` で
-repo を解決して以降の呼び出しに固定する（github.com の repo だけ）。PR のゲート（OPEN・author が token の本人・fork でない・base が
-default branch・人間の未解決 thread と author を問わない CHANGES_REQUESTED が無い・変更パスが設定の
-許可リストに収まり、常に拒否するパスに触れない）と head の一致を確かめてから
-`gh workflow run <workflow> -R <nwo> --ref refs/heads/<default> -f pr=<PR> -f head_sha=<SHA>` を撃って
-終わる。常に拒否するパスは root の `.github/`・`.codex/`・`.githooks/`・`.mcp.json`、深さを問わず
-パスの 1 要素として現れる `.claude/`・`.agents/`、root と `docs/` の CODEOWNERS、`:` 始まりのパスで、
-rename 元も含めて見る。終了コードは 0 dispatch した・1 引数や gh の想定外・3 設定不備・4 ゲート拒否・
-5 head 不一致・6 起動失敗。
-
-`--enabled` は `gh repo view` で repo を解決し、設定の 2 ファイルがあることとワークフロー名の形を
-確かめるだけで、PR には触れない（2 ファイルが無ければ 4、読めない・ワークフロー名の形が不正なら 3）。
+`gh-request-approval <PR> <SHA>` は PR のゲートと head の一致を確かめてから repo 側のワークフローを起動して
+終わる。ゲート・常に拒否するパス・起動の引数・終了コードは `bin/gh-request-approval` のヘッダが正典である。
+`--enabled` は PR に触れず、設定の 2 ファイルとワークフロー名の形を確かめるだけである。
 
 設定（`~/.config/dotrc/bot-approve/<OWNER>/<NAME>/` の `workflow` と `paths`。HOME は getent 由来）は
 人が置き、agent もラッパーも書かない。設定を置くのは ruleset で push 時の stale review の dismiss が

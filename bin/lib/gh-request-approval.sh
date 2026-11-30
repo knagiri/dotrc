@@ -17,6 +17,10 @@
 
 gra_me=gh-request-approval
 gra_config_root=""
+# set by gra_main once the repo is known to be on github.com: every gh call that
+# names a repo or takes an endpoint carries it, so a gh default host (GH_HOST, a
+# hosts.yml with several hosts) cannot send the call elsewhere.
+gra_host=""
 
 gra_die() { echo "$gra_me: $2" >&2; exit "$1"; }
 
@@ -38,7 +42,7 @@ gra_usage() {
 gra_human_review_state() {
   local out
   # shellcheck disable=SC2016  # $owner etc. are GraphQL variables
-  out="$(gh_mise api graphql \
+  out="$(gh_mise api graphql --hostname "$gra_host" \
     -f query='query($owner:String!,$name:String!,$pr:Int!){
       repository(owner:$owner,name:$name){ pullRequest(number:$pr){
         reviewThreads(first:100){ pageInfo{ hasNextPage }
@@ -100,15 +104,16 @@ gra_check_paths() {
 
   # The base is resolved to a commit through the branches endpoint first: given
   # a bare name, compare would also resolve a tag of the same name.
-  base_sha="$(gh_mise api "repos/$nwo/branches/$base" --jq .commit.sha)" \
+  base_sha="$(gh_mise api "repos/$nwo/branches/$base" --hostname "$gra_host" --jq .commit.sha)" \
     || gra_die 1 "gh api branches/$base failed"
   [[ "$base_sha" =~ ^[0-9a-f]{40}$ ]] || gra_die 1 "unexpected branches/$base response: $base_sha"
-  files_json="$(gh_mise api "repos/$nwo/compare/$base_sha...$sha")" \
+  files_json="$(gh_mise api "repos/$nwo/compare/$base_sha...$sha" --hostname "$gra_host")" \
     || gra_die 1 "gh api compare/$base_sha...$sha failed"
-  # Every entry needs a name, and a rename or copy its previous name: a missing
+  # Every entry needs a name and a known status, and a rename or copy its previous name: a missing
   # one would drop that path from the list that gets judged.
   nfiles="$(jq 'if (.files | type) != "array" then error("no files array")
       elif all(.files[]; ((.filename | type) == "string" and (.filename | length) > 0)
+          and ((.status | type) == "string" and (.status | IN("added", "removed", "modified", "renamed", "copied", "changed", "unchanged")))
           and ((.status == "renamed" or .status == "copied")
                and (((.previous_filename | type) == "string" and (.previous_filename | length) > 0) | not) | not))
         then .files | length
@@ -152,10 +157,17 @@ gra_check_paths() {
   gra_scratch_git init -q "$scratch/repo" || gra_die 1 "git init failed in the scratch dir"
   # A git without a template dir does not create info/.
   mkdir -p "$scratch/repo/.git/info" || gra_die 1 "cannot create info/ in the scratch repo"
-  cp "$list" "$scratch/repo/.git/info/exclude" || gra_die 3 "cannot read $list"
+  cp "$list" "$scratch/repo/.git/info/exclude" || {
+    [ -r "$list" ] || gra_die 3 "cannot read $list"
+    gra_die 1 "cannot write $scratch/repo/.git/info/exclude"
+  }
+  # The files git reads and writes are prepared above, apart from git itself, so
+  # that a failing redirection cannot pass for git's own exit code 1 below.
+  : >"$scratch/verdict" || gra_die 1 "cannot create $scratch/verdict"
+  [ -r "$scratch/paths" ] || gra_die 1 "cannot read $scratch/paths"
 
   rc=0
-  (cd "$scratch/repo" && gra_scratch_git check-ignore --no-index --stdin -z -v -n) \
+  gra_scratch_git -C "$scratch/repo" check-ignore --no-index --stdin -z -v -n \
     <"$scratch/paths" >"$scratch/verdict" || rc=$?
   # With -v, 0 is also returned for a path that only a negation pattern matched,
   # so 0/1 does not judge anything: either way the records are read below, and a
@@ -179,26 +191,31 @@ gra_check_paths() {
     || gra_die 4 "git check-ignore judged $checked of $expected paths; refusing"
 }
 
-# gra_check_pr_gate <nwo> <pr> <token login> <default branch> -- the PR is OPEN,
-# its author is the token's own login, it is not from a fork and its base is the
-# default branch. Dies with 4 on a refusal.
+# gra_check_pr_gate <nwo> <pr> <token login> <default branch> <sha> -- the PR is
+# OPEN, its author is the token's own login, it is not from a fork, its base is
+# the default branch (each refused with 4) and its head is <sha> (refused with 5,
+# before any compare is read).
 gra_check_pr_gate() {
-  local nwo="$1" pr="$2" me_login="$3" default_branch="$4"
-  local pr_out author cross base state
-  pr_out="$(gh_mise pr view "$pr" -R "$nwo" --json author,isCrossRepository,baseRefName,state \
-    --jq '(.author.login // ""), (.isCrossRepository | tostring), (.baseRefName // ""), (.state // "")')" \
+  local nwo="$1" pr="$2" me_login="$3" default_branch="$4" sha="$5"
+  local pr_out author cross base state pr_head
+  pr_out="$(gh_mise pr view "$pr" -R "$gra_host/$nwo" --json author,isCrossRepository,baseRefName,state,headRefOid \
+    --jq '(.author.login // ""), (.isCrossRepository | tostring), (.baseRefName // ""), (.state // ""), (.headRefOid // "")')" \
     || gra_die 1 "gh pr view #$pr failed"
-  { read -r author; read -r cross; read -r base; read -r state; } <<<"$pr_out" || true
+  { read -r author; read -r cross; read -r base; read -r state; read -r pr_head; } <<<"$pr_out" || true
   [ -n "$state" ] || gra_die 1 "unexpected gh pr view output for #$pr"
   [ "$state" = OPEN ] || gra_die 4 "#$pr is ${state:-in an unknown state}, not OPEN"
   [ "$author" = "$me_login" ] || gra_die 4 "#$pr is by '$author', not by the token's login $me_login"
   [ "$cross" = false ] || gra_die 4 "#$pr comes from a fork (isCrossRepository: $cross)"
   [ "$base" = "$default_branch" ] || gra_die 4 "#$pr targets '$base', not the default branch '$default_branch'"
+  # A head that is not <sha> from the start needs no compare. The head is read
+  # again after the paths (gra_main), which catches a push during the compare.
+  [[ "$pr_head" =~ ^[0-9a-f]{40}$ ]] || gra_die 1 "unexpected headRefOid for #$pr: ${pr_head:-<empty>}"
+  [ "$pr_head" = "$sha" ] || gra_die 5 "#$pr head is $pr_head, not $sha"
 }
 
 gra_main() {
   local enabled_only=0 pr="" sha="" root repo_out nwo default_branch dir workflow paths_file
-  local me_login head scratch url host
+  local me_login head scratch url host rc p
 
   case "${1:-}" in
     -h|--help) [ $# -eq 1 ] || gra_usage 1; gra_usage 0 ;;
@@ -218,6 +235,12 @@ gra_main() {
   # worktree's own; see gh_mise_main_root.
   root="$(gh_mise_main_root)" || gra_die 1 "cannot resolve the main working tree for $PWD (not a checkout, a submodule/bare/separate git dir, or git failed)"
   gh_mise_use "$root"
+  # Without mise gh_mise runs a bare gh, which never reads the main checkout's
+  # mise.gh.local.toml: the personal PAT would be dropped without a word and the
+  # calls would go out with hosts.yml.
+  if [ -e "$root/mise.gh.local.toml" ] && ! command -v mise >/dev/null 2>&1; then
+    gra_die 1 "$root/mise.gh.local.toml exists but mise is not on PATH; put mise in one of the fixed PATH directories (\$HOME/.local/bin, /usr/local/bin, /usr/bin, /bin)"
+  fi
   repo_out="$(gh_mise repo view --json nameWithOwner,defaultBranchRef,url \
     --jq '.nameWithOwner, (.defaultBranchRef.name // ""), (.url // "")')" \
     || gra_die 1 "gh repo view failed"
@@ -233,6 +256,7 @@ gra_main() {
   [[ "$url" =~ ^https://([^/]+)/ ]] || gra_die 1 "gh repo view returned no usable url for $nwo (got: ${url:-<empty>})"
   host="${BASH_REMATCH[1]}"
   [ "$host" = github.com ] || gra_die 1 "$host is not github.com; only github.com repos are supported"
+  gra_host="$host"
 
   # --- 2. settings ---------------------------------------------------------
   dir="$gra_config_root/$nwo"
@@ -241,12 +265,27 @@ gra_main() {
     [ -r "$dir" ] && [ -x "$dir" ] || gra_die 3 "cannot read $dir"
   elif [ -e "$dir" ]; then
     gra_die 3 "$dir is not a directory"
+  elif [ -L "$dir" ]; then
+    gra_die 3 "$dir is a broken symlink"
+  else
+    # Not there, or not reachable: a parent without the search permission makes
+    # an existing directory look absent, which must not read as "not enabled".
+    for p in "$gra_config_root" "$gra_config_root/${nwo%%/*}"; do
+      if [ -d "$p" ] && [ ! -x "$p" ]; then gra_die 3 "cannot search $p"; fi
+    done
   fi
-  [ -e "$workflow" ] && [ -e "$paths_file" ] \
-    || gra_die 4 "$nwo is not enabled: $dir needs both 'workflow' and 'paths'"
+  if [ ! -e "$workflow" ] || [ ! -e "$paths_file" ]; then
+    for p in "$workflow" "$paths_file"; do
+      if [ -L "$p" ] && [ ! -e "$p" ]; then gra_die 3 "$p is a broken symlink"; fi
+    done
+    gra_die 4 "$nwo is not enabled: $dir needs both 'workflow' and 'paths'"
+  fi
   [ -f "$workflow" ] && [ -r "$workflow" ] || gra_die 3 "cannot read $workflow"
   [ -f "$paths_file" ] && [ -r "$paths_file" ] || gra_die 3 "cannot read $paths_file"
-  workflow="$(grep -vE '^[[:space:]]*(#.*)?$' "$workflow")" || workflow=""
+  # 1 is "no line left" (judged below); 2 and above is grep failing to read.
+  rc=0
+  workflow="$(grep -vE '^[[:space:]]*(#.*)?$' "$workflow")" || rc=$?
+  [ "$rc" -le 1 ] || gra_die 3 "cannot read $dir/workflow"
   [[ "$workflow" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*\.ya?ml$ ]] \
     || gra_die 3 "$dir/workflow must hold one workflow file name (got: ${workflow:-<empty>})"
   if [ "$enabled_only" -eq 1 ]; then
@@ -255,9 +294,9 @@ gra_main() {
   fi
 
   # --- 3. PR gates ---------------------------------------------------------
-  me_login="$(gh_mise api user --jq .login)" || gra_die 1 "gh api user failed"
+  me_login="$(gh_mise api user --hostname "$gra_host" --jq .login)" || gra_die 1 "gh api user failed"
   [ -n "$me_login" ] || gra_die 1 "gh api user returned no login"
-  gra_check_pr_gate "$nwo" "$pr" "$me_login" "$default_branch"
+  gra_check_pr_gate "$nwo" "$pr" "$me_login" "$default_branch" "$sha"
   gra_check_human_reviews "${nwo%%/*}" "${nwo#*/}" "$pr"
   scratch="$(mktemp -d)" || gra_die 1 "mktemp -d failed"
   # shellcheck disable=SC2064  # expand now: $scratch is local
@@ -265,7 +304,7 @@ gra_main() {
   gra_check_paths "$nwo" "$default_branch" "$sha" "$paths_file" "$scratch"
 
   # --- 4. head -------------------------------------------------------------
-  head="$(gh_mise pr view "$pr" -R "$nwo" --json headRefOid --jq '.headRefOid // ""')" \
+  head="$(gh_mise pr view "$pr" -R "$gra_host/$nwo" --json headRefOid --jq '.headRefOid // ""')" \
     || gra_die 1 "gh pr view #$pr failed"
   [[ "$head" =~ ^[0-9a-f]{40}$ ]] || gra_die 1 "unexpected headRefOid for #$pr: ${head:-<empty>}"
   [ "$head" = "$sha" ] || gra_die 5 "#$pr head is ${head:-unknown}, not $sha"
@@ -273,7 +312,7 @@ gra_main() {
   # --- 5. approve workflow -------------------------------------------------
   # Fully qualified ref: a bare name is also resolved as a tag, and a same-named
   # tag (which a pusher can create) would supply the workflow file and its secrets.
-  gh_mise workflow run "$workflow" -R "$nwo" --ref "refs/heads/$default_branch" -f pr="$pr" -f head_sha="$sha" \
+  gh_mise workflow run "$workflow" -R "$gra_host/$nwo" --ref "refs/heads/$default_branch" -f pr="$pr" -f head_sha="$sha" \
     || gra_die 6 "starting $workflow for #$pr failed"
   echo "$gra_me: dispatched $workflow for #$pr at $sha" >&2
 }

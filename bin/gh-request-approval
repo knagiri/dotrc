@@ -14,31 +14,41 @@ set -euo pipefail
 # repo's own workflow (a GitHub App approving <SHA>), and whether the PR merges
 # is left to GitHub's auto-merge (enabled separately) and the repo's rules.
 #
-# Environment: the caller's environment takes no part. The script first
-# re-executes itself under `env -i` with only
+# Environment: what the script and gh read after the re-exec is fixed; the first
+# process is not. The script re-executes itself under `env -i` with only
 #   HOME  the login's home directory from `getent passwd <uid>`
 #   PATH  $HOME/.local/bin:/usr/local/bin:/usr/bin:/bin
-#         ($HOME/.local/bin is where mise is installed; git and jq are the
-#         system ones, and gh is resolved by `mise exec`, not through PATH)
-# and a marker that it has done so. XDG_CONFIG_HOME, a PATH prefix, GH_*,
-# GIT_*, MISE_*, ... are therefore all without effect. getent, id, readlink
-# and env are called by absolute path. The shebang is `/bin/bash -p` (not
-# `env bash`, which would take bash from the caller's PATH): privileged mode
+# and a marker that it has done so. After that XDG_CONFIG_HOME, a PATH prefix,
+# GH_*, GIT_*, MISE_*, ... are without effect. Commands are resolved by name from
+# the front of that PATH, so a same-named file in $HOME/.local/bin wins over the
+# system one (the files on the fixed PATH are trusted); gh is the one mise
+# resolves (`mise exec`), and mise itself must be on the fixed PATH. Without mise
+# gh_mise runs a bare gh with hosts.yml, so when the main checkout has a
+# mise.gh.local.toml and mise is not found the script exits 1 rather than drop
+# that token silently.
+# Not covered: the first process. bash starting up (and the dynamic linker's
+# LD_* handling), and getent, id and readlink before the re-exec, run in the
+# caller's environment. The script cannot prevent that; keeping that environment
+# clean is left to whatever starts the script (the permission setting). getent,
+# id, readlink and env are called by absolute path. The shebang is `/bin/bash -p`
+# (not `env bash`, which would take bash from the caller's PATH): privileged mode
 # imports no exported functions (BASH_FUNC_*) and reads neither BASH_ENV/ENV
 # nor SHELLOPTS/BASHOPTS/CDPATH/GLOBIGNORE, so none of them can run code in
 # either bash. When the marker is set but any other exported variable is present
-# (bash's own PWD, SHLVL, OLDPWD and _ aside), it exits 1 instead of running: a
-# forged marker gets no clean-up, but also no variable that would be read.
+# (bash's own PWD, SHLVL, OLDPWD and _ aside), or HOME or PATH differs from the
+# clean values, it exits 1 instead of running: a forged marker gets no clean-up,
+# but also no variable that would be read.
 #
 # gh: every call goes through gh_mise anchored at the MAIN working tree of the
 # cwd's repo (gh_mise_main_root in bin/lib/gh-mise.sh): mise reads the config of
 # the main checkout, its ancestor directories and the global one, never a linked
 # worktree's own. The token is
 # the main checkout's mise.gh.local.toml if it has one, otherwise hosts.yml.
-# The repo is resolved once (`gh repo view`) and then fixed on every later call:
-# `pr view` and `workflow run` with -R, REST by the repo in the endpoint path,
-# GraphQL by the owner/name variables; `api user` takes no repo. Only github.com
-# repos are supported (a repo on another host is refused, exit 1).
+# The repo is resolved once (`gh repo view`) and then fixed, host included, on
+# every later call: `pr view` and `workflow run` with `-R github.com/<nwo>`, the
+# `gh api` calls (REST, GraphQL, `api user`) with `--hostname github.com`, REST
+# also by the repo in the endpoint path and GraphQL by the owner/name variables.
+# Only github.com repos are supported (a repo on another host is refused, exit 1).
 #
 # Settings (outside every checkout; neither this script nor an agent writes
 # them): $HOME/.config/dotrc/bot-approve/<OWNER>/<NAME>/, with OWNER/NAME
@@ -73,17 +83,20 @@ set -euo pipefail
 #      (a whole path component: `foo.claude/` does not count), is the root
 #      `.mcp.json` or a root or `docs/` CODEOWNERS, or starts with ':' (all
 #      case-insensitive), whatever `paths` says
-#   4. the PR head is <SHA>
-# Then: `gh workflow run <workflow> -R <nwo> --ref refs/heads/<default> -f pr=<PR>
-# -f head_sha=<SHA>`, and exit 0 once gh accepts the dispatch (the registration
+#   4. the PR head is <SHA>: checked with gate 1 (before any compare is read, so
+#      a head that differs from the start stops at once) and read again after
+#      the paths (a push during the compare)
+# Then: `gh workflow run <workflow> -R github.com/<nwo> --ref refs/heads/<default>
+# -f pr=<PR> -f head_sha=<SHA>`, and exit 0 once gh accepts the dispatch (the registration
 # of the run is not checked).
 #
 # Exit codes (the reason is printed to stderr):
 #   0  the approve workflow was dispatched (--enabled: the repo is enabled)
 #   1  bad arguments, the main working tree cannot be resolved (not a checkout, a
 #      submodule, a bare repo or a separate git dir, or git failed), a repo not on
-#      github.com, an unexpected gh or git failure or output, a dirty environment
-#      despite the marker
+#      github.com, mise.gh.local.toml in the main checkout but no mise on PATH, an
+#      unexpected gh or git failure or output, a dirty environment despite the
+#      marker
 #   3  the settings are unusable (unreadable, not one workflow file name)
 #   4  a gate refused, including a repo that is not enabled or a `paths` that
 #      allows nothing
@@ -104,7 +117,8 @@ IFS=: read -r _ _ _ _ _ home _ <<<"$pw"
 [ -n "$home" ] && [ "${home:0:1}" = / ] \
   || { echo "gh-request-approval: no home directory in the passwd entry" >&2; exit 1; }
 fixed_path="$home/.local/bin:/usr/local/bin:/usr/bin:/bin"
-self="$(/usr/bin/readlink -f "${BASH_SOURCE[0]}")"
+self="$(/usr/bin/readlink -f "${BASH_SOURCE[0]}")" \
+  || { echo "gh-request-approval: cannot resolve the script path ${BASH_SOURCE[0]}" >&2; exit 1; }
 
 if [ "${!marker:-}" != 1 ]; then
   exec /usr/bin/env -i HOME="$home" PATH="$fixed_path" "$marker=1" "$self" "$@"

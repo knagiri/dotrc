@@ -69,8 +69,10 @@ set -euo pipefail
 # ref must match to allow merge"); for enablePullRequestAutoMerge it documents
 # only "The expected head OID of the pull request", not what a later push does,
 # and an enabled auto-merge request does not store the expected head: the OID is
-# checked when auto-merge is enabled and when the fallback merges directly, not
-# again when the auto-merge fires.
+# checked when the request is made -- to enable auto-merge, or to merge directly
+# (the clean-status fallback, and also a PR gh merges at once even with --auto:
+# gh sets autoMerge only when `!isImmediatelyMergeable(pr.MergeStateStatus)`) --
+# and not again when an enabled auto-merge fires.
 # <SHA> (optional, 40 lower-case hex digits, validated before any gh call): the head
 # the gate reads must equal it, else nothing is issued and the exit code is 6 (unused
 # elsewhere here and by gh's documented 0/1/2/4). So the head the gate judges and
