@@ -74,6 +74,7 @@ STUB
 cat >"$stubdir/claude" <<'STUB'
 #!/usr/bin/env bash
 printf 'claude' >>"$CALLS"; printf ' [%s]' "$@" >>"$CALLS"; echo >>"$CALLS"
+printf 'claude-env GH_REPO=%s\n' "${GH_REPO:-}" >>"$CALLS"
 : >"$FIX/claude_ran"
 cat >"$CLAUDE_STDIN"
 STUB
@@ -300,6 +301,7 @@ else echo "FAIL: observation body leaked into the delegation prompt"; fail=1; fi
 # appended.
 wd="$(tail -n1 "$tmp/stdin" | sed -n 's/^work dir: //p')"
 if grep -qF "claude [-p] [--model] [sonnet] [--allowedTools] [Bash(gh-issue-group create *),Bash(gh-issue-group attach *),Bash(gh-issue-group detach *),Bash(gh-issue-group set-body *),Bash(gh-issue-group close *),Bash(gh-issue-read view *),Bash(gh-issue-read list *),Edit(/$wd/**)]" "$calls" \
+  && called "claude-env GH_REPO=example-owner/example-issues" \
   && [ -n "$wd" ] \
   && { cat "$here/../dot/claude/crawler/cluster-prompt.md"
        printf '\nsince: 2026-05-31\nwork dir: %s\n' "$wd"; } | cmp -s - "$tmp/stdin" \
@@ -346,7 +348,7 @@ if ! called "gh-issue-group reopen 8" && called "gh-issue-group close 81"; then
   echo "ok: judged from the group's closedAt, the recurrence is closed as a leftover (the case above is discriminating)"
 else echo "FAIL: leftover-threshold mutant calls=$(cat "$calls")"; fail=1; fi
 
-# The session's tools: nothing in the allowlist matches close-task, reopen or
+# The session's tools: nothing in the --allowedTools list matches close-task, reopen or
 # mark, or a bare gh read, and every subcommand the cluster prompt uses is
 # matched.
 allowed_matches() {  # allowed_matches <command>: 0 iff a pattern of the last claude -p call matches it
@@ -372,6 +374,16 @@ tools_ok() {
       "gh-issue-read list --label group --state all --limit 200 --json number"; do
     allowed_matches "$c" || bad=1
   done
+  # Every command the cluster prompt's "読むもの" block tells the session to run
+  # must be allowed (a prompt edit that drifts from the allowlist fails here).
+  local line n=0
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    n=$((n + 1))
+    line="${line//<N>/5}"; line="${line//<since>/2026-01-01}"
+    allowed_matches "$line" || { echo "  prompt command not allowed: $line"; bad=1; }
+  done < <(sed -n '/^## 読むもの/,/^## やること/p' "$here/../dot/claude/crawler/cluster-prompt.md" | sed -n '/^```$/,/^```$/p' | grep '^gh-')
+  [ "$n" -ge 3 ] || { echo "  found only $n prompt commands"; bad=1; }
   return "$bad"
 }
 run

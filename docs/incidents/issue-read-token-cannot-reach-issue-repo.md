@@ -52,8 +52,8 @@ repo に届かなくてよくなったので、crawler の事前チェックは�
 
 ## 反映先
 
-- `bin/gh-issue-read`、`test/gh-issue-read.test.sh`
-- `dot/claude/settings.json`（`Bash(gh-issue-read *)`）、`bin/issue-crawl` の振り分けの `--allowedTools`
+- `bin/gh-issue-read`、`test/gh-issue-read.test.sh`、`test/issue-crawl.test.sh`、`bin/gh-issue-file`（`--repo` のコメント）、`.github/workflows/ci.yml`
+- `dot/claude/settings.json`（`Bash(gh-issue-read *)`）、`bin/issue-crawl` の振り分けの `--allowedTools`（`claude -p` には `GH_REPO` を issue repo に向けて残す。素の gh の読み取りが public repo に落ちない防御）
 - `dot/claude/rules/issue-workflow.md` §1、`dot/claude/rules/gh-commands.md` §1 の表、
   `dot/claude/rules/claude-settings.md`「gh コマンドの allow 方針」
 - `dot/claude/skills/delegate-to-worktree/SKILL.md` 手順 1、`dot/claude/skills/design-from-observations/SKILL.md` 手順 1

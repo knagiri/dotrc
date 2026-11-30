@@ -35,6 +35,7 @@ chmod +x "$stubdir/gh"
 # Stands in for `mise exec -C <dir> -- <cmd> [args...]` (bin/lib/gh-mise.sh).
 cat >"$stubdir/mise" <<'STUB'
 #!/usr/bin/env bash
+[ -z "${MISE_ARGS_FILE:-}" ] || printf '[mise:%s]\n' "$@" "MISE_ENV=${MISE_ENV:-}" >>"$MISE_ARGS_FILE"
 dir=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -77,6 +78,56 @@ want=$'[issue]\n[list]\n[-R]\n['"$issue_repo"$']\n[--label]\n[observation]\n[--s
 if [ "$rc" -eq 0 ] && [ "$(issue_call)" = "$want" ]; then
   echo "ok: list passes its flags to gh issue list -R <issue repo>"
 else echo "FAIL: list rc=$rc args=$(tr '\n' ' ' <"$tmp/args")"; fail=1; fi
+
+# Positive cases: the forms the consumers use are not refused and reach gh.
+pos_ok=1
+for c in \
+  "view 5 --json title,body,labels,subIssues" \
+  "view 5 --json number,title,body,parent,subIssues" \
+  'list --search created:>=2026-01-01' \
+  "list -L 200" "list -L200" "list --jq .[].number" \
+  "list --label group --state all --limit 200 --json number,title,body,state,closedAt"; do
+  # shellcheck disable=SC2086
+  run $c
+  if [ "$rc" -ne 0 ] || ! grep -qxF '[issue]' "$tmp/args"; then
+    echo "  consumer form refused: $c (rc=$rc err=$(cat "$tmp/err"))"; pos_ok=0
+  fi
+done
+if [ "$pos_ok" -eq 1 ]; then echo "ok: the forms the consumers use reach gh"
+else echo "FAIL: consumer forms"; fail=1; fi
+
+# The issue call goes through `mise exec -C <repo root> --` with MISE_ENV=gh.
+viamise() {  # viamise <bindir>; 0 iff the issue call is run by mise with MISE_ENV=gh
+  : >"$tmp/args"; : >"$tmp/mise-args"
+  env MISE_ENV=gh MISE_ARGS_FILE="$tmp/mise-args" GH_ARGS_FILE="$tmp/args" PATH="$stubdir:$PATH" \
+    "$1/gh-issue-read" view 3 >/dev/null 2>&1 || return 1
+  local root; root="$(cd "$bindir/.." && pwd -P)"
+  grep -qxF '[mise:MISE_ENV=gh]' "$tmp/mise-args" \
+    && grep -qxF '[mise:exec]' "$tmp/mise-args" \
+    && grep -qxF '[mise:-C]' "$tmp/mise-args" \
+    && grep -qxF "[mise:$root]" "$tmp/mise-args" \
+    && grep -qxF '[mise:--]' "$tmp/mise-args" \
+    && grep -qxF '[mise:gh]' "$tmp/mise-args" \
+    && grep -qxF '[issue]' "$tmp/args"
+}
+if viamise "$bindir"; then
+  echo "ok: the issue read goes through mise exec -C <repo root> with MISE_ENV=gh"
+else echo "FAIL: via mise mise-args=$(cat "$tmp/mise-args")"; fail=1; fi
+bare="$tmp/mut-bare"; rm -rf "$bare"; mkdir -p "$bare"; cp -a "$bindir/." "$bare/"
+sed 's/^gh_mise issue /gh issue /' "$bindir/gh-issue-read" >"$bare/gh-issue-read"
+if cmp -s "$bindir/gh-issue-read" "$bare/gh-issue-read"; then
+  echo "FAIL: the bare-gh mutant is identical; the check above is a no-op"; fail=1
+elif ! viamise "$bare"; then
+  echo "ok: a bare gh issue call is caught (the via-mise case is discriminating)"
+else echo "FAIL: bare-gh mutant still passed"; fail=1; fi
+
+# --help forms exit 0 without calling gh.
+for c in "-h" "--help" "view --help" "view -h"; do
+  # shellcheck disable=SC2086
+  run $c
+  if [ "$rc" -eq 0 ] && [ ! -s "$tmp/args" ]; then echo "ok: '$c' prints usage, exit 0, no gh call"
+  else echo "FAIL: '$c' rc=$rc args=$(tr '\n' ' ' <"$tmp/args")"; fail=1; fi
+done
 
 # GH_REPO is not what picks the repo: -R is always given (gh lets -R win).
 : >"$tmp/args"

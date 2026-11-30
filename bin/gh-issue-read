@@ -21,11 +21,12 @@ set -euo pipefail
 # GH_REPO in the environment has no effect: the repo is given with -R.
 #
 # Exit: 0 done / 1 bad input (unknown subcommand, missing or non-numeric <N>,
-#       a refused flag; no gh call is made) / 3 the issue repo is not
-#       configured, is malformed, or its setting cannot be read
-#       (bin/lib/issue-repo.sh; no gh call) / 5 the issue repo is not private,
-#       or that could not be verified (nothing read beyond that one check) /
-#       anything else: gh's own exit code (bin/lib/gh-mise.sh).
+#       a refused flag; no gh call is made), or gh's own exit 1: a wrapper
+#       refusal is told apart by stderr starting with `gh-issue-read:` /
+#       3 the issue repo is not configured, is malformed, or its setting cannot
+#       be read (bin/lib/issue-repo.sh; no gh call) / 5 the issue repo is not
+#       private, or that could not be verified (nothing read beyond that one
+#       check) / anything else: gh's own exit code (bin/lib/gh-mise.sh).
 
 usage() {
   sed -n '/^# Usage:/,/^# Refused flags:/p' "$0" | sed -e 's/^# \{0,1\}//' -e '/^Refused flags:/d' >&2
@@ -39,6 +40,7 @@ case "$cmd" in
   -h|--help) usage 0 ;;
   view)
     [ $# -ge 1 ] || usage 1
+    case "$1" in -h|--help) usage 0 ;; esac
     [[ "$1" =~ ^[0-9]+$ ]] || die "issue number must be numeric (got: $1)" ;;
   list) ;;
   *) die "unknown subcommand: $cmd (view or list)" ;;
@@ -48,7 +50,7 @@ for a in "$@"; do
   case "$a" in
     --repo|--repo=*|--web|--web=*) die "refused flag: $a (the repo is fixed; no browser)" ;;  # refuse-long@dotrc
     --*) ;;
-    -*[Rw]*) die "refused flag: $a (the repo is fixed; no browser)" ;;  # refuse-short@dotrc
+    -*[Rw]*) die "refused flag: $a (the repo is fixed; no browser; pass a flag value as --flag=<value>)" ;;  # refuse-short@dotrc
   esac
 done
 

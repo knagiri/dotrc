@@ -16,7 +16,7 @@ gh-issue-file --repo
 迂回すると crawler の選別と件数集計が黙って狂うため。issue は private な issue repo に入る。閲覧は
 `gh-issue-read view <N> [flags]` / `gh-issue-read list [flags]` で行う（`gh issue view|list` の flag を
 素通しし、repo は issue repo に固定される）。素の `gh issue view -R <repo>` は使わない。issue repo へ
-届くのは書き込み用の token だけで、素の `gh` が使う token では読めないことがあるため。
+届くと仮定できるのは `MISE_ENV=gh` の token だけで、素の `gh` が使う hosts.yml の token は届かないことがあるため。
 
 既存グループに付けたいときは `--list-groups` を見て、根本原因が合えば `--parent <N>`。迷えば付けない
 （日次の振り分けが直す）。その場で直した指摘は `--resolved-by <PR-URL>`（close 済みで入り、件数に数える）。
@@ -80,6 +80,8 @@ issue を完了報告や残タスクに「#N（issue 化済み）」と載せな
   ```
   MISE_ENV=gh mise exec -- gh issue edit -R <repo> <N> --remove-label status/triage --add-label status/delegated
   ```
+
+  （`<repo>` は `gh-issue-file --repo`）
 - issue と PR の対応は branch 名 `task-<N>-<slug>` だけが担う。PR 本文・commit に `Closes #<N>` や番号を
   書かない。close は dotrc 対象なら crawler、それ以外の repo は人。PR を分けた task の最後より前の PR は
   `task-<N>-` で始めない（最初の merge で閉じるため）。reopen した task の再着手の PR も同じ形にし、

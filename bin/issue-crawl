@@ -285,9 +285,12 @@ if [ "$unparented" -gt 0 ]; then
     # The window start and work dir are the only things added to the fixed
     # prompt; issue text is read by the session itself, as untrusted input.
     # Reads go through gh-issue-read, which always targets the issue repo with
-    # the same token as the crawler.
+    # the MISE_ENV=gh token of the dotrc checkout it runs from. GH_REPO points a
+    # bare `gh issue` at the issue repo too (gh-issue-read names -R itself, so
+    # it is unaffected): a read that strays from the wrapper then does not land
+    # on this repo's public issues.
     { cat -- "$prompt"; printf '\nsince: %s\nwork dir: %s\n' "${since%%T*}" "$workdir"; } \
-      | in_repo claude -p --model sonnet \
+      | GH_REPO="$ISSUE_REPO" in_repo claude -p --model sonnet \
           --allowedTools "Bash(gh-issue-group create *),Bash(gh-issue-group attach *),Bash(gh-issue-group detach *),Bash(gh-issue-group set-body *),Bash(gh-issue-group close *),Bash(gh-issue-read view *),Bash(gh-issue-read list *),Edit(/$workdir/**)" \
       || { echo "error: cluster: claude -p failed" >&2; failed=1; }
     # claude -p wrote: it may have closed a group by merging it into another and
