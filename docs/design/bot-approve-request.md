@@ -65,7 +65,9 @@ root と `docs/` の CODEOWNERS、`:` で始まるパスである。`.agents/` �
 rename では元のパスも検査する。
 差分が担当領域に収まっているか、振る舞いの変更にテストがあるか、設計・契約を決める変更でないかは判断を
 要するので、ラッパーは確かめず、呼び出し側が判断してから呼ぶ。満たさなければ依頼をしないだけで、
-auto-merge は通常どおり張られ、PR は人の approve を待つ。
+auto-merge は通常どおり張られ、PR は人の approve を待つ。dotrc の skill では、`pr-review-loop` の判定役が
+収束時にこの判断を `approve_gate=ok|ng:<理由>` として出し（判定役の dispatch 前と収束の直前に同じ HEAD を観測したときだけ写す）、`pr-automerge` が
+それが `ok` であることを確かめてからラッパーを呼び、続けて `gh-automerge <PR> <HEAD_SHA>` で auto-merge を張る。
 
 ## 信頼の根拠
 
@@ -108,8 +110,8 @@ auto-merge は通常どおり張られ、PR は人の approve を待つ。
 - 人が起こした thread を agent が resolve すると、人間 thread の検査は通ってしまう（agent は利用者本人の
   token を使うので `resolvedBy` では区別できない）。resolve しないことは規約（`dot/claude/skills/pr-review-loop/SKILL.md` の不変条件）で
   守っている。
-- 判断ゲートは呼び出し側の判断で、ラッパーは検証しない。ラッパーは allowlist 済みなので、
-  判断を経ずに直接呼ばれれば機械的なゲートだけが残る。
+- 判断ゲートは呼び出し側の判断（dotrc の skill では判定役の自己申告の `approve_gate`）で、ラッパーは
+  検証しない。ラッパーは allowlist 済みなので、判断を経ずに直接呼ばれれば機械的なゲートだけが残る。
 - 設定ファイルは規約で守っているだけである。checkout の外への書き込みは承認（auto mode では classifier の
   判定）を経るが、settings.json で deny してはおらず、Bash 経由の書き込みは塞げない。
 - App の approve が required approval として数えられるかは、repo の ruleset の review 設定で決まる。
