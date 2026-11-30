@@ -16,13 +16,15 @@ run の登録は確かめない）。approve が付くのを待たず、merge �
 （後述の「ゲートを機械と判断で分ける」）を済ませてから呼ぶことである。App の approve は、人の approve と
 同じく auto-merge が待つ条件の 1 つにすぎない。approve が付けば
 ほかの条件（required checks 等）とそろった時点で merge され、付かなければ PR は auto-merge を張ったまま
-人の approve を待つ。依頼のどこで失敗しても（ゲートで拒否・起動失敗・App が approve しない）、行き着く
-先はこの通常の流れであり、ラッパーが失敗を取り繕う必要は無い。
+人の approve を待つ。依頼の後は通常の `gh-automerge` の手順を試み、その手順自身のゲートと終了コードに従う。
+依頼が失敗しても（ゲートで拒否・起動失敗・App が approve しない）ラッパーは取り繕わない。
+head が渡した SHA と違うなら `gh-automerge` も exit 6 で止まり、grant ゲートに拒否されれば
+auto-merge は張られない。張れたときは、approve が付かなくても PR は人の approve を待つ。
 
 `gh-automerge` は渡された SHA が自分の読んだ head と一致しなければ merge を撃たずに exit 6 で返し、一致すれば
-その SHA を grant ゲートで判定して `--match-head-commit` に渡す。GitHub は auto-merge の有効化時（と clean 拒否
-fallback の直接 merge 時）に head がその SHA であることを確かめる。有効化の後に push された head はこの SHA では
-止まらない。
+その SHA を grant ゲートで判定して `--match-head-commit` に渡す。GitHub は auto-merge 有効化か直接 merge の
+リクエスト時（gh が `--auto` でも即時に merge できる PR を直接 merge する場合を含む）に head がその SHA であることを
+確かめる。有効化の後に発火するときは照合しない。有効化の後に push された head はこの SHA では止まらない。
 
 ## 前提条件: dismiss stale reviews が有効な repo
 
@@ -75,19 +77,26 @@ auto-merge は通常どおり張られ、PR は人の approve を待つ。
   何も通さない。安全と確かめたパスを人が足していく。checkout の中に置くと PR の内容で差し替えられるので
   外に置き、`HOME` / `XDG_CONFIG_HOME` を見ずに `getent passwd` から引く。
 - **env を空にして自分を re-exec する。** 冒頭で `env -i` により `HOME`（getent 由来）・固定の `PATH`
-  （`$HOME/.local/bin`＝mise の置き場、`/usr/local/bin`、`/usr/bin`、`/bin`。git と jq は system のもの、gh は
-  `mise exec` が解決する）・re-exec 済みの印だけを渡して自分を起動し直す。`XDG_CONFIG_HOME`、`PATH` の前置、`GH_*`、`GIT_*`、
-  `MISE_*` などは効かない。shebang は `#!/bin/bash -p` で、caller の PATH から bash を引かず、privileged
+  （`$HOME/.local/bin`＝mise の置き場、`/usr/local/bin`、`/usr/bin`、`/bin`）・re-exec 済みの印だけを渡して
+  自分を起動し直す。re-exec 後にスクリプトと gh が読む環境はこれで固定され、`XDG_CONFIG_HOME`、`PATH` の
+  前置、`GH_*`、`GIT_*`、`MISE_*` などは効かない。command は固定 PATH の先頭から名前で解決されるので、
+  `$HOME/.local/bin` に同名のファイルがあれば system のものより優先される（固定 PATH 上のファイルは信頼して
+  いる）。gh は `mise exec` が解決する。mise が PATH に無いと `gh_mise` は素の gh を呼んで hosts.yml の
+  token を使うため、main checkout に `mise.gh.local.toml` があるのに mise が無ければ token を黙って落とさず
+  exit 1 で止める。
+  保証できないのは最初のプロセスである。bash の起動と ld.so の `LD_*` の処理、re-exec 前の getent・id・
+  readlink は呼び出し元の環境で動く。スクリプトからは防げず、その環境を汚さないことは起動する側
+  （permission）に委ねる。shebang は `#!/bin/bash -p` で、caller の PATH から bash を引かず、privileged
   mode が export された関数（`BASH_FUNC_*`）の取り込みと `BASH_ENV` / `ENV` / `SHELLOPTS` などの読み込みを
-  止める。印があるのに他の export 変数が残っていれば止まる。印を偽れば掃除は飛ばせるが、その場合も
-  読まれる変数は残らない。
+  止める。印があるのに他の export 変数が残っているか、HOME と PATH が clean な値と違えば止まる。印を偽れば
+  掃除は飛ばせるが、その場合も読まれる変数は残らない。
 - **token は main working tree 基準で解決する。** gh はすべて `gh_mise_main_root` を基準にした `gh_mise` で
   呼ぶ。mise は main checkout・その祖先 directory・global の config を読み、linked worktree 自身の
   tracked な `mise.toml`（任意の branch が書き換えられる）からの `GH_TOKEN` 等の注入を受けない。token は main checkout の
-  `mise.gh.local.toml` があればその個人 PAT、無ければ hosts.yml になる。最初に解決した repo は以降の全
-  呼び出しに固定する（`pr view` と `workflow run` は `-R`、REST は endpoint のパス、GraphQL は owner/name の
-  変数。`api user` は repo を取らない）。対象は github.com の repo だけで、ほかの host は設定の照合より前に
-  拒否する。`gh-automerge` も同じ基準で gh を呼ぶ。
+  `mise.gh.local.toml` があればその個人 PAT、無ければ hosts.yml になる。最初に解決した repo は host を含めて以降の
+  全呼び出しに固定する（`pr view` と `workflow run` は `-R github.com/<nwo>`、`gh api` は `--hostname github.com`、
+  REST は endpoint のパス、GraphQL は owner/name の変数）。対象は github.com の repo だけで、ほかの host は設定の
+  照合より前に拒否する。`gh-automerge` も同じ基準で gh を呼ぶ。
 - パスの照合は git 自身（空の一時 repo の `info/exclude` と `git check-ignore --no-index`）に任せる。自前の
   glob は gitignore と細部が食い違ったときに黙って許可を広げうるため。変更ファイル一覧は head が渡された
   SHA と一致すると確かめる前提で、`compare/<base>...<SHA>` から SHA に固定して読む。
