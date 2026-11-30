@@ -64,7 +64,7 @@ rename では元のパスも検査する。
 差分が担当領域に収まっているか、振る舞いの変更にテストがあるか、設計・契約を決める変更でないかは判断を
 要するので、ラッパーは確かめず、呼び出し側が判断してから呼ぶ。満たさなければ依頼をしないだけで、
 auto-merge は通常どおり張られ、PR は人の approve を待つ。dotrc の skill では、`pr-review-loop` の判定役が
-収束時にこの判断を `approve_gate=ok|ng:<理由>` として出し（判定役が読んだ HEAD に結び付く）、`pr-automerge` が
+収束時にこの判断を `approve_gate=ok|ng:<理由>` として出し（判定役の dispatch 前と収束の直前に同じ HEAD を観測したときだけ写す）、`pr-automerge` が
 それが `ok` であることを確かめてからラッパーを呼び、続けて `gh-automerge <PR> <HEAD_SHA>` で auto-merge を張る。
 
 ## 信頼の根拠

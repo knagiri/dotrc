@@ -75,7 +75,8 @@ thread の resolve は reply コメントの投稿とは別物で、`gh-commands
    `LAST_SEEN` として記録する（これはイテレーション 1 の分。以降は手順 2.a-0 で毎イテレーション更新する）。
    あわせて同じ呼び出しの `head_sha` を `REVIEWED_HEAD` として記録する。以降も `LAST_SEEN` を更新する
    すべての箇所（手順 2.a-0・2.a-1 の再 dispatch 前・2.e）で、同じ呼び出しの `head_sha` を `REVIEWED_HEAD` に
-   入れる（判定役が読んだ HEAD。手順 3.a が比べる）。
+   入れる（判定役の dispatch 前に観測した HEAD。判定役は SHA を固定せずに PR を読むので、手順 3.a で同じ
+   HEAD を再び観測したときだけ収束行に写す。HEAD が一度動いて同じ SHA に戻る force-push は区別できない）。
    `observed` / `last_activity_at` は **現 HEAD（`head_sha`）宛の activity だけ**から計算される（review は
    宛先 commit が HEAD のもの、standalone comment は HEAD commit より新しいもの）。前 commit 宛の review で
    settle しないので、push 直後に呼んでも新 HEAD 宛の review を待つ。
@@ -398,8 +399,10 @@ thread の resolve は reply コメントの投稿とは別物で、`gh-commands
       `LAST_SEEN` が null（HEAD 宛の activity が無かった）のときは `last_seen=null` と書く。
       キーを省略しない（`pr-automerge` は省略を未受領として止める）。
 
-      `APPROVE_GATE` が立っているときだけ、収束を判定した最後の判定 verdict（監査巡を走らせたなら
-      その verdict）の `approve_gate` を同じ行の末尾に足す。値は verdict の文字列をそのまま写す。
+      `APPROVE_GATE` が立っているときだけ、最後に 2.c でループを抜けた巡の判定 verdict（その直後に 2.e の
+      監査巡を走らせたならその監査 verdict）の `approve_gate` を同じ行の末尾に足す。値は verdict の文字列を
+      そのまま写す。手順 3.a から手順 2 へ戻ったら、それより前の verdict（監査巡のものを含む）は写し元に
+      使わない。
 
       ```
       収束: head_sha=<head_sha> last_seen=<LAST_SEEN> approve_gate=ok
@@ -697,15 +700,18 @@ thread の resolve は reply コメントの投稿とは別物で、`gh-commands
 >      修正役が PR 本文の「レビュー指摘への対応」節に記録する。1 つの review 本文に複数の指摘があれば
 >      指摘ごとに 1 要素にする。
 > 5.7. **approve の可否（上の「approve の可否」が「判定する」のときだけ）**: この repo は、収束した PR に
->    bot の approve を依頼して auto-merge させる経路を持つ。人間が approve しないまま merge されるので、
->    次をすべて満たすときだけ verdict の `approve_gate` を `"ok"` にし、1 つでも欠ければ
+>    bot の approve を依頼して auto-merge させる経路を持つ。依頼すれば人間の approve を経ずに merge されうる
+>    （App の approve が required approval に数えられるかは repo の ruleset による）。`approve_gate` は依頼して
+>    よいかを表す。次をすべて満たすときだけ verdict の `approve_gate` を `"ok"` にし、1 つでも欠ければ
 >    `"ng:<欠けた条件>"` にする。`<欠けた条件>` に空白と `=` を含めない（区切りは `_` 等。
 >    収束行が空白区切りの `key=value` 列なので、含めると行を解釈できなくなる）。
->    - 差分が担当領域 `<SCOPE>` に収まっている
+>    - 差分が担当領域 `<SCOPE>` に収まっている（`<SCOPE>` が「限定なし」のときは、照らす担当範囲が無いので
+>      満たさないとみなす）
 >    - 振る舞いの変更が無ければこの条件は満たす。ある場合は、それにテストがあり、対象 repo のテスト規約に
 >      従っている。repo にテストのレビュー用の skill や規約があれば、それを最重要度の指摘がゼロに
->      なるまで回している（回したことを PR 本文・commit・repo の記録から確かめられないなら、
->      この条件は満たさないとみなす）
+>      なるまで回している（現在の HEAD の実装とテストを対象に回したことを PR 本文・commit・repo の記録から
+>      確かめられないなら、この条件は満たさないとみなす。その後の修正で実装やテストが変わっていれば、
+>      それ以前の記録では満たさない）
 >    - 設計・契約を決める変更ではない（新しい API・データ形式・外部との契約、方針の変更、
 >      複数の案から 1 つを選ぶ判断を含まない）
 >

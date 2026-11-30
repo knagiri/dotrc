@@ -94,8 +94,10 @@ grant 変更があれば merge を撃たずに exit 5 で返す（判定条件�
    飛ばしても、ここで止まる。
 0.5. **経路の選択**: `gh-request-approval --enabled` を実行する。exit 0 で、かつ `<APPROVE_GATE>` が `ok`
    なら **approve 経路**（手順 2 で approve を依頼してから auto-merge を張る）。それ以外（exit が 0 でない、
-   `<APPROVE_GATE>` が `ng:<理由>`、または未受領）は従来の経路で、approve は依頼しない。どちらの経路に
-   なったかと、従来の経路ならその理由（終了コードと stderr の 1 行、または `<APPROVE_GATE>` の値）を
+   または `<APPROVE_GATE>` が入力節の approve 経路の条件を満たさない: `ng:<理由>`・欠落・重複・不正値）は
+   従来の経路で、approve は依頼しない。どちらの経路に
+   なったかと、従来の経路ならその理由（終了コードと stderr、または `<APPROVE_GATE>` の値か欠落・重複・
+   不正値のどれだったか）を
    手順 4 / 5 の報告に書く。
 1. **CI 確認**: `gh-pr-checks <PR>` を実行する（raw `gh pr checks` は使わない。fine-grained PAT では
    必ず失敗する）。返る JSON の **`has_failure` が `true` なら auto-merge を有効化しない** → 手順 5 へ
