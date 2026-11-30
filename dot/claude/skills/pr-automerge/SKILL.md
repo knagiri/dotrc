@@ -26,7 +26,9 @@ allowed-tools: Read, Grep, Glob
 - **approve の依頼**（手順 0.5 で approve 経路になった PR）は **`gh-request-approval <PR> <HEAD_SHA>`** で
   repo の approve 用ワークフローを起動するだけで、merge の可否は決めない。App の approve は人の approve と
   同じく auto-merge が待つ条件の 1 つで、依頼しなかった・依頼が失敗したときも auto-merge は同じく
-  `gh-automerge` で張り、人の approve を待つ通常の流れになる。
+  `gh-automerge` で張る。そのとき auto-merge が何を待つかは repo の ruleset（required approvals と
+  dismiss stale reviews on push）で決まり、`gh-request-approval --enabled` はそれを確かめない（approve
+  経路の前提条件は `dotrc/docs/design/bot-approve-request.md`「前提条件: dismiss stale reviews が有効な repo」）。
 - 結果は **PR に投稿しない**。**session の最終メッセージとして出力するだけ**にする。raw `gh pr comment` は使わない。
 
 ## grant 変更を含む PR は auto-merge させない

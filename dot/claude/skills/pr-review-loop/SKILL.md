@@ -73,6 +73,9 @@ thread の resolve は reply コメントの投稿とは別物で、`gh-commands
 0. **自動レビューの待機と検出**: `gh-await-reviews <PR>` を実行する（内部で polling するので `sleep` は不要）。
    返る JSON の `head_sha` / `expected` / `observed` / `missing` / `last_activity_at` を保持する。`last_activity_at` を
    `LAST_SEEN` として記録する（これはイテレーション 1 の分。以降は手順 2.a-0 で毎イテレーション更新する）。
+   あわせて同じ呼び出しの `head_sha` を `REVIEWED_HEAD` として記録する。以降も `LAST_SEEN` を更新する
+   すべての箇所（手順 2.a-0・2.a-1 の再 dispatch 前・2.e）で、同じ呼び出しの `head_sha` を `REVIEWED_HEAD` に
+   入れる（判定役が読んだ HEAD。手順 3.a が比べる）。
    `observed` / `last_activity_at` は **現 HEAD（`head_sha`）宛の activity だけ**から計算される（review は
    宛先 commit が HEAD のもの、standalone comment は HEAD commit より新しいもの）。前 commit 宛の review で
    settle しないので、push 直後に呼んでも新 HEAD 宛の review を待つ。
@@ -375,6 +378,10 @@ thread の resolve は reply コメントの投稿とは別物で、`gh-commands
       戻り先のイテレーション先頭 = 手順 2.a-0 で更新される）。同じなら b へ進む。
       `last_activity_at` は現 HEAD 宛の activity から計算されるので、この比較は HEAD 基準になる。
       これがないと、判定役の実行中に届いた review を読まないまま先へ進んでしまう。
+      返った `head_sha` が `REVIEWED_HEAD` と異なるときも、判定役が読んだ後に commit が積まれているので
+      同じく手順 2 に戻る。新 HEAD 宛の activity がまだ無いと `last_activity_at` は null になり、時刻の
+      比較だけでは新しいと判定されないまま、未レビューの HEAD に b の収束行（`approve_gate` を含む）が
+      付くため。
       上限に達していて手順 2 に戻れないときは、収束とせず手順 4（停止・報告）へ抜ける。
    b. **収束の最終サマリ出力**: 全イテレーションの「指摘→対応」（判定役の仕分けと修正役の変更）、最後の検出
       レポート（手順 0 または 2.a-0。読んだもの／`missing` だったもの）、手順 2.a-0.5 で dispatch した
@@ -895,6 +902,8 @@ thread の resolve は reply コメントの投稿とは別物で、`gh-commands
 `blocker: true` が 1 件でも残れば次イテレーションへ進む（理由は手順 2.c）。
 
 `approve_gate` も継続判定には使わない（`ng` は修正の対象ではなく、収束行に写して `pr-automerge` に渡すだけ）。
+`approve_gate` の欠落・不正値だけでは手順 2.b / 2.e の parse 失敗（スキーマ不一致）とせず、手順 3.b で
+`ng:判定なし` に正規化する。approve 経路を見送れば済む値で、イテレーションの消費や監査のやり直しを起こさないため。
 
 `severity` / `confidence` / `bot_severity` / `specialist_severity` は**継続判定（手順 2.c）には使わない**。終端条件は上記のとおり
 `blocker` の有無と `findings_to_fix`・実行する処置 / `made_changes` / `mergeable` だけで決まり、この 4 フィールドは
