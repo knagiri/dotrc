@@ -150,6 +150,7 @@ dadir="$stubdir/da"; mkdir -p "$dadir"
 cat >"$dadir/gh" <<'STUB'
 #!/usr/bin/env bash
 printf '[%s]\n' "$@" >>"$GH_ARGS_FILE"
+[ -z "${GH_CALLS_FILE:-}" ] || printf '%s\n' "$*" >>"$GH_CALLS_FILE"
 if [ "$1 $2" = "pr merge" ]; then
   case " $* " in *" --disable-auto "*) [ "${GH_DISABLE_STICKS:-1}" = 0 ] || : >"$GH_STUB_DIR/off" ;; esac
   exit 0
@@ -325,19 +326,30 @@ am_mise_roots_are_main() {  # <mise args file> -> every mise -C names the main c
   [ "$(grep -cxF '[mise:-C]' "$1")" -ge 1 ] || return 1
   [ "$(grep -A1 -xF '[mise:-C]' "$1" | grep -vxF -e '[mise:-C]' -e '--' | sort -u)" = "[mise:$am_main_real]" ]
 }
-am_check_mainroot() {  # every mise -C names the main checkout, for both forms
-  local m="$amsdir/mise-args"
-  : >"$m"; : >"$amsdir/args"; : >"$amsdir/calls"
-  ( cd "$am_main/.worktrees/wt" && env MISE_ARGS_FILE="$m" GH_ARGS_FILE="$amsdir/args" \
-      GH_CALLS_FILE="$amsdir/calls" PATH="$amsdir:$PATH" "$1/gh-automerge" 42 "$am_sha" ) >/dev/null 2>&1
-  [ -s "$amsdir/calls" ] || return 1
-  am_mise_roots_are_main "$m" || return 1
+am_gh_all_via_mise() {  # <calls file> <mise args file> -> every gh call was started by a mise call
+  [ -s "$1" ] && [ "$(wc -l <"$1")" -eq "$(grep -cxF '[mise:-C]' "$2")" ]
+}
+am_check_mainroot() {  # every mise -C names the main checkout, and no gh call bypasses mise, for all forms
+  local m="$amsdir/mise-args" msg
+  # --auto, then the clean-status fallback (a direct merge): the fallback needs
+  # the --auto call to be refused, which GH_AUTO_FAIL_MSG makes the stub do.
+  for msg in "" "$am_clean"; do
+    : >"$m"; : >"$amsdir/args"; : >"$amsdir/calls"
+    ( cd "$am_main/.worktrees/wt" && env MISE_ARGS_FILE="$m" GH_ARGS_FILE="$amsdir/args" GH_AUTO_FAIL_MSG="$msg" \
+        GH_CALLS_FILE="$amsdir/calls" PATH="$amsdir:$PATH" "$1/gh-automerge" 42 "$am_sha" ) >/dev/null 2>&1
+    [ -s "$amsdir/calls" ] || return 1
+    am_mise_roots_are_main "$m" || return 1
+    am_gh_all_via_mise "$amsdir/calls" "$m" || return 1
+  done
+  # the fallback really ran as a direct merge through the stub
+  [ "$(grep -c '^pr merge' "$amsdir/calls")" -eq 2 ] || return 1
   # --disable runs against the da stub, which reads an enabled auto-merge and
   # then disables it: the call reaches --disable-auto, all of it through the main checkout.
-  : >"$m"; : >"$dadir/args"; rm -f "$dadir/off"
+  : >"$m"; : >"$dadir/args"; : >"$dadir/calls"; rm -f "$dadir/off"
   ( cd "$am_main/.worktrees/wt" && env MISE_ARGS_FILE="$m" GH_ARGS_FILE="$dadir/args" GH_STUB_DIR="$dadir" \
-      GH_PR_STATE=OPEN GH_AUTO_ON=1 GH_DISABLE_STICKS=1 PATH="$dadir:$PATH" "$1/gh-automerge" --disable 42 ) >/dev/null 2>&1
+      GH_CALLS_FILE="$dadir/calls" GH_PR_STATE=OPEN GH_AUTO_ON=1 GH_DISABLE_STICKS=1 PATH="$dadir:$PATH" "$1/gh-automerge" --disable 42 ) >/dev/null 2>&1
   [ $? -eq 0 ] && da_disabled || return 1
+  am_gh_all_via_mise "$dadir/calls" "$m" || return 1
   am_mise_roots_are_main "$m"
 }
 am_check_outside() {  # outside a working tree -> 1 before any gh call
@@ -361,6 +373,10 @@ da_mutant shaexit1 's/^  exit 6$/  exit 1/' am_check_shamismatch
 da_mutant shaignored 's/^  want_sha="\$2"$/  :/' am_check_shamismatch
 da_mutant noshacheck 's/\[\[ ! "\$2" =~ \^\[0-9a-f\]{40}\$ \]\]/false/' am_check_badsha
 da_mutant reporoot 's/root="\$(gh_mise_main_root)"/root="$(gh_mise_repo_root)"/' am_check_mainroot
+# a bare gh in place of gh_mise runs from the worktree's cwd with the caller's env
+da_mutant bareauto 's/^gh_mise pr merge --auto --merge/gh pr merge --auto --merge/' am_check_mainroot
+da_mutant baredirect 's/^gh_mise pr merge --merge --match-head-commit/gh pr merge --merge --match-head-commit/' am_check_mainroot
+da_mutant baredisable 's/gh_mise pr merge --disable-auto "\$pr"/gh pr merge --disable-auto "$pr"/' am_check_mainroot
 
 # gh-resolve-thread: valid id issues resolveReviewThread mutation with threadId.
 GH_ARGS_FILE="$stubdir/args" PATH="$stubdir:$PATH" "$bindir/gh-resolve-thread" 'PRRT_kwABC-_=' >/dev/null 2>&1; rc=$?
