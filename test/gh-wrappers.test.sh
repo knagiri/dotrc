@@ -321,18 +321,24 @@ git init -q -b main "$am_main"
 git -C "$am_main" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m init
 git -C "$am_main" worktree add -q -b wt "$am_main/.worktrees/wt" 2>/dev/null
 am_main_real="$(cd "$am_main" && pwd -P)"
+am_mise_roots_are_main() {  # <mise args file> -> every mise -C names the main checkout
+  [ "$(grep -cxF '[mise:-C]' "$1")" -ge 1 ] || return 1
+  [ "$(grep -A1 -xF '[mise:-C]' "$1" | grep -vxF -e '[mise:-C]' -e '--' | sort -u)" = "[mise:$am_main_real]" ]
+}
 am_check_mainroot() {  # every mise -C names the main checkout, for both forms
-  local m="$amsdir/mise-args" form
-  for form in "42 $am_sha" "--disable 42"; do
-    : >"$m"; : >"$amsdir/args"; : >"$amsdir/calls"
-    # shellcheck disable=SC2086
-    ( cd "$am_main/.worktrees/wt" && env MISE_ARGS_FILE="$m" GH_ARGS_FILE="$amsdir/args" \
-        GH_CALLS_FILE="$amsdir/calls" PATH="$amsdir:$PATH" "$1/gh-automerge" $form ) >/dev/null 2>&1
-    [ -s "$amsdir/calls" ] || return 1
-    [ "$(grep -cxF '[mise:-C]' "$m")" -ge 1 ] || return 1
-    [ "$(grep -A1 -xF '[mise:-C]' "$m" | grep -vxF -e '[mise:-C]' -e '--' | sort -u)" = "[mise:$am_main_real]" ] \
-      || return 1
-  done
+  local m="$amsdir/mise-args"
+  : >"$m"; : >"$amsdir/args"; : >"$amsdir/calls"
+  ( cd "$am_main/.worktrees/wt" && env MISE_ARGS_FILE="$m" GH_ARGS_FILE="$amsdir/args" \
+      GH_CALLS_FILE="$amsdir/calls" PATH="$amsdir:$PATH" "$1/gh-automerge" 42 "$am_sha" ) >/dev/null 2>&1
+  [ -s "$amsdir/calls" ] || return 1
+  am_mise_roots_are_main "$m" || return 1
+  # --disable runs against the da stub, which reads an enabled auto-merge and
+  # then disables it: the call reaches --disable-auto, all of it through the main checkout.
+  : >"$m"; : >"$dadir/args"; rm -f "$dadir/off"
+  ( cd "$am_main/.worktrees/wt" && env MISE_ARGS_FILE="$m" GH_ARGS_FILE="$dadir/args" GH_STUB_DIR="$dadir" \
+      GH_PR_STATE=OPEN GH_AUTO_ON=1 GH_DISABLE_STICKS=1 PATH="$dadir:$PATH" "$1/gh-automerge" --disable 42 ) >/dev/null 2>&1
+  [ $? -eq 0 ] && da_disabled || return 1
+  am_mise_roots_are_main "$m"
 }
 am_check_outside() {  # outside a working tree -> 1 before any gh call
   local d="$stubdir/am-nogit"; mkdir -p "$d"

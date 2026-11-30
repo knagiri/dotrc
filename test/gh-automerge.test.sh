@@ -13,6 +13,7 @@ sandbox_assert
 bindir="$here/../bin"
 fail=0
 RUN_ENV=()
+RUN_ARGS=()  # extra arguments after the PR number (e.g. the head SHA)
 
 work="$(mktemp -d)"
 trap 'sandbox_cleanup; rm -rf "$work"' EXIT
@@ -434,7 +435,7 @@ run() {  # run <bindir> <fixture> -> sets rc, out (stderr), merge log in $work/m
   : >"$work/merges"; : >"$work/api"; : >"$work/ref"
   out="$(env GH_FIX="$fix/$2" GH_REF_LOG="$work/ref" GH_BASE="$BASE" GH_HEAD="$HEAD" GH_MERGE_LOG="$work/merges" \
     GH_API_LOG="$work/api" GH_DIFF_FAIL="$([ "$2" = diff_fail ] && echo 1 || echo 0)" "${RUN_ENV[@]}" \
-    PATH="$stub:$PATH" "$1/gh-automerge" 42 2>&1 >/dev/null)"
+    PATH="$stub:$PATH" "$1/gh-automerge" 42 ${RUN_ARGS[@]+"${RUN_ARGS[@]}"} 2>&1 >/dev/null)"
   rc=$?
 }
 merged() { [ -s "$work/merges" ]; }
@@ -465,6 +466,11 @@ check_fallback_pin() {
     && [ "$(grep -cxF "[$HEAD]" "$work/merges")" -eq 2 ]
 }
 check_settings()      { stopped "$1" settings dot/claude/settings.json; }
+# Given the head the PR has, the grant gate still applies: a matching SHA is not a pass.
+check_settings_sha() {
+  RUN_ARGS=("$HEAD"); stopped "$1" settings dot/claude/settings.json
+  local r=$?; RUN_ARGS=(); return $r
+}
 check_allowed_tools() { stopped "$1" allowed_tools "$skill: frontmatter changed"; }
 check_new_skill()     { stopped "$1" new_skill "$skill: new file"; }
 check_body_only()     { passed "$1" body_only; }
@@ -563,7 +569,7 @@ if [ "$(PATH="$stub:$PATH" command -v gh)" = "$stub/gh" ] && check_unrelated "$b
   echo "ok: control: gh resolves to the stub and the merge call is captured by it"
 else echo "FAIL: control: gh=$(PATH="$stub:$PATH" command -v gh) rc=$rc out=$out"; fail=1; fi
 
-for c in settings allowed_tools new_skill body_only unrelated diff_fail agent empty fallback_pin \
+for c in settings settings_sha allowed_tools new_skill body_only unrelated diff_fail agent empty fallback_pin \
   cmd_fm agent_sub blank_first symlink symlink_other multi rename_settings rename_skill copy_skill head_404 \
   settings_names big_body deleted_skill mode_settings mode_readme binary quoted weird_line \
   preamble hunk_dash view_fail view_null moved_base slash_base bad_branch ref_fail tip_null compare_range truncated changed_nan changed_300; do
@@ -597,6 +603,7 @@ mutant nofmextract check_allowed_tools 's/^    NR == 1 { l = \$0;/    NR == 1 { 
   's/END { if (!open) exit 3; if (!closed) exit 2 }/END { }/'
 mutant nodifffail check_diff_fail 's/|| gate_refuse "could not read the diff/|| true "could not read the diff/'
 mutant noempty check_empty 's/^\[ "\$nfiles" -gt 0 \] ||/true ||/'
+mutant noshagate check_settings_sha 's,^\[ "\${#reasons\[@\]}" -eq 0 \] ||,[ "${#reasons[@]}" -eq 0 ] || [ -n "$want_sha" ] ||,'
 mutant exit1 check_settings 's/^  exit 5$/  exit 1/'
 mutant nopin check_unrelated 's/ --match-head-commit "\$head_oid" "\$pr" 2>/ "$pr" 2>/'
 mutant nopin_fallback check_fallback_pin 's/^gh_mise pr merge --merge --match-head-commit "\$head_oid" "\$pr"$/gh_mise pr merge --merge "$pr"/'

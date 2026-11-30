@@ -146,7 +146,7 @@ fi
 # is loaded even in a non-interactive process; see bin/lib/gh-mise.sh.
 . "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/gh-mise.sh"
 root="$(gh_mise_main_root)" || {
-  echo "gh-automerge: $PWD is not in a git working tree" >&2
+  echo "gh-automerge: cannot resolve the main working tree for $PWD (not a checkout, a submodule/bare/separate git dir, or git failed)" >&2
   exit 1
 }
 gh_mise_use "$root"
