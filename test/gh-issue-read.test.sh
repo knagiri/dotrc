@@ -97,9 +97,10 @@ if [ "$pos_ok" -eq 1 ]; then echo "ok: the forms the consumers use reach gh"
 else echo "FAIL: consumer forms"; fail=1; fi
 
 # The issue call goes through `mise exec -C <repo root> --` with MISE_ENV=gh.
+# MISE_ENV is unset for the caller so the stub records only what gh_mise sets.
 viamise() {  # viamise <bindir>; 0 iff the issue call is run by mise with MISE_ENV=gh
   : >"$tmp/args"; : >"$tmp/mise-args"
-  env MISE_ENV=gh MISE_ARGS_FILE="$tmp/mise-args" GH_ARGS_FILE="$tmp/args" PATH="$stubdir:$PATH" \
+  env -u MISE_ENV MISE_ARGS_FILE="$tmp/mise-args" GH_ARGS_FILE="$tmp/args" PATH="$stubdir:$PATH" \
     "$1/gh-issue-read" view 3 >/dev/null 2>&1 || return 1
   local root; root="$(cd "$bindir/.." && pwd -P)"
   grep -qxF '[mise:MISE_ENV=gh]' "$tmp/mise-args" \
@@ -120,6 +121,13 @@ if cmp -s "$bindir/gh-issue-read" "$bare/gh-issue-read"; then
 elif ! viamise "$bare"; then
   echo "ok: a bare gh issue call is caught (the via-mise case is discriminating)"
 else echo "FAIL: bare-gh mutant still passed"; fail=1; fi
+nogh="$tmp/mut-noenv"; rm -rf "$nogh"; mkdir -p "$nogh"; cp -a "$bindir/." "$nogh/"
+sed 's/MISE_ENV=gh mise exec/mise exec/' "$bindir/lib/gh-mise.sh" >"$nogh/lib/gh-mise.sh"
+if cmp -s "$bindir/lib/gh-mise.sh" "$nogh/lib/gh-mise.sh"; then
+  echo "FAIL: the no-MISE_ENV mutant is identical; the check above is a no-op"; fail=1
+elif ! viamise "$nogh"; then
+  echo "ok: dropping MISE_ENV=gh from gh_mise is caught"
+else echo "FAIL: no-MISE_ENV mutant still passed"; fail=1; fi
 
 # --help forms exit 0 without calling gh.
 for c in "-h" "--help" "view --help" "view -h"; do
