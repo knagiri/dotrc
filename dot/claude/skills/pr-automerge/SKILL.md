@@ -133,7 +133,7 @@ grant 変更があれば merge を撃たずに exit 5 で返す（判定条件�
    「いつか通る」まで再実行して押し通す方向へ倒れる。1 回で直らないなら一過性ではないので、
    そこで人間へ返すのが正しい。
 2. **auto-merge 有効化**: `has_failure` が `false` なら、下の PR 本文の確認を済ませたうえで、approve 経路では
-   まず `gh-request-approval <PR> <HEAD_SHA>` を実行する（ワークフローを起動したら返る）。非 0 なら終了コードの
+   まず `gh-request-approval <PR> <HEAD_SHA>` を実行する（ワークフローの dispatch が受け付けられたら返る。run の登録は確かめない）。非 0 なら終了コードの
    意味（ラッパーのヘッダの Exit codes）と stderr の 1 行を手順 4 / 5 の報告に書き、そのまま先へ進む。
    続けて、経路と `gh-request-approval` の終了コードに関わらず `gh-automerge <PR> <HEAD_SHA>` を実行する
    （内部で、grant ゲートが PR を読んだあと `gh pr merge --auto --merge --match-head-commit <HEAD_SHA>`。clean 拒否の
