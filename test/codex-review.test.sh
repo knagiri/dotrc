@@ -100,7 +100,7 @@ run() {
   out="$work/stdout"
   env CODEX_ARGS="$work/args" CODEX_STDIN="$work/stdin" CODEX_PWD="$work/pwd" \
     CODEX_REVIEW_PLUGIN_ROOT="$plugins" PATH="$stub:$PATH" \
-    "$bin" "$@" >"$out" 2>"$work/stderr"
+    timeout 60 "$bin" "$@" >"$out" 2>"$work/stderr"  # a regression that blocks (e.g. on a FIFO) fails instead of hanging
   rc=$?
 }
 ok() { echo "ok: $1"; }
@@ -294,6 +294,9 @@ CODEX_STUB_OUT="{\"findings\":[$f],\"extra\":1}" run 42 code-reviewer
 [ "$rc" = 5 ] && [ ! -s "$out" ] && ok "extra top-level key exits 5" || ng "extra top-level key"
 CODEX_STUB_OUT="{\"findings\":[$(jq -c '.confidence = "0.5"' <<<"$f")]}" run 42 code-reviewer
 [ "$rc" = 5 ] && [ ! -s "$out" ] && ok "string confidence exits 5" || ng "string confidence"
+# The schema says line is an integer or null: 1.5 is not one.
+CODEX_STUB_OUT="{\"findings\":[$(jq -c '.line = 1.5' <<<"$f")]}" run 42 code-reviewer
+[ "$rc" = 5 ] && [ ! -s "$out" ] && ok "a non-integer line exits 5" || ng "fractional line"
 
 # The output says which PR state it reviewed.
 CODEX_STUB_OUT="$good" run 42 code-reviewer
@@ -341,6 +344,17 @@ jq -n --arg u "$plugins/1.0.9" --arg o "$plugins/1.0.10" '{plugins: {"pr-review-
 CODEX_STUB_OUT="$good" run 42 code-reviewer
 [ "$rc" = 0 ] && grep -qF 'BODY_OF_1.0.9' "$work/stdin" && ! grep -qF 'BODY_OF_1.0.10' "$work/stdin" \
   && ok "the user-scope install is chosen over an earlier project-scope one" || ng "user scope"
+# ... also as the first element, and with non-object elements mixed in.
+jq -n --arg u "$plugins/1.0.9" --arg o "$plugins/1.0.10" '{plugins: {"pr-review-toolkit@claude-plugins-official": [
+  {scope: "user", installPath: $u}, {scope: "project", projectPath: "/x", installPath: $o}]}}' >"$inst"
+CODEX_STUB_OUT="$good" run 42 code-reviewer
+[ "$rc" = 0 ] && grep -qF 'BODY_OF_1.0.9' "$work/stdin" && ! grep -qF 'BODY_OF_1.0.10' "$work/stdin" \
+  && ok "a user-scope install at the head of the array is chosen" || ng "user scope first"
+jq -n --arg u "$plugins/1.0.9" --arg o "$plugins/1.0.10" '{plugins: {"pr-review-toolkit@claude-plugins-official": [
+  "junk", null, 7, {scope: "project", projectPath: "/x", installPath: $o}, {scope: "user", installPath: $u}, ["x"]]}}' >"$inst"
+CODEX_STUB_OUT="$good" run 42 code-reviewer
+[ "$rc" = 0 ] && grep -qF 'BODY_OF_1.0.9' "$work/stdin" && ! grep -qF 'BODY_OF_1.0.10' "$work/stdin" \
+  && ok "non-object array elements are skipped when picking the user-scope install" || ng "non-object elements"
 # installed_plugins.json present but unusable: exit 3, never the cache's newest.
 # inst_case <name> <content of installed_plugins.json>
 inst_case() {
@@ -357,11 +371,27 @@ inst_case "with a relative installPath" '{"plugins": {"pr-review-toolkit@claude-
 inst_case "with a missing installPath dir" "$(jq -n --arg p "$work/no-such-dir" '{plugins: {"pr-review-toolkit@claude-plugins-official": [{scope: "user", installPath: $p}]}}')"
 inst_case "with a non-array plugin entry" "$(jq -n --arg p "$plugins/1.0.9" '{plugins: {"pr-review-toolkit@claude-plugins-official": {scope: "user", installPath: $p}}}')"
 printf '{}' >"$inst"; chmod 000 "$inst"
-CODEX_STUB_OUT="$good" run 42 code-reviewer
+if [ -r "$inst" ]; then
+  echo "skip: installed_plugins.json is readable despite chmod 000 (running as root?); unreadable-file case not run"
+else
+  CODEX_STUB_OUT="$good" run 42 code-reviewer
+  [ "$rc" = 3 ] && ! codex_ran && grep -qF 'cannot read' "$work/stderr" \
+    && ok "an unreadable installed_plugins.json exits 3" || ng "unreadable installed_plugins.json"
+fi
 chmod 644 "$inst"
-[ "$rc" = 3 ] && ! codex_ran && grep -qF 'cannot read' "$work/stderr" \
-  && ok "an unreadable installed_plugins.json exits 3" || ng "unreadable installed_plugins.json"
 rm -f "$inst"
+# An entry that is not a regular file is an install record that cannot be read, not
+# an absent one: the cache (usable here) must not be used instead.
+# nonfile_case <name>: $inst is what the caller just set up.
+nonfile_case() {
+  CODEX_STUB_OUT="$good" run 42 code-reviewer
+  [ "$rc" = 3 ] && ! codex_ran && [ ! -s "$out" ] && grep -qF "$inst" "$work/stderr" \
+    && ! grep -qF 'fell back' "$work/stderr" \
+    && ok "installed_plugins.json as $1 exits 3 without falling back" || ng "installed_plugins.json as $1"
+}
+ln -s "$work/no-such-target" "$inst"; nonfile_case "a dangling symlink"; rm -f "$inst"
+mkdir "$inst"; nonfile_case "a directory"; rmdir "$inst"
+mkfifo "$inst"; nonfile_case "a FIFO"; rm -f "$inst"
 # Without the file the cache fallback is taken, and stderr says which version.
 CODEX_STUB_OUT="$good" run 42 code-reviewer
 [ "$rc" = 0 ] && grep -qF "fell back to $plugins/1.0.10" "$work/stderr" \
@@ -405,6 +435,20 @@ CODEX_STUB_OUT="$good" run 42 pr-test-analyzer
 CODEX_STUB_OUT='{"findings":[]}' run 42 code-reviewer
 [ "$rc" = 0 ] && jq -e '.findings == []' "$out" >/dev/null && ok "empty findings succeed" || ng "empty findings"
 
+# A missing or non-compiling findings lib stops the run with exit 6 before codex
+# is started, not with exit 5 after a review was spent. Run copies of the script
+# whose lib dir is broken in each way.
+brk="$work/brk"; mkdir -p "$brk"; cp "$bin" "$brk/codex-review"; cp -r "$here/../bin/lib" "$brk/lib"
+rm -f "$brk/lib/codex-review-findings.jq"
+bin_orig="$bin"; bin="$brk/codex-review"
+CODEX_STUB_OUT="$good" run 42 code-reviewer
+[ "$rc" = 6 ] && ! codex_ran && [ ! -s "$out" ] && grep -qF 'codex-review-findings.jq' "$work/stderr" \
+  && ok "a missing findings lib exits 6 without running codex" || ng "missing lib"
+printf 'def valid_finding: (;\n' >"$brk/lib/codex-review-findings.jq"
+CODEX_STUB_OUT="$good" run 42 code-reviewer
+[ "$rc" = 6 ] && ! codex_ran && [ ! -s "$out" ] && ok "a findings lib that does not compile exits 6 without running codex" || ng "broken lib"
+bin="$bin_orig"
+
 # --new-dir. HOME is $outhome (outside /tmp) so that ~/.claude/jobs is a root of
 # its own. new_dir [VAR=value ...]: runs `codex-review --new-dir` under env with
 # CLAUDE_JOB_DIR unset unless given; sets rc and nd (the printed path).
@@ -416,35 +460,68 @@ new_dir() {
   nd="$(cat "$out")"
 }
 tmp_real="$(readlink -f /tmp)"
+# nd_made_in <parent>: true iff $nd is a dir named <parent>/codex-review.XXXXXX,
+# the form --new-dir makes. Anything the test removes or writes into must pass it,
+# so a regression that prints some other path cannot make the test delete it.
+nd_made_in() { [ -d "$nd" ] && [ "$(dirname "$nd")" = "$1" ] && [[ "$(basename "$nd")" == codex-review.?????? ]]; }
+# rm_nd <parent>: remove $nd, only if nd_made_in <parent>.
+rm_nd() { if nd_made_in "$1"; then rm -rf "$nd"; fi; }
 mkdir -p "$outhome/.claude/jobs/j2"
 new_dir CLAUDE_JOB_DIR="$outhome/.claude/jobs/j2"
-[ "$rc" = 0 ] && [ "$(wc -l <"$out")" = 1 ] && [ -d "$nd" ] && ! codex_ran \
-  && case "$nd" in "$outhome/.claude/jobs/j2/tmp/codex-review."*) true ;; *) false ;; esac \
+jobtmp="$(readlink -f "$outhome/.claude/jobs/j2")/tmp"
+[ "$rc" = 0 ] && [ "$(wc -l <"$out")" = 1 ] && nd_made_in "$jobtmp" && ! codex_ran && [ ! -s "$work/stderr" ] \
   && ok "--new-dir creates the dir under <CLAUDE_JOB_DIR>/tmp" || ng "new-dir job dir: $nd"
 # A prohibitions file written into it is accepted by a review.
-printf 'NEWDIR_PROHIBITION\n' >"$nd/prohibitions.txt"
-HOME="$outhome" CODEX_STUB_OUT="$good" run 42 code-reviewer "$nd/prohibitions.txt"
-[ "$rc" = 0 ] && grep -qF NEWDIR_PROHIBITION "$work/stdin" \
-  && ok "a prohibitions file in the --new-dir dir is accepted" || ng "new-dir prohibitions"
+if nd_made_in "$jobtmp"; then
+  printf 'NEWDIR_PROHIBITION\n' >"$nd/prohibitions.txt"
+  HOME="$outhome" CODEX_STUB_OUT="$good" run 42 code-reviewer "$nd/prohibitions.txt"
+  [ "$rc" = 0 ] && grep -qF NEWDIR_PROHIBITION "$work/stdin" \
+    && ok "a prohibitions file in the --new-dir dir is accepted" || ng "new-dir prohibitions"
+fi
 nd1="$nd"; new_dir CLAUDE_JOB_DIR="$outhome/.claude/jobs/j2"
-[ "$rc" = 0 ] && [ -d "$nd" ] && [ "$nd" != "$nd1" ] && ok "--new-dir makes a new dir each run" || ng "new-dir fresh"
-# Without CLAUDE_JOB_DIR, or with one outside the roots, the dir goes to /tmp and
-# nothing is created under the job dir.
+[ "$rc" = 0 ] && nd_made_in "$jobtmp" && [ "$nd" != "$nd1" ] && ok "--new-dir makes a new dir each run" || ng "new-dir fresh"
+# A CLAUDE_JOB_DIR reached through a symlink: the printed path is the resolved one.
+ln -s "$outhome/.claude/jobs/j2" "$outhome/.claude/jobs/j2-link"
+new_dir CLAUDE_JOB_DIR="$outhome/.claude/jobs/j2-link"
+[ "$rc" = 0 ] && nd_made_in "$jobtmp" && [ "$nd" = "$(readlink -f "$nd")" ] \
+  && ok "--new-dir prints the readlink -f path when CLAUDE_JOB_DIR is a symlink" || ng "new-dir symlinked job dir: $nd"
+# Without CLAUDE_JOB_DIR the dir goes directly under /tmp, silently.
 new_dir
-[ "$rc" = 0 ] && [ -d "$nd" ] && [ "$(dirname "$nd")" = "$tmp_real" ] \
+[ "$rc" = 0 ] && nd_made_in "$tmp_real" && [ ! -s "$work/stderr" ] \
   && ok "--new-dir without CLAUDE_JOB_DIR creates the dir directly under /tmp" || ng "new-dir unset: $nd"
-rm -rf "$nd"
+rm_nd "$tmp_real"
+# A CLAUDE_JOB_DIR that is set but not usable falls back to /tmp, saying why on
+# stderr, and creates nothing under the job dir.
 outjob="$outhome/elsewhere/job"; mkdir -p "$outjob"
 new_dir CLAUDE_JOB_DIR="$outjob"
-[ "$rc" = 0 ] && [ "$(dirname "$nd")" = "$tmp_real" ] && [ ! -e "$outjob/tmp" ] \
-  && ok "--new-dir ignores a CLAUDE_JOB_DIR outside the roots" || ng "new-dir outside: $nd"
-rm -rf "$nd"
+[ "$rc" = 0 ] && nd_made_in "$tmp_real" && [ ! -e "$outjob/tmp" ] && grep -qF 'not using CLAUDE_JOB_DIR' "$work/stderr" \
+  && ok "--new-dir with a CLAUDE_JOB_DIR outside the roots uses /tmp and says why" || ng "new-dir outside: $nd"
+rm_nd "$tmp_real"
 # A job dir under the roots whose tmp/ is a symlink leading outside them is not used.
 mkdir -p "$outhome/.claude/jobs/j3"; ln -s "$outjob" "$outhome/.claude/jobs/j3/tmp"
 new_dir CLAUDE_JOB_DIR="$outhome/.claude/jobs/j3"
-[ "$rc" = 0 ] && [ "$(dirname "$nd")" = "$tmp_real" ] && [ -z "$(ls -A "$outjob")" ] \
-  && ok "--new-dir ignores a job tmp/ that resolves outside the roots" || ng "new-dir tmp symlink: $nd"
-rm -rf "$nd"
+[ "$rc" = 0 ] && nd_made_in "$tmp_real" && [ -z "$(ls -A "$outjob")" ] && grep -qF 'resolves outside' "$work/stderr" \
+  && ok "--new-dir with a job tmp/ that resolves outside the roots uses /tmp and says why" || ng "new-dir tmp symlink: $nd"
+rm_nd "$tmp_real"
+# mkdir failing (tmp is a regular file) is reported with mkdir's own message, then /tmp.
+mkdir -p "$outhome/.claude/jobs/j4"; : >"$outhome/.claude/jobs/j4/tmp"
+new_dir CLAUDE_JOB_DIR="$outhome/.claude/jobs/j4"
+[ "$rc" = 0 ] && nd_made_in "$tmp_real" && grep -qF 'not using CLAUDE_JOB_DIR' "$work/stderr" && grep -qF 'mkdir:' "$work/stderr" \
+  && ok "--new-dir with an uncreatable job tmp/ reports mkdir's message and uses /tmp" || ng "new-dir mkdir failure: $nd"
+rm_nd "$tmp_real"
+# A job tmp/ that exists but is not writable: mktemp fails, and /tmp is used with
+# the reason on stderr (not an exit 6).
+mkdir -p "$outhome/.claude/jobs/j5/tmp"; chmod 555 "$outhome/.claude/jobs/j5/tmp"
+if [ -w "$outhome/.claude/jobs/j5/tmp" ]; then
+  echo "skip: a chmod 555 dir is writable (running as root?); unwritable job tmp/ case not run"
+else
+  new_dir CLAUDE_JOB_DIR="$outhome/.claude/jobs/j5"
+  [ "$rc" = 0 ] && nd_made_in "$tmp_real" && grep -qF 'not using CLAUDE_JOB_DIR' "$work/stderr" && grep -qF 'mktemp' "$work/stderr" \
+    && [ "$(wc -l <"$out")" = 1 ] \
+    && ok "--new-dir with an unwritable job tmp/ reports mktemp's message and uses /tmp" || ng "new-dir unwritable tmp: $nd"
+  rm_nd "$tmp_real"
+fi
+chmod 755 "$outhome/.claude/jobs/j5/tmp"
 out="$work/stdout"
 env PATH="$stub:$PATH" "$bin" --new-dir extra >"$out" 2>"$work/stderr"; rc=$?
 [ "$rc" = 1 ] && [ ! -s "$out" ] && ok "--new-dir with another argument is rejected" || ng "new-dir extra arg"

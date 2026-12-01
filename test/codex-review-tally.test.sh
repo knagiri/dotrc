@@ -151,9 +151,28 @@ check '.codex_excluded == {"code-reviewer": "pr_mismatch", "pr-test-analyzer": "
     "comment-analyzer": "pr_mismatch", "silent-failure-hunter": "invalid_json", "type-design-analyzer": "perspective_mismatch"}' \
   && ok "each rejected output carries its reason" || ng "exclusion reasons: $rec"
 # A file present for a perspective whose toolkit side did not complete is still reported.
+before="$(wc -l <"$log")"
 run 42 "$verdict" "" "$stale"
 rec="$(tail -n 1 "$log")"
-check '(.codex_excluded | keys | length) == 5' && ok "rejected files are reported even without a toolkit pair" || ng "excluded without pair: $rec"
+[ "$rc" = 0 ] && [ "$(wc -l <"$log")" = "$((before + 1))" ] && check '.codex_failed == [] and (.codex_excluded | keys | length) == 5' \
+  && ok "rejected files are reported even without a toolkit pair" || ng "excluded without pair: $rec"
+# toolkit-ok names a perspective whose codex file does not exist: it is excluded as missing.
+mkdir -p "$work/nofile"
+run 42 "$verdict" code-reviewer "$work/nofile"
+rec="$(tail -n 1 "$log")"
+[ "$rc" = 0 ] && check '.codex_excluded == {"code-reviewer": "missing"} and .codex_failed == ["code-reviewer"]' \
+  && grep -qF 'codex:code-reviewer excluded: missing' "$work/stderr" \
+  && ok "a toolkit-ok perspective with no codex file is recorded as missing" || ng "missing: $rec"
+# A whitespace-only file holds no JSON value: empty, not multiple_values.
+mkdir -p "$work/ws"; printf ' \n\n' >"$work/ws/code-reviewer.json"
+run 42 "$verdict" code-reviewer "$work/ws"
+rec="$(tail -n 1 "$log")"
+[ "$rc" = 0 ] && check '.codex_excluded == {"code-reviewer": "empty"}' && ok "a whitespace-only codex file is empty" || ng "whitespace: $rec"
+# A single JSON value that is not an object.
+mkdir -p "$work/arr"; printf '[]\n' >"$work/arr/code-reviewer.json"
+run 42 "$verdict" code-reviewer "$work/arr"
+rec="$(tail -n 1 "$log")"
+[ "$rc" = 0 ] && check '.codex_excluded == {"code-reviewer": "not_object"}' && ok "a non-object JSON value is not_object" || ng "not_object: $rec"
 # Element-level and key-set checks, the same as codex-review's.
 # bad_out <name> <json>: code-reviewer's output is <json>; it must be codex_failed with schema_mismatch.
 bad_out() {
@@ -172,6 +191,9 @@ bad_out "a string confidence" "{$hdr,\"findings\":[$(jq -c '.confidence = "0.5"'
 bad_out "an extra top-level key" "{$hdr,\"findings\":[$fnd],\"usage\":null,\"extra\":1}"
 bad_out "no usage key" "{$hdr,\"findings\":[$fnd]}"
 bad_out "a string usage" "{$hdr,\"findings\":[$fnd],\"usage\":\"x\"}"
+bad_out "a non-integer line" "{$hdr,\"findings\":[$(jq -c '.line = 1.5' <<<"$fnd")],\"usage\":null}"
+bad_out "a string token count in usage" "{$hdr,\"findings\":[$fnd],\"usage\":{\"input_tokens\":\"10\"}}"
+bad_out "a negative token count in usage" "{$hdr,\"findings\":[$fnd],\"usage\":{\"output_tokens\":-1}}"
 # A well-formed finding with line null and usage null is accepted.
 printf '%s\n' "{$hdr,\"findings\":[$(jq -c '.line = null' <<<"$fnd")],\"usage\":null}" >"$stale/code-reviewer.json"
 run 42 "$verdict" code-reviewer "$stale"
@@ -184,15 +206,40 @@ cx_out "$multi" code-reviewer 42 "$sha" 1 1 1
 { printf '%s\n' '{"x":1}'; cat "$multi/code-reviewer.json"; } >"$multi/x" && mv "$multi/x" "$multi/code-reviewer.json"
 run 42 "$verdict" code-reviewer "$multi"
 rec="$(tail -n 1 "$log")"
-[ "$rc" = 0 ] && check '.pairs == [] and .codex_failed == ["code-reviewer"]' \
-  && ok "codex output with several JSON values is codex_failed" || ng "multiple values: $rec"
+[ "$rc" = 0 ] && check '.pairs == [] and .codex_failed == ["code-reviewer"] and .codex_excluded == {"code-reviewer": "multiple_values"}' \
+  && ok "codex output with several JSON values is codex_failed (multiple_values)" || ng "multiple values: $rec"
 # Two objects that would each be accepted alone are not accepted when concatenated.
 cx_out "$multi" code-reviewer 42 "$sha" 1 1 1
 cat "$multi/code-reviewer.json" "$multi/code-reviewer.json" >"$multi/x" && mv "$multi/x" "$multi/code-reviewer.json"
 run 42 "$verdict" code-reviewer "$multi"
 rec="$(tail -n 1 "$log")"
-[ "$rc" = 0 ] && check '.pairs == [] and .codex_failed == ["code-reviewer"]' \
-  && ok "two valid JSON objects in one output are codex_failed" || ng "two valid values: $rec"
+[ "$rc" = 0 ] && check '.pairs == [] and .codex_failed == ["code-reviewer"] and .codex_excluded == {"code-reviewer": "multiple_values"}' \
+  && ok "two valid JSON objects in one output are codex_failed (multiple_values)" || ng "two valid values: $rec"
+
+# A well-formed output and one with a string token count in the same run: the bad
+# one is excluded as schema_mismatch, and the good one still pairs and is counted.
+mixu="$work/mixu"; mkdir -p "$mixu"
+cx_out "$mixu" code-reviewer 42 "$sha" 100 40 7
+printf '%s\n' "{$hdr,\"findings\":[],\"usage\":{\"input_tokens\":\"10\"}}" | jq -c '.perspective = "pr-test-analyzer"' >"$mixu/pr-test-analyzer.json"
+run 42 "$verdict" code-reviewer,pr-test-analyzer "$mixu"
+rec="$(tail -n 1 "$log")"
+[ "$rc" = 0 ] && check '.pairs == ["code-reviewer"] and .codex_excluded == {"pr-test-analyzer": "schema_mismatch"}
+    and .codex_usage == {"input_tokens": 100, "cached_input_tokens": 40, "output_tokens": 7}' \
+  && ok "a string token count excludes that output; the others are still recorded with their usage" || ng "mixed usage: $rec"
+
+# A missing or non-compiling findings lib stops the run (exit 3, nothing appended)
+# instead of reading every output as invalid_json. Run a copy of the script
+# whose lib dir is broken in each way.
+brk="$work/brk"; mkdir -p "$brk"; cp "$here/../bin/codex-review-tally" "$brk/"; cp -r "$here/../bin/lib" "$brk/lib"
+before="$(wc -l <"$log")"
+rm -f "$brk/lib/codex-review-findings.jq"
+env PATH="$stub:$PATH" "$brk/codex-review-tally" 42 "$verdict" code-reviewer "$cdir" >"$work/stdout" 2>"$work/stderr"; rc=$?
+[ "$rc" = 3 ] && [ "$(wc -l <"$log")" = "$before" ] && grep -qF 'codex-review-findings.jq' "$work/stderr" \
+  && ok "a missing findings lib exits 3 and appends nothing" || ng "missing lib"
+printf 'def valid_finding: (;\n' >"$brk/lib/codex-review-findings.jq"
+env PATH="$stub:$PATH" "$brk/codex-review-tally" 42 "$verdict" code-reviewer "$cdir" >"$work/stdout" 2>"$work/stderr"; rc=$?
+[ "$rc" = 3 ] && [ "$(wc -l <"$log")" = "$before" ] && grep -qF 'codex-review-findings.jq' "$work/stderr" \
+  && ok "a findings lib that does not compile exits 3 and appends nothing" || ng "broken lib"
 
 # Classification of mixed origins (any, not all; paired origins only). code-reviewer
 # and silent-failure-hunter are paired; comment-analyzer's codex side failed.

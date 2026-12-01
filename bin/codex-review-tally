@@ -27,9 +27,11 @@ set -euo pipefail
 #                   `perspective` equals the perspective, `pr` and `head_sha`
 #                   equal <PR#> and what gh reports now, every element of
 #                   `findings` passes the check codex-review applies
-#                   (bin/lib/codex-review-findings.jq), and `usage` is an
-#                   object or null. An empty, missing, or non-matching file
-#                   (earlier run, other PR or commit) means it failed.
+#                   (bin/lib/codex-review-findings.jq), and `usage` is null or
+#                   an object whose input_tokens / cached_input_tokens /
+#                   output_tokens, where present, are non-negative integers.
+#                   An empty, missing, or non-matching file (earlier run, other
+#                   PR or commit) means it failed.
 #
 # Adopted = every findings_to_fix item plus findings_gated items with
 # blocker: true; the remaining findings_gated items are not adopted.
@@ -54,13 +56,17 @@ set -euo pipefail
 #   toolkit_only_items: [{summary, severity, specialist_severity}],
 #   codex_only_items: [same], codex_usage: {input_tokens, cached_input_tokens,
 #   output_tokens}}
-# codex_failed: in <toolkit-ok> but without a codex output; toolkit_failed:
-# with a codex output but not in <toolkit-ok>. A perspective that failed on both
-# sides is in neither list. Only adopted items are listed.
+# codex_failed: in <toolkit-ok> but without a counted codex output (see
+# codex_excluded); toolkit_failed: with a counted codex output but not in
+# <toolkit-ok>. A perspective that failed on both sides is in neither list.
+# Only adopted items are listed.
 # codex_excluded: every perspective whose codex output was not counted although
 # it has a file or is in <toolkit-ok>, with the reason (also printed on
-# stderr): missing, empty, invalid_json, multiple_values, not_object,
-# perspective_mismatch, pr_mismatch, head_sha_mismatch or schema_mismatch.
+# stderr): missing (no file), empty (zero bytes or no JSON value, e.g. only
+# whitespace), invalid_json (the file cannot be read or parsed as JSON),
+# multiple_values, not_object, perspective_mismatch, pr_mismatch,
+# head_sha_mismatch or schema_mismatch. An output without `perspective` or `pr`
+# lands in perspective_mismatch / pr_mismatch, not in schema_mismatch.
 #
 # One record is appended per call, so the log holds one line per run of the
 # first-pass review; re-running a PR adds a line.
@@ -70,8 +76,9 @@ set -euo pipefail
 # codex-only adopted items per severity, codex usage).
 #
 # Exit codes: 0 ok / 1 bad arguments or input / 2 gh failed (nothing appended) /
-# 3 unexpected failure (jq missing, a broken log line, the record could not be
-# built; nothing appended).
+# 3 unexpected failure (jq missing, bin/lib/codex-review-findings.jq missing or
+# not compiling, a broken log line, the record could not be built; nothing
+# appended).
 # Requires gh and jq.
 
 perspectives=(code-reviewer pr-test-analyzer comment-analyzer silent-failure-hunter type-design-analyzer)
@@ -127,6 +134,10 @@ fi
 # shellcheck source=bin/lib/gh-mise.sh
 libdir="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib"
 . "$libdir/gh-mise.sh"
+# Compile the findings lib once: codex_reason below reads a jq failure as a bad
+# input file, which would hide a lib that is missing or broken.
+jq -n -L "$libdir" 'include "codex-review-findings"; empty' \
+  || { echo "codex-review-tally: cannot load $libdir/codex-review-findings.jq" >&2; exit 3; }
 gh_mise_use "$(gh_mise_repo_root)"
 repo="$(gh_mise repo view --json nameWithOwner --jq .nameWithOwner)" \
   || { echo "codex-review-tally: gh repo view failed" >&2; exit 2; }
@@ -142,9 +153,17 @@ sha="$(gh_mise pr view "$pr" --json headRefOid --jq .headRefOid)" \
 codex_reason() {
   [ -e "$1" ] || { echo missing; return; }
   [ -s "$1" ] || { echo empty; return; }
-  jq -r -s -L "$libdir" --arg p "$2" --argjson pr "$pr" --arg sha "$sha" '
+  # Only a successful jq's stdout is taken: a failure here (unreadable or
+  # unparsable file) is invalid_json. The lib was compiled once before the loop,
+  # so a missing or broken lib cannot be mistaken for a bad file.
+  local r
+  if r="$(jq -r -s -L "$libdir" --arg p "$2" --argjson pr "$pr" --arg sha "$sha" '
     include "codex-review-findings";
-    if length != 1 then "multiple_values"
+    def usage_ok: type == "null" or (type == "object"
+      and all(to_entries[] | select(.key | IN("input_tokens", "cached_input_tokens", "output_tokens"));
+        .value | type == "number" and (isinfinite or isnan | not) and . >= 0 and . == floor));
+    if length == 0 then "empty"
+    elif length != 1 then "multiple_values"
     else .[0]
       | if type != "object" then "not_object"
         elif .perspective != $p then "perspective_mismatch"
@@ -152,9 +171,13 @@ codex_reason() {
         elif .head_sha != $sha then "head_sha_mismatch"
         elif keys != ["findings", "head_sha", "perspective", "pr", "usage"]
           or (.findings | valid_findings | not)
-          or ((.usage | type) as $t | $t != "object" and $t != "null") then "schema_mismatch"
+          or (.usage | usage_ok | not) then "schema_mismatch"
         else "ok" end
-    end' "$1" 2>/dev/null || echo invalid_json
+    end' "$1" 2>/dev/null)"; then
+    echo "$r"
+  else
+    echo invalid_json
+  fi
 }
 # A perspective is reported as excluded when its codex output was rejected and
 # it either has a file or its toolkit side completed; a perspective neither side

@@ -146,12 +146,16 @@ thread の resolve は reply コメントの投稿とは別物で、`gh-commands
       **実行ごとに `codex-review --new-dir` で新しく作り**、stdout に出たパスをリテラルで使う。固定パスを
       使い回すと、今回走らせなかった観点や起動できなかった観点に前回の出力が残る。作成をラッパーに
       寄せているのは、`printenv` / `mkdir` / `mktemp` / `rm` を手順から無くすため（allowlist に無い
-      コマンドや `$VAR` の展開を含むコマンドは、人間不在の session を承認待ちで止める）。ラッパーは job の
-      dir の下に作れればそこに作り（job の削除で一緒に消える）、作れなければ `/tmp` に作る。`/tmp` に
-      作った場合（interactive session 等）の後始末は best-effort で、残りうる。
+      コマンドや `$VAR` の展開を含むコマンドは、人間不在の session を承認待ちで止める）。ラッパーは
+      `<CLAUDE_JOB_DIR>/tmp` が作れて禁止事項の基準の下に解決され、その下に作れればそこに作り（job の
+      削除で一緒に消える。`tmp/` の実体が job dir の外なら消えない）、作れなければ理由を stderr に出して
+      `/tmp` に作る。`/tmp` に作った dir は誰も消さず、残る。
       観点の選び方は上の toolkit の選び方をそのまま使い、別に持たない。`<PROHIBITIONS>` が渡されていれば原文を
       Write ツールで `<CODEX_DIR>/prohibitions.txt` に書いて第 3 引数に渡し、「なし」なら省く（ラッパーは
       禁止事項ファイルを一時ディレクトリの下でしか受け付けず、`--new-dir` が作る dir は常にその下にある）。
+      `codex-review --new-dir` が非 0 で終わった、または `prohibitions.txt` の Write が失敗したときは、
+      codex の起動と比較の記録（`codex-review-tally`）を省き、失敗した操作と終了コードを最終サマリに
+      残して toolkit 側を続ける。禁止事項を載せずに codex を走らせると不変条件が破れるため。
       それ以外（実装の意図・HOW・`<SCOPE>`）は渡さない（不変条件「author とは
       独立」。ラッパーは PR と観点の定義だけで prompt を組む）。
       toolkit agent と codex の全観点の終了を待ってから集約する。待たずに進むと遅い観点が恒常的に落ち、

@@ -60,7 +60,7 @@ findings は判定役を経て PR 上の記録へ写りうる。同じ読み取�
 `CLAUDE_CONFIG_DIR` 未設定時の job の既定の置き場で、設定されていれば `/tmp` を使う。
 
 もう 1 つ、観点の定義を読む plugin ディレクトリは env の 2 入力で変えられる。`CODEX_REVIEW_PLUGIN_ROOT`
-を設定すると `<dir>/<version>/agents/<観点>.md` が読まれる。`CLAUDE_CONFIG_DIR` を設定すると
+を設定すると（`installed_plugins.json` が無いときに限る）`<dir>/<version>/agents/<観点>.md` が読まれる。`CLAUDE_CONFIG_DIR` を設定すると
 `<config>/plugins/installed_plugins.json` の user scope の `installPath`（任意の絶対パスを取れる）か、そのファイルが無ければ既定の cache が
 使われ、`<installPath>/agents/<観点>.md` が codex へ送られうる。環境を制御できる呼び出し側には、どちらの
 入力でも任意のファイルを送る経路が残る。禁止事項の基準を固定しても、これらの入力は塞がっていない。
@@ -72,19 +72,26 @@ findings は判定役を経て PR 上の記録へ写りうる。同じ読み取�
 観点の定義の版は、`${CLAUDE_CONFIG_DIR:-~/.claude}/plugins/installed_plugins.json` が記録する
 pr-review-toolkit の install のうち、scope が `user` のもの（ちょうど 1 件）の `installPath` を使う。
 設定ディレクトリを実行中のものに合わせ、user scope を選ぶのは、toolkit agent が読む定義と揃えるため
-である。ファイルがあるのに読めない・JSON でない・user scope の install が 0 件か複数・`installPath` が
+である。ただし揃うのは project / local scope の install が無い場合に限り、project scope だけに
+install された環境では user scope が 0 件として止まる（exit 3）。
+エントリがあるのに通常ファイルとして読めない（リンク切れの symlink・ディレクトリ・FIFO を含む）・JSON でない・user scope の install が 0 件か複数・`installPath` が
 使えない場合は、cache へ fallback せず止める。黙って別の版へ落ちると、比較の両側が別の定義でレビュー
 したデータが混ざり、しかも記録からは見分けられないため。cache の `sort -V` 最大へ落ちるのは
-`installed_plugins.json` 自体が無い場合だけで、どの版へ落ちたかを stderr に出す（cache には旧版が
-残りうるので、toolkit 側と揃う保証は無い。`CODEX_REVIEW_PLUGIN_ROOT` の設定時も同じ）。禁止事項の
+`installed_plugins.json` のエントリ自体が無い場合だけで、どの版へ落ちたかを stderr に出す（cache には旧版が
+残りうるので、toolkit 側と揃う保証は無い。`CODEX_REVIEW_PLUGIN_ROOT` の設定時も、このファイルが無い
+ときに限り同じ）。SKILL は `codex-review` の stdout だけを保存するので、この fallback が起きたかは
+`compare.jsonl` から判別できない。既知の限界とする。禁止事項の
 基準は `$HOME/.claude/jobs` で、`CLAUDE_CONFIG_DIR`・`TMPDIR`・`CLAUDE_JOB_DIR` には追従しない
 （`$HOME` からは導かれる）。
 
 出力 dir（`<CODEX_DIR>`）の作成も `codex-review --new-dir` が持つ。手順に `printenv` / `mkdir` /
 `mktemp` / `rm` を置くと、allowlist に無いコマンドや変数展開を含むコマンドで人間不在の session が
-承認待ちで止まるため、allow 済みのラッパーへ寄せた。`CLAUDE_JOB_DIR` の実体が禁止事項の基準の下に
-あればその `tmp/` に作り（job の削除で消える）、そうでなければ `/tmp` に作る。どちらでも禁止事項
-ファイルをその dir に置けば基準を満たす。`/tmp` に作った dir の後始末は best-effort で、残りうる。
+承認待ちで止まるため、allow 済みのラッパーへ寄せた。作成先は `<CLAUDE_JOB_DIR>/tmp` の下で、条件は
+「`<CLAUDE_JOB_DIR>/tmp` が作れて禁止事項の基準の下に解決され、その下に dir を作れること」である。
+満たせば job の削除で消える（ただし `tmp/` の実体が基準の下でも job dir の外なら消えない）。
+`CLAUDE_JOB_DIR` が設定されているのに満たせないときは、理由（mkdir / mktemp 自身のメッセージを含む）を
+stderr に出して `/tmp` に作る。未設定なら黙って `/tmp` に作る。`/tmp` に作った dir は誰も消さない
+（残る）。どちらでも禁止事項ファイルをその dir に置けば基準を満たす。
 
 ## 比較の数え方
 
@@ -115,7 +122,8 @@ codex の出力は `pr` と `head_sha` を持ち、`codex-review-tally` は今�
 数えないための二重の備えである。findings の要素は `codex-review` が出力前に掛けるのと同じ検証
 （`bin/lib/codex-review-findings.jq`）を通す。検証が両側で食い違うと、壊れた出力が完了として
 比較に入りうるため。数えなかった観点は理由（ファイル無し・JSON 不正・PR / head 不一致・スキーマ
-不一致等）とともに record の `codex_excluded` に残す。`codex_failed` だけでは codex 自体の失敗と
+不一致等）とともに record の `codex_excluded` に残す。記録されるのはファイルがあるか toolkit 側が
+完了した観点だけで、両側とも走らなかった観点は載らない。`codex_failed` だけでは codex 自体の失敗と
 受け渡しの不備を見分けられず、比較の母数の欠け方を後から読めないため。
 
 ログは `${XDG_STATE_HOME:-$HOME/.local/state}/codex-review/compare.jsonl` に、`pr-review-loop` の
