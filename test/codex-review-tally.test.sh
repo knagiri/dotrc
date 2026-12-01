@@ -163,6 +163,23 @@ fail_case "a long unclassified stderr keeps its tail" empty "$(printf 'HEAD%0100
   '.codex_failure.kind == "unclassified" and (.codex_failure.excerpt | length) == 400 and (.codex_failure.excerpt | endswith("TAIL"))'
 fail_case "no stderr file" empty NONE '.codex_failure == {"kind": "no_stderr", "excerpt": ""}'
 grep -qF 'codex failure: no_stderr' "$work/stderr" && ok "the failure kind is also printed on stderr" || ng "failure on stderr"
+# The save is always `2>`, so an empty stderr file is the likelier case.
+fail_case "an empty stderr file" empty "" '.codex_failure == {"kind": "no_stderr", "excerpt": ""}'
+fail_case "a whitespace-only stderr file" none "$(printf ' \n\n')" '.codex_failure == {"kind": "no_stderr", "excerpt": ""}'
+# The excerpt of a failure line is cut at 400 characters, keeping the start.
+fail_case "a long failure line keeps its head" empty "$(printf 'codex-review: failure: other: HEAD%0500d\n' 0)" \
+  '.codex_failure.kind == "other" and (.codex_failure.excerpt | length) == 400 and (.codex_failure.excerpt | startswith("HEAD0"))'
+# A stderr that cannot be read is told from one without a failure line.
+ud="$work/fail-unreadable"; rm -rf "$ud"; mkdir -p "$ud"; printf 'x\n' >"$ud/codex.stderr"; chmod 000 "$ud/codex.stderr"
+if [ -r "$ud/codex.stderr" ]; then
+  echo "skip: codex.stderr is readable despite chmod 000 (running as root?); unreadable case not run"
+else
+  run 42 "$verdict" code-reviewer "$ud"
+  last_rec
+  [ "$rc" = 0 ] && check '.codex_excluded == "missing" and .codex_failure == {"kind": "stderr_unreadable", "excerpt": ""}' \
+    && ok "an unreadable codex.stderr is kind stderr_unreadable" || ng "unreadable stderr: $rec"
+fi
+chmod 644 "$ud/codex.stderr"
 # Every specialist finding is unpaired when codex failed.
 fail_case "findings are unpaired" none "$quota_err" '.adopted == {"toolkit_only": 0, "codex_only": 0, "both": 0, "unpaired": 6}'
 
@@ -174,10 +191,12 @@ out_case() {
   printf '%s\n' "$3" >"$d/codex.json"
   run 42 "$verdict" code-reviewer "$d"
   last_rec
+  # An empty output is a failed run; the other reasons are not failures without a failure line.
+  local want=null; [ "$2" = empty ] && want=object
   [ "$rc" = 0 ] && check ".pairs == [] and .codex_failed == [\"code-reviewer\"] and .codex_excluded == \"$2\"
-      and (.codex_failure | type) == \"object\"" \
+      and (.codex_failure | type) == \"$want\"" \
     && grep -qF "codex output excluded: $2" "$work/stderr" \
-    && ok "codex output with $1 is $2" || ng "$1: $rec"
+    && ok "codex output with $1 is $2 (codex_failure: $want)" || ng "$1: $rec"
 }
 hdr='"pr":42,"head_sha":"'"$sha"'","perspectives":["code-reviewer"]'
 fnd='{"perspective":"code-reviewer","title":"t","detail":"d","severity_label":"L","file":"x","line":1,"confidence":0.5}'
@@ -203,6 +222,14 @@ out_case "no usage key" schema_mismatch "{$hdr,\"findings\":[$fnd]}"
 out_case "a string usage" schema_mismatch "{$hdr,\"findings\":[$fnd],\"usage\":\"x\"}"
 out_case "a string token count in usage" schema_mismatch "{$hdr,\"findings\":[$fnd],\"usage\":{\"input_tokens\":\"10\"}}"
 out_case "a negative token count in usage" schema_mismatch "{$hdr,\"findings\":[$fnd],\"usage\":{\"output_tokens\":-1}}"
+# The same exclusion with a failure line on stderr is a codex failure.
+fd2="$work/out-with-failure"; rm -rf "$fd2"; mkdir -p "$fd2"
+jq -c '.head_sha = "ffff"' <<<"{$hdr,\"findings\":[],\"usage\":null}" >"$fd2/codex.json"
+printf '%s\n' 'codex-review: failure: other: boom' >"$fd2/codex.stderr"
+run 42 "$verdict" code-reviewer "$fd2"
+last_rec
+check '.codex_excluded == "head_sha_mismatch" and .codex_failure == {"kind": "other", "excerpt": "boom"}' \
+  && ok "an excluded output with a failure line on stderr records the failure" || ng "excluded with failure line: $rec"
 # A well-formed finding with line null and usage null is counted.
 okd="$work/ok-null"; mkdir -p "$okd"
 printf '%s\n' "{$hdr,\"findings\":[$(jq -c '.line = null' <<<"$fnd")],\"usage\":null}" >"$okd/codex.json"
@@ -242,12 +269,13 @@ run 42 "$verdict2" code-reviewer,comment-analyzer,silent-failure-hunter "$cdir2"
 last_rec
 check '.pairs == ["code-reviewer","silent-failure-hunter"] and .adopted == {"toolkit_only": 2, "codex_only": 1, "both": 1, "unpaired": 1}' \
   && ok "mixed paired / unpaired and cross-perspective origins are classified by paired origins (any)" || ng "mixed origins: $rec"
-# Per perspective, an item counts under every perspective it names, with its overall bucket.
+# Per perspective, an item counts under every perspective it names, with its overall
+# bucket under a paired perspective and as unpaired under one that was not compared.
 check '.adopted_by_perspective == {
     "code-reviewer": {"toolkit_only": 2, "codex_only": 1, "both": 1, "unpaired": 0},
-    "comment-analyzer": {"toolkit_only": 2, "codex_only": 1, "both": 0, "unpaired": 1},
+    "comment-analyzer": {"toolkit_only": 0, "codex_only": 0, "both": 0, "unpaired": 4},
     "silent-failure-hunter": {"toolkit_only": 0, "codex_only": 0, "both": 1, "unpaired": 0}}' \
-  && ok "a cross-perspective item counts under each perspective it names" || ng "cross-perspective by perspective: $rec"
+  && ok "a cross-perspective item counts under each perspective it names, unpaired under an unpaired one" || ng "cross-perspective by perspective: $rec"
 
 # Malformed sources: trimmed names and "/" separators still count; typos and bare
 # perspective names are reported, not silently bucketed or dropped.

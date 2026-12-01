@@ -70,16 +70,25 @@ set -euo pipefail
 # multiple_values, not_object, pr_mismatch, head_sha_mismatch or
 # schema_mismatch. An output without `pr` lands in pr_mismatch, not in
 # schema_mismatch.
-# codex_failure: null when codex.json was counted; otherwise what codex.stderr
-# says. kind and excerpt are taken from its last
+# codex_failure: null when codex.json was counted. Otherwise it is set when
+# codex.json is missing or empty, or when codex.stderr has a
+# `codex-review: failure: ...` line; an output that was not counted for another
+# reason (pr_mismatch, head_sha_mismatch, ...) without such a line is null, since
+# codex did not fail. kind and excerpt are taken from the stderr's last
 # `codex-review: failure: <kind>: <message>` line (excerpt: the message, at most
 # 400 characters). Without such a line, kind is "unclassified" and the excerpt
-# is the last 400 characters of the stderr on one line; with no or an empty
-# codex.stderr, kind is "no_stderr" and the excerpt is "".
+# is the last 400 characters of the stderr on one line; with no codex.stderr, an
+# empty one or one holding only whitespace, kind is "no_stderr" and the excerpt
+# is "". A codex.stderr that cannot be read, or that jq cannot parse, gives kind
+# "stderr_unreadable" and the excerpt "" (jq's diagnostic goes to stderr).
 # adopted_by_perspective / not_adopted_by_perspective: the same buckets per
 # perspective. An item is counted under every known perspective its specialist
-# origins name (either side), with the bucket the item got as a whole; so the
-# per-perspective numbers can add up to more than the totals.
+# origins name (either side). Under a paired perspective it gets the bucket the
+# item got as a whole; under a perspective that is not paired it is `unpaired`,
+# so a perspective without a comparison never collects toolkit_only / codex_only.
+# Each row is the items that perspective was involved in, not a head-to-head of
+# the two sides on that perspective; the numbers can add up to more than the
+# totals.
 # Only adopted items are listed.
 #
 # One record is appended per call, so the log holds one line per run of the
@@ -170,8 +179,8 @@ sha="$(gh_mise pr view "$pr" --json headRefOid --jq .headRefOid)" \
 # codex_reason <file>: prints "ok" if the file is a codex-review output for this
 # PR and head commit, else why not. It must hold one JSON value (jq -e judges
 # only the last value, so a valid value after an invalid one would pass
-# otherwise): an object with exactly codex-review's keys, perspectives distinct
-# known names, findings valid element by element (the same definition
+# otherwise): an object with exactly codex-review's keys, perspectives a
+# non-empty list of distinct known names, findings valid element by element (the same definition
 # codex-review applies before printing), and usage an object or null.
 codex_reason() {
   [ -e "$1" ] || { echo missing; return; }
@@ -204,15 +213,27 @@ codex_reason() {
     echo invalid_json
   fi
 }
-# codex_failure_json <stderr-file>: {kind, excerpt} from codex-review's stderr.
+# codex_failure_json <stderr-file> <force>: {kind, excerpt} from codex-review's
+# stderr. Unless <force> is 1, prints null when the stderr holds no failure line
+# (so no_stderr, unclassified and stderr_unreadable only appear when forced).
 codex_failure_json() {
-  if [ ! -s "$1" ]; then echo '{"kind":"no_stderr","excerpt":""}'; return; fi
-  jq -R -s -c '
+  local r explicit=0
+  if [ ! -e "$1" ]; then
+    r='{"kind":"no_stderr","excerpt":""}'
+  elif [ ! -r "$1" ]; then
+    r='{"kind":"stderr_unreadable","excerpt":""}'
+  elif ! grep -q '[^[:space:]]' "$1"; then
+    r='{"kind":"no_stderr","excerpt":""}'
+  elif ! r="$(jq -R -s -c '
     (split("\n") | map(select(test("\\S")))) as $lines
     | ([$lines[] | capture("^codex-review: failure: (?<kind>[a-z_]+): (?<msg>.*)$")] | last) as $f
     | if $f then {kind: $f.kind, excerpt: ($f.msg | .[0:400])}
-      else {kind: "unclassified", excerpt: ($lines | join(" ") | .[-400:])} end' "$1" 2>/dev/null \
-    || echo '{"kind":"unclassified","excerpt":""}'
+      else {kind: "unclassified", excerpt: ($lines | join(" ") | .[-400:])} end' "$1")"; then
+    r='{"kind":"stderr_unreadable","excerpt":""}'
+  elif grep -q '^codex-review: failure: ' "$1"; then
+    explicit=1
+  fi
+  if [ "$2" = 1 ] || [ "$explicit" = 1 ]; then echo "$r"; else echo null; fi
 }
 
 cfile="$codex_dir/codex.json"
@@ -228,8 +249,14 @@ else
   codex_json='[]'
   usage_json='{"input_tokens":0,"cached_input_tokens":0,"output_tokens":0}'
   excluded="$(jq -cn --arg r "$reason" '$r')"
-  failure="$(codex_failure_json "$codex_dir/codex.stderr")"
-  echo "codex-review-tally: codex failure: $(jq -r '"\(.kind): \(.excerpt)"' <<<"$failure")" >&2
+  # A missing or empty output is a failed run; any other exclusion is a failure
+  # only when codex-review said so on stderr.
+  force=0
+  case "$reason" in missing|empty) force=1 ;; esac
+  failure="$(codex_failure_json "$codex_dir/codex.stderr" "$force")"
+  if [ "$failure" != null ]; then
+    echo "codex-review-tally: codex failure: $(jq -r '"\(.kind): \(.excerpt)"' <<<"$failure")" >&2
+  fi
 fi
 
 record="$(jq -c \
@@ -255,7 +282,7 @@ record="$(jq -c \
     ($i | bucket($pairs)) as $b
     | if $b == null then .
       else reduce ($i | origins("pr-review-toolkit:") + origins("codex:") | unique[]) as $p
-        (.; .[$p] = ((.[$p] // zero) | .[$b] += 1))
+        (.; .[$p] = ((.[$p] // zero) | .[if ($p | IN($pairs[])) then $b else "unpaired" end] += 1))
       end);
   def items($pairs; $kind): map(select(bucket($pairs) == $kind)
     | {summary, severity, specialist_severity: (.specialist_severity // null)});

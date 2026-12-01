@@ -64,7 +64,9 @@ STUB
 # $CODEX_SCHEMA, appends its cwd to $CODEX_PWD, prints a turn.completed event (or,
 # with CODEX_STUB_ERROR set, an error and a turn.failed event carrying that
 # message, as codex-cli 0.172.0 does), sleeps CODEX_STUB_SLEEP seconds and exits
-# CODEX_STUB_RC.
+# CODEX_STUB_RC. CODEX_STUB_EVENTS, if set, is printed verbatim (one event per
+# line) instead of the error / turn.completed events; CODEX_STUB_STDERR, if set,
+# is printed to stderr.
 cat >"$stub/codex" <<'STUB'
 #!/usr/bin/env bash
 if [ "$1 ${2:-}" = "login status" ]; then exit "${CODEX_STUB_LOGIN_RC:-0}"; fi
@@ -81,7 +83,10 @@ done
 cat >"$CODEX_STDIN"
 [ -n "$out" ] && printf '%s' "${CODEX_STUB_OUT-}" >"$out"
 echo '{"type":"thread.started"}'
-if [ -n "${CODEX_STUB_ERROR:-}" ]; then
+[ -n "${CODEX_STUB_STDERR:-}" ] && printf '%s\n' "$CODEX_STUB_STDERR" >&2
+if [ -n "${CODEX_STUB_EVENTS:-}" ]; then
+  printf '%s\n' "$CODEX_STUB_EVENTS"
+elif [ -n "${CODEX_STUB_ERROR:-}" ]; then
   jq -cn --arg m "$CODEX_STUB_ERROR" '{type: "error", message: $m}, {type: "turn.failed", error: {message: $m}}'
 elif [ "${CODEX_STUB_NO_USAGE:-0}" != 1 ]; then
   echo '{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":4,"output_tokens":2}}'
@@ -267,6 +272,56 @@ kind_case quota "unexpected status 429 Too Many Requests"
 kind_case auth "unexpected status 401 Unauthorized: token expired"
 kind_case model "The 'no-such-model' model is not supported when using Codex with a ChatGPT account."
 kind_case other "stream disconnected before completion"
+# Wording that only looks like a quota / auth / model failure stays other.
+kind_case other "model stream failed: unknown error"
+kind_case other "Model response unavailable, server overloaded (503)"
+kind_case other "request id req_429ab failed"
+kind_case other "request id 14290: stream disconnected"
+kind_case other "bad authentication header in proxy"
+kind_case quota "HTTP 429"
+kind_case auth "authentication failed"
+# A message matching two kinds is the first in the order quota, auth, model.
+kind_case quota "429 Too Many Requests: please log in again"
+kind_case auth "log in again: the model is not supported"
+# ev_case <name> <kind> <events>: codex exits 1 and prints exactly these events.
+ev_case() {
+  CODEX_STUB_OUT='' CODEX_STUB_RC=1 CODEX_STUB_EVENTS="$3" run 42 code-reviewer
+  [ "$rc" = 5 ] && [ ! -s "$out" ] && kind_is "$2" && ok "$1" || ng "$1"
+}
+ev_case "an error event alone decides the kind" quota '{"type":"error","message":"out of credits"}'
+ev_case "a turn.failed event alone decides the kind" auth '{"type":"turn.failed","error":{"message":"unexpected status 401 Unauthorized"}}'
+# The last event's message is the one taken (head -n 1 would read "stream disconnected").
+ev_case "the last event's message decides the kind" quota \
+  "$(printf '%s\n' '{"type":"error","message":"stream disconnected"}' '{"type":"turn.failed","error":{"message":"You hit your usage limit"}}')"
+# An event of an unexpected shape neither stops the failure report nor hides an earlier message.
+ev_case "a turn.failed whose error is a list is skipped" quota \
+  "$(printf '%s\n' '{"type":"error","message":"usage limit"}' '{"type":"turn.failed","error":["x"]}')"
+ev_case "a turn.failed whose error is null is skipped" quota \
+  "$(printf '%s\n' '{"type":"error","message":"usage limit"}' '{"type":"turn.failed","error":null}')"
+ev_case "a turn.failed whose error is a string is its message" quota \
+  "$(printf '%s\n' '{"type":"error","message":"stream disconnected"}' '{"type":"turn.failed","error":"out of credits"}')"
+ev_case "a non-JSON line among the events is skipped" quota \
+  "$(printf '%s\n' 'not json' '{"type":"error","message":"usage limit"}')"
+# An error event with exit 0 and no usable output still decides the kind.
+CODEX_STUB_OUT='' CODEX_STUB_RC=0 CODEX_STUB_ERROR="out of credits" run 42 code-reviewer
+[ "$rc" = 5 ] && [ ! -s "$out" ] && kind_is quota && ok "an error event with exit 0 and no output is kind quota" || ng "exit 0 with an error event"
+# Exit statuses of a codex that could not be run, or that was killed at once.
+for c in 125 126 127; do
+  CODEX_STUB_OUT="$good" CODEX_STUB_RC=$c run 42 code-reviewer
+  [ "$rc" = 5 ] && [ ! -s "$out" ] && kind_is other && ok "codex exit $c is kind other" || ng "exit $c"
+done
+CODEX_STUB_OUT="$good" CODEX_STUB_RC=137 run 42 code-reviewer
+[ "$rc" = 5 ] && kind_is other && tail -n 1 "$work/stderr" | grep -qF 'external kill' \
+  && ok "an immediate SIGKILL (137) is kind other, not timeout" || ng "exit 137"
+# codex that prints its reason only on stderr: the reason is kept in the failure line and still passed through.
+CODEX_STUB_OUT='' CODEX_STUB_RC=1 CODEX_STUB_STDERR="config load failed: bad key" run 42 code-reviewer
+[ "$rc" = 5 ] && kind_is other && tail -n 1 "$work/stderr" | grep -qF -- '-- codex stderr: config load failed: bad key' \
+  && [ "$(grep -cF 'config load failed: bad key' "$work/stderr")" = 2 ] \
+  && ok "a stderr-only reason is kept in the failure line and passed through" || ng "stderr reason: $(cat "$work/stderr")"
+# A message with a newline cannot split the failure line.
+run $'4\n2' code-reviewer
+[ "$rc" = 1 ] && kind_is usage && tail -n 1 "$work/stderr" | grep -qF 'got: 4 2' \
+  && ok "a newline in the message stays on one failure line" || ng "newline in message: $(cat "$work/stderr")"
 # A message with a newline is kept on the one failure line; a long one is cut to 300 characters.
 CODEX_STUB_OUT='' CODEX_STUB_RC=1 CODEX_STUB_ERROR="$(printf 'first line\nsecond %0400d' 0)" run 42 code-reviewer
 last="$(tail -n 1 "$work/stderr")"
@@ -281,7 +336,8 @@ CODEX_STUB_OUT='{"findings":"x"}' run 42 code-reviewer
 [ "$rc" = 5 ] && kind_is schema && ok "a schema-violating output is kind schema" || ng "schema kind"
 # The timeout's status decides, even when codex printed an error event first.
 CODEX_STUB_OUT="$good" CODEX_STUB_SLEEP=5 CODEX_REVIEW_TIMEOUT=1 CODEX_STUB_ERROR="usage limit" run 42 code-reviewer
-[ "$rc" = 5 ] && kind_is timeout && ok "a timeout is kind timeout whatever the events say" || ng "timeout kind"
+[ "$rc" = 5 ] && kind_is timeout && tail -n 1 "$work/stderr" | grep -qF -- '-- codex: usage limit' \
+  && ok "a timeout is kind timeout whatever the events say, and keeps codex's message" || ng "timeout kind"
 CODEX_STUB_LOGIN_RC=1 run 42 code-reviewer
 [ "$rc" = 4 ] && kind_is auth && ok "a failed login status is kind auth" || ng "login kind"
 GH_FAIL=1 run 42 code-reviewer
@@ -532,6 +588,14 @@ CODEX_STUB_OUT="$good" run 42 code-reviewer
 printf 'def valid_finding: (;\n' >"$brk/lib/codex-review-findings.jq"
 CODEX_STUB_OUT="$good" run 42 code-reviewer
 [ "$rc" = 6 ] && ! codex_ran && [ ! -s "$out" ] && ok "a findings lib that does not compile exits 6 without running codex" || ng "broken lib"
+# A schema file that is empty, holds two values or lacks the perspective property
+# stops the run (exit 6, setup) before codex.
+cp "$here/../bin/lib/codex-review-findings.jq" "$brk/lib/codex-review-findings.jq"
+for bad in '' '   ' '{"properties":{}}' '{}{}' '[]'; do
+  printf '%s' "$bad" >"$brk/lib/codex-review-schema.json"
+  CODEX_STUB_OUT="$good" run 42 code-reviewer
+  [ "$rc" = 6 ] && ! codex_ran && [ ! -s "$out" ] && kind_is setup && ok "schema file '$bad' exits 6 (setup) without running codex" || ng "schema file '$bad'"
+done
 bin="$bin_orig"
 
 # --new-dir. HOME is $outhome (outside /tmp) so that ~/.claude/jobs is a root of

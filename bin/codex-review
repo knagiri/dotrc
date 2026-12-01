@@ -9,8 +9,9 @@ set -euo pipefail
 # Each <perspective> names a pr-review-toolkit agent: code-reviewer,
 # pr-test-analyzer, comment-analyzer, silent-failure-hunter or
 # type-design-analyzer; the list is joined by "," with no blanks, and a name may
-# appear once. All of them go into one codex exec, so the conventions and the
-# files codex reads are read once per PR, not once per perspective. Each agent's
+# appear once. All of them go into one codex exec, so the reading of the
+# conventions and files can be shared between perspectives instead of being
+# repeated for each independent run. Each agent's
 # definition (the body of agents/<perspective>.md of the installed version of
 # the plugin, frontmatter stripped) is put in the prompt under its own heading,
 # and is what codex is told to review for, so both reviews look for the same
@@ -65,8 +66,9 @@ set -euo pipefail
 #   4 codex is not installed or not logged in
 #   5 codex failed: non-zero exit, timeout, empty or schema-violating output
 #     (including more than one JSON value)
-#   6 jq is missing, bin/lib/codex-review-findings.jq does not compile, or the
-#     scratch dir (or the --new-dir dir) could not be created
+#   6 jq is missing, bin/lib/codex-review-findings.jq does not compile, the
+#     narrowed output schema could not be built, or the scratch dir (or the
+#     --new-dir dir) could not be created
 # Any other unexpected failure of a helper command (cp, find, ...) stops the
 # script under `set -e` with that command's status; read stderr, not the code.
 # Every failure prints nothing on stdout, so a failed review can never be read
@@ -86,6 +88,11 @@ set -euo pipefail
 # Without such an event, a non-zero exit is "other" and an empty or
 # schema-violating output is "schema". When the message comes from codex it is
 # appended (flattened to one line, at most 300 characters) after " -- codex: ".
+# When codex printed no such event and the kind is "other", the last non-blank
+# line of codex's own stderr is appended the same way after " -- codex stderr: ".
+# Exit status 137 (SIGKILL) is "timeout" only if at least the timeout elapsed
+# since codex started; a kill from outside before that is "other". The message
+# is flattened to one line, so the failure line is always one line.
 # A failure stopped by `set -e` prints no such line.
 #
 # Why it is safe to allowlist (`Bash(codex-review *)`): codex always runs with
@@ -124,8 +131,14 @@ set -euo pipefail
 
 perspectives="code-reviewer pr-test-analyzer comment-analyzer silent-failure-hunter type-design-analyzer"
 # fail <exit> <kind> <message>: report a detected failure (the "Failure kind"
-# line above) and exit.
-fail() { echo "codex-review: failure: $2: $3" >&2; exit "$1"; }
+# line above) and exit. A newline in the message would split the line, so it
+# is turned into a blank.
+fail() {
+  local msg="${3//$'\n'/ }"
+  msg="${msg//$'\r'/ }"
+  printf 'codex-review: failure: %s: %s\n' "$2" "$msg" >&2
+  exit "$1"
+}
 usage() {
   echo "usage: codex-review <PR-number> <perspective>[,<perspective>...] [<prohibitions-file>]" >&2
   echo "       codex-review --new-dir" >&2
@@ -245,7 +258,13 @@ fi
 # The schema codex is given: the shared one with the perspective narrowed to the
 # requested ones, so a finding cannot name a perspective that was not asked for.
 schema="$tmp/schema.json"
-jq --argjson ps "$req_json" '.properties.findings.items.properties.perspective.enum = $ps' \
+# The file must hold exactly one object that already has the perspective
+# property: a jq assignment would create a missing path and succeed.
+jq -e -s --argjson ps "$req_json" '
+  if length == 1 and (.[0] | type) == "object"
+     and (.[0] | getpath(["properties", "findings", "items", "properties", "perspective"]) | type) == "object"
+  then .[0] | .properties.findings.items.properties.perspective.enum = $ps
+  else error("not one object with a findings perspective property") end' \
   "$libdir/codex-review-schema.json" >"$schema" \
   || fail 6 setup "cannot build the schema from $libdir/codex-review-schema.json"
 
@@ -414,16 +433,21 @@ diag() {
 # codex_message: the message of the last error / turn.failed event, on one line.
 codex_message() {
   jq -R -r 'fromjson? | select(type == "object")
-    | if .type == "turn.failed" then .error.message elif .type == "error" then .message else empty end
+    | if .type == "turn.failed" then (.error | if type == "object" then .message elif type == "string" then . else empty end)
+      elif .type == "error" then .message else empty end
     | select(type == "string" and length > 0) | gsub("[\\r\\n\\t]+"; " ")' "$tmp/events" 2>/dev/null | tail -n 1
 }
 # classify <message>: auth / model / quota by the message's wording, else other.
 # The wording is not a contract of codex, so anything unmatched stays "other".
+# The patterns are narrow on purpose (a status code needs its context, a model
+# error needs "not supported" and the like) so a transient failure is not
+# taken for a quota, auth or model one. A message matching several kinds gets
+# the first in this order: quota, auth, model, other.
 classify() {
   local m="${1,,}"
-  local quota='usage limit|out of credits|credits|rate limit|quota|too many requests|(^|[^0-9])429([^0-9]|$)'
-  local auth='unauthori[sz]ed|(^|[^0-9])40[13]([^0-9]|$)|forbidden|not logged in|log ?in again|authenticat|token.*expired|refresh token'
-  local model='model.*(not supported|not found|does not exist|unknown|not available|unavailable)|model_not_found|unknown model'
+  local quota='usage limit|out of credits|insufficient credits|rate limit|quota|too many requests|(status|http|code)[^0-9a-z]{0,3}429([^0-9]|$)'
+  local auth='unauthori[sz]ed|unauthenticated|(status|http|code)[^0-9a-z]{0,3}40[13]([^0-9]|$)|forbidden|not logged in|log ?in again|authentication (failed|required|error)|token.*expired|refresh token'
+  local model='model[^.]{0,40}(not supported|not found|does not exist)|model_not_found|unknown model'
   if [[ "$m" =~ $quota ]]; then echo quota
   elif [[ "$m" =~ $auth ]]; then echo auth
   elif [[ "$m" =~ $model ]]; then echo model
@@ -432,23 +456,41 @@ classify() {
 # codex_fail <kind-without-event> <message>: report a codex failure (exit 5).
 # An error event from codex decides the kind; without one, <kind-without-event>.
 codex_fail() {
-  local m kind="$1"
-  m="$(codex_message)"
+  local m x="" kind="$1"
+  # A message that cannot be extracted must not stop the report itself.
+  m="$(codex_message)" || m=""
   [ -z "$m" ] || kind="$(classify "$m")"
+  # No event message: a startup error is printed on stderr only, so keep its last line.
+  if [ -z "$m" ] && [ "$kind" = other ]; then
+    x="$(grep -v '^[[:space:]]*$' "$tmp/codex.err" 2>/dev/null | tail -n 1 | tr '\n\r\t' '   ')" || x=""
+  fi
   diag
-  fail 5 "$kind" "$2${m:+ -- codex: ${m:0:300}}"
+  fail 5 "$kind" "$2${m:+ -- codex: ${m:0:300}}${x:+ -- codex stderr: ${x:0:300}}"
 }
 [ -d "$root" ] || fail 1 usage "checkout root is not a directory: $root"
 rc=0
+started=$SECONDS
+# codex's stderr goes to a file first (for the failure line) and is passed on
+# to ours right after the run.
 ( cd "$root" && timeout -k 30 "$timeout_s" codex exec \
     --sandbox read-only --ephemeral --json \
     -c 'model_reasoning_effort="high"' \
-    --output-schema "$schema" -o "$out" - <"$tmp/prompt" >"$tmp/events" ) || rc=$?
+    --output-schema "$schema" -o "$out" - <"$tmp/prompt" >"$tmp/events" 2>"$tmp/codex.err" ) || rc=$?
+cat "$tmp/codex.err" >&2
+# timeout_note: the error message codex printed before the timeout, if any.
+timeout_note() { local m; m="$(codex_message)" || m=""; printf '%s' "${m:+ -- codex: ${m:0:300}}"; }
 case "$rc" in
   0) ;;
   # A timeout is told by timeout's own status; codex's events do not override it.
-  124) diag; fail 5 timeout "codex timed out after ${timeout_s}s" ;;
-  137) diag; fail 5 timeout "codex was killed (SIGKILL: timeout -k after the ${timeout_s}s timeout, or an external kill)" ;;
+  124) diag; fail 5 timeout "codex timed out after ${timeout_s}s$(timeout_note)" ;;
+  # SIGKILL comes from timeout -k after the timeout, or from outside. Only the
+  # elapsed time tells them apart.
+  137) diag
+       if [ $((SECONDS - started)) -ge "$timeout_s" ]; then
+         fail 5 timeout "codex was killed (SIGKILL: timeout -k after the ${timeout_s}s timeout)$(timeout_note)"
+       else
+         fail 5 other "codex was killed by SIGKILL before the timeout (external kill)$(timeout_note)"
+       fi ;;
   125) fail 5 other "timeout itself failed (exit 125)" ;;
   126|127) fail 5 other "codex could not be run (exit $rc)" ;;
   *) codex_fail other "codex exec exited $rc" ;;
