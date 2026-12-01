@@ -3,21 +3,29 @@ set -euo pipefail
 
 # codex-review <PR#> <perspective> [<prohibitions-file>] -- run one codex review
 # of a pull request from one specialist perspective and print its findings.
+# codex-review --new-dir -- create a fresh scratch dir and print its path.
 #
 # <perspective> names a pr-review-toolkit agent: code-reviewer, pr-test-analyzer,
 # comment-analyzer, silent-failure-hunter or type-design-analyzer. That agent's
 # definition (the body of agents/<perspective>.md of the installed version of
 # the plugin, frontmatter stripped) is what codex is told to review for, so both
-# reviews look for the same things. The installed version is the installPath that
-# <config>/plugins/installed_plugins.json records for pr-review-toolkit, where
-# <config> is ${CLAUDE_CONFIG_DIR:-~/.claude}; without
-# it, the directory that sorts last under `sort -V` in the plugin cache (which
-# assumes semver-style directory names and may be a stale version). code-simplifier is refused:
-# that agent rewrites code rather than reporting on it.
+# reviews look for the same things. The installed version is the installPath of
+# the single user-scope install that <config>/plugins/installed_plugins.json
+# records for pr-review-toolkit, where <config> is ${CLAUDE_CONFIG_DIR:-~/.claude}.
+# If that file exists but does not yield one usable install, the run stops
+# (exit 3). Only without the file, the directory that sorts last under `sort -V`
+# in the plugin cache is used (which assumes semver-style directory names and
+# may be a stale version; stderr says which). code-simplifier is refused: that
+# agent rewrites code rather than reporting on it.
 # <prohibitions-file>, if given, is copied verbatim into the prompt as
 # constraints the reviewer must keep. It must live under /tmp or
-# ~/.claude/jobs (see the check below). Create it with `mktemp -p /tmp`: the
-# default `mktemp` follows TMPDIR, which may point outside both roots.
+# ~/.claude/jobs (see the check below); a file inside a dir made by --new-dir
+# always does.
+#
+# --new-dir (no other argument) creates <CLAUDE_JOB_DIR>/tmp/codex-review.XXXXXX
+# when CLAUDE_JOB_DIR is set and resolves under ~/.claude/jobs or /tmp, and
+# /tmp/codex-review.XXXXXX otherwise, and prints its resolved path as one line.
+# Under the job dir it goes away with the job; under /tmp nothing removes it.
 #
 # Output (stdout, on success only):
 #   {"perspective": "<name>", "pr": <PR number>, "head_sha": "<PR head commit>",
@@ -34,11 +42,12 @@ set -euo pipefail
 #   2 gh failed (the PR diff or metadata could not be read), or the PR head or
 #     base branch differed before and after the diff fetch (a push or retarget
 #     landed during it; not retried, run again)
-#   3 the perspective's agent definition was not found
+#   3 the perspective's agent definition was not found, or installed_plugins.json
+#     exists but does not yield exactly one usable user-scope install
 #   4 codex is not installed or not logged in
 #   5 codex failed: non-zero exit, timeout, empty or schema-violating output
 #     (including more than one JSON value)
-#   6 jq is missing, or the scratch dir could not be created
+#   6 jq is missing, or the scratch dir (or the --new-dir dir) could not be created
 # Any other unexpected failure of a helper command (cp, find, ...) stops the
 # script under `set -e` with that command's status; read stderr, not the code.
 # Every failure prints nothing on stdout, so a failed review can never be read
@@ -58,20 +67,22 @@ set -euo pipefail
 # inputs. With CODEX_REVIEW_PLUGIN_ROOT set, a file of the form
 # <dir>/<version>/agents/<perspective>.md is read and sent to codex. With
 # CLAUDE_CONFIG_DIR set, <config>/plugins/installed_plugins.json is read, and
-# its installPath (any absolute path) or the default cache under <config> is
-# used, so <installPath>/agents/<perspective>.md can be sent. A caller that
+# its user-scope installPath (any absolute path) or, without that file, the
+# default cache under <config> is used, so <installPath>/agents/<perspective>.md can be sent. A caller that
 # controls the environment can ship such a file through either. The prohibitions
 # roots are not read from the environment, but that is not the same as being
 # unaffected by it (see CLAUDE_CONFIG_DIR below).
 #
 # Environment:
 #   CODEX_REVIEW_PLUGIN_ROOT  directory holding the plugin's version dirs; used
-#     only when installed_plugins.json gives no usable installPath
+#     only when installed_plugins.json does not exist
 #     (default <config>/plugins/cache/claude-plugins-official/pr-review-toolkit)
 #   CLAUDE_CONFIG_DIR         the <config> above (default ~/.claude). The
 #     prohibitions root is $HOME/.claude/jobs; it does not follow
 #     CLAUDE_CONFIG_DIR, TMPDIR or CLAUDE_JOB_DIR (see the check below). It does
 #     derive from $HOME.
+#   CLAUDE_JOB_DIR            where --new-dir creates its dir, when it resolves
+#     under one of the prohibitions roots (ignored otherwise)
 #   CODEX_REVIEW_TIMEOUT      seconds before codex is killed (default 900)
 #
 # Requires gh, jq and codex.
@@ -84,6 +95,39 @@ usage() {
 }
 
 case "${1:-}" in -h|--help) usage 0 ;; esac
+
+# under_temp_root <path>: true iff <path> resolves to a path under /tmp or
+# $HOME/.claude/jobs. The roots are not read from TMPDIR / CLAUDE_JOB_DIR /
+# CLAUDE_CONFIG_DIR, which a caller could point at ~/.config; only $HOME feeds
+# into them.
+under_temp_root() {
+  local real base base_real
+  real="$(readlink -f "$1" 2>/dev/null)" || return 1
+  [ -n "$real" ] || return 1
+  for base in /tmp "$HOME/.claude/jobs"; do
+    base_real="$(readlink -f "$base" 2>/dev/null)" || continue
+    case "$real" in "$base_real"/*) return 0 ;; esac
+  done
+  return 1
+}
+
+if [ "${1:-}" = --new-dir ]; then
+  [ $# -eq 1 ] || { echo "codex-review: --new-dir takes no other arguments" >&2; exit 1; }
+  # <CLAUDE_JOB_DIR>/tmp when it resolves under a temp root (then the job's
+  # deletion removes it), else /tmp. Either way a prohibitions file written into
+  # the new dir is accepted by the check below.
+  parent=/tmp
+  if [ -n "${CLAUDE_JOB_DIR:-}" ] && under_temp_root "$CLAUDE_JOB_DIR"; then
+    if mkdir -p "$CLAUDE_JOB_DIR/tmp" 2>/dev/null && under_temp_root "$CLAUDE_JOB_DIR/tmp"; then
+      parent="$CLAUDE_JOB_DIR/tmp"
+    fi
+  fi
+  dir="$(mktemp -d -p "$parent" codex-review.XXXXXX)" \
+    || { echo "codex-review: cannot create a dir under $parent" >&2; exit 6; }
+  readlink -f "$dir"
+  exit 0
+fi
+
 [ $# -eq 2 ] || [ $# -eq 3 ] || usage 1
 pr="$1"; perspective="$2"; prohib="${3:-}"
 if [[ ! "$pr" =~ ^[0-9]+$ ]]; then
@@ -101,24 +145,16 @@ if [ -n "$prohib" ]; then
   # The file's content is sent to codex verbatim. Since the command is
   # allowlisted, accepting any path would let a caller ship an arbitrary local
   # file (a token file, say) to a third party without approval. Only a file
-  # under one of two temp roots is accepted: /tmp and $HOME/.claude/jobs (the
-  # default scratch location of background jobs when CLAUDE_CONFIG_DIR is unset;
-  # with it set, jobs live elsewhere and use /tmp). The roots are not read from
-  # TMPDIR / CLAUDE_JOB_DIR / CLAUDE_CONFIG_DIR, which a caller could point at
-  # ~/.config; only $HOME feeds into them.
+  # under one of two temp roots is accepted (under_temp_root): /tmp and
+  # $HOME/.claude/jobs (the default scratch location of background jobs when
+  # CLAUDE_CONFIG_DIR is unset; with it set, jobs live elsewhere and use /tmp).
   #
   # The file is opened once (fd 3) and both the check and the copy use that
   # descriptor, so replacing the path with a symlink after the check cannot change
   # what is sent. /proc/self/fd is Linux-specific; where it is missing the check
   # fails closed.
   exec 3<"$prohib" || { echo "codex-review: cannot read prohibitions file: $prohib" >&2; exit 1; }
-  prohib_real="$(readlink -f /proc/self/fd/3 2>/dev/null)" || prohib_real=""
-  in_temp=0
-  for base in /tmp "$HOME/.claude/jobs"; do
-    base_real="$(readlink -f "$base" 2>/dev/null)" || continue
-    case "$prohib_real" in "$base_real"/*) in_temp=1 ;; esac
-  done
-  [ "$in_temp" = 1 ] \
+  under_temp_root /proc/self/fd/3 \
     || { echo "codex-review: prohibitions file must be under /tmp or ~/.claude/jobs (got: $prohib)" >&2; exit 1; }
 fi
 command -v jq >/dev/null 2>&1 || { echo "codex-review: jq is not installed" >&2; exit 6; }
@@ -167,36 +203,51 @@ if [ "$(jq -r .headRefOid "$tmp/meta2")" != "$head_sha" ] || [ "$base_after" != 
   echo "codex-review: PR head or base moved during fetch (head $head_sha -> $(jq -r .headRefOid "$tmp/meta2"), base $base_before -> $base_after); run again" >&2; exit 2
 fi
 
-# 2. Resolve the perspective's definition: the installed version when
-# installed_plugins.json names one, else the last directory in `sort -V` order
-# (so that 1.0.10 sorts after 1.0.9; plain sort would pick 1.0.9).
-# Both are read from the running config dir (the one the toolkit agents load the
-# plugin from), to keep the two sides of the comparison on the same definition.
-# That holds only when a valid installPath was resolved from installed_plugins.json;
-# the cache fallback and CODEX_REVIEW_PLUGIN_ROOT do not guarantee it.
+# 2. Resolve the perspective's definition from the running config dir (the one
+# the toolkit agents load the plugin from), to keep the two sides of the
+# comparison on the same definition. When installed_plugins.json exists, the
+# definition is the user-scope install it records: exactly one element of
+# .plugins["pr-review-toolkit@claude-plugins-official"] with scope "user", whose
+# installPath is an absolute directory. Anything else there (unreadable, not
+# JSON, zero or several user-scope installs, an unusable installPath) exits 3
+# instead of falling back, since a fallback could review against another
+# version without anyone noticing. Only when the file is absent is the last
+# directory in `sort -V` order taken from the plugin cache (1.0.10 sorts after
+# 1.0.9; plain sort would pick 1.0.9); that version may be stale, and which one
+# was taken is printed on stderr.
 config_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
-def_dir=""
-def_from=""
 installed_json="$config_dir/plugins/installed_plugins.json"
-if [ -f "$installed_json" ]; then
-  install_path="$(jq -r '.plugins["pr-review-toolkit@claude-plugins-official"][0].installPath // empty' "$installed_json" 2>/dev/null || true)"
-  case "$install_path" in /*) if [ -d "$install_path" ]; then def_dir="$install_path"; def_from="installPath"; fi ;; esac
-fi
-if [ -z "$def_dir" ]; then
+if [ -e "$installed_json" ]; then
+  if ! installs="$(jq -c '.plugins["pr-review-toolkit@claude-plugins-official"] // []
+      | if type == "array" then [.[] | select(type == "object" and .scope == "user")]
+        else error("the pr-review-toolkit entry is not an array") end' "$installed_json" 2>&1)"; then
+    echo "codex-review: cannot read $installed_json: $installs" >&2; exit 3
+  fi
+  n_user="$(jq 'length' <<<"$installs")"
+  if [ "$n_user" != 1 ]; then
+    echo "codex-review: $installed_json has $n_user user-scope installs of pr-review-toolkit (want exactly 1)" >&2; exit 3
+  fi
+  install_path="$(jq -r '.[0].installPath | if type == "string" then . else "" end' <<<"$installs")"
+  case "$install_path" in
+    /*) [ -d "$install_path" ] \
+          || { echo "codex-review: installPath in $installed_json is not a directory: $install_path" >&2; exit 3; } ;;
+    *) echo "codex-review: installPath in $installed_json is not an absolute path: ${install_path:-(none)}" >&2; exit 3 ;;
+  esac
+  def_dir="$install_path"; def_from="installPath in $installed_json"
+else
   plugin_root="${CODEX_REVIEW_PLUGIN_ROOT:-$config_dir/plugins/cache/claude-plugins-official/pr-review-toolkit}"
+  version=""
   if [ -d "$plugin_root" ]; then
     version="$(find "$plugin_root" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -V | tail -n 1)"
-    [ -z "$version" ] || { def_dir="$plugin_root/$version"; def_from="plugin root $plugin_root"; }
   fi
+  [ -n "$version" ] \
+    || { echo "codex-review: agent definition not found: no $installed_json and no version dir under $plugin_root" >&2; exit 3; }
+  def_dir="$plugin_root/$version"; def_from="plugin root $plugin_root"
+  echo "codex-review: no $installed_json; fell back to $def_dir (newest under $plugin_root, may be stale)" >&2
 fi
 def="$def_dir/agents/$perspective.md"
-if [ -z "$def_dir" ] || [ ! -f "$def" ]; then
-  if [ -z "$def_dir" ]; then
-    echo "codex-review: agent definition not found: no valid installPath in $installed_json and no version dir under ${plugin_root:-the plugin cache}" >&2
-  else
-    echo "codex-review: agent definition not found: $def (directory from $def_from)" >&2
-  fi
-  exit 3
+if [ ! -f "$def" ]; then
+  echo "codex-review: agent definition not found: $def (directory from $def_from)" >&2; exit 3
 fi
 # Drop a leading frontmatter block (--- ... ---); keep the body as-is. An
 # unclosed block would swallow the whole file, so an empty result is refused.
@@ -293,16 +344,9 @@ esac
 if [ ! -s "$out" ]; then
   echo "codex-review: codex produced no output" >&2; diag; exit 5
 fi
-if ! jq -e -s '
-  def valid_finding:
-    type == "object"
-    and (keys == ["confidence", "detail", "file", "line", "severity_label", "title"])
-    and (.title | type) == "string" and (.detail | type) == "string"
-    and (.severity_label | type) == "string" and (.file | type) == "string"
-    and ((.line | type) == "number" or .line == null)
-    and (.confidence | type) == "number";
-  length == 1 and (.[0] | type == "object" and keys == ["findings"]
-    and (.findings | type) == "array" and all(.findings[]; valid_finding))
+if ! jq -e -s -L "$libdir" '
+  include "codex-review-findings";
+  length == 1 and (.[0] | type == "object" and keys == ["findings"] and (.findings | valid_findings))
 ' "$out" >/dev/null 2>&1; then
   echo "codex-review: codex output does not match the schema" >&2; diag; exit 5
 fi

@@ -328,11 +328,44 @@ grep -qF 'exited 1' "$work/stderr" && ! grep -qF 'timed out' "$work/stderr" && o
 
 # Newest-installed selection: installed_plugins.json beats the newest directory.
 mkdir -p "$HOME/.claude/plugins"
-jq -n --arg p "$plugins/1.0.9" '{plugins: {"pr-review-toolkit@claude-plugins-official": [{installPath: $p}]}}' >"$HOME/.claude/plugins/installed_plugins.json"
+jq -n --arg p "$plugins/1.0.9" '{plugins: {"pr-review-toolkit@claude-plugins-official": [{scope: "user", installPath: $p}]}}' >"$HOME/.claude/plugins/installed_plugins.json"
 CODEX_STUB_OUT="$good" run 42 code-reviewer
 grep -qF 'BODY_OF_1.0.9' "$work/stdin" && ! grep -qF 'BODY_OF_1.0.10' "$work/stdin" \
   && ok "the installPath in installed_plugins.json wins over the newest directory" || ng "installPath"
-rm -f "$HOME/.claude/plugins/installed_plugins.json"
+
+# The user-scope install is chosen, wherever it sits in the array (here after a
+# project-scope install of another version).
+inst="$HOME/.claude/plugins/installed_plugins.json"
+jq -n --arg u "$plugins/1.0.9" --arg o "$plugins/1.0.10" '{plugins: {"pr-review-toolkit@claude-plugins-official": [
+  {scope: "project", projectPath: "/x", installPath: $o}, {scope: "user", installPath: $u}]}}' >"$inst"
+CODEX_STUB_OUT="$good" run 42 code-reviewer
+[ "$rc" = 0 ] && grep -qF 'BODY_OF_1.0.9' "$work/stdin" && ! grep -qF 'BODY_OF_1.0.10' "$work/stdin" \
+  && ok "the user-scope install is chosen over an earlier project-scope one" || ng "user scope"
+# installed_plugins.json present but unusable: exit 3, never the cache's newest.
+# inst_case <name> <content of installed_plugins.json>
+inst_case() {
+  printf '%s' "$2" >"$inst"
+  CODEX_STUB_OUT="$good" run 42 code-reviewer
+  [ "$rc" = 3 ] && ! codex_ran && [ ! -s "$out" ] && grep -qF 'installed_plugins.json' "$work/stderr" \
+    && ok "installed_plugins.json $1 exits 3 without falling back" || ng "installed_plugins.json $1"
+}
+inst_case "that is not JSON" 'not json'
+inst_case "with no user-scope install" "$(jq -n --arg p "$plugins/1.0.9" '{plugins: {"pr-review-toolkit@claude-plugins-official": [{scope: "project", installPath: $p}]}}')"
+inst_case "without the plugin" '{"plugins": {}}'
+inst_case "with two user-scope installs" "$(jq -n --arg p "$plugins/1.0.9" '{plugins: {"pr-review-toolkit@claude-plugins-official": [{scope: "user", installPath: $p}, {scope: "user", installPath: $p}]}}')"
+inst_case "with a relative installPath" '{"plugins": {"pr-review-toolkit@claude-plugins-official": [{"scope": "user", "installPath": "1.0.9"}]}}'
+inst_case "with a missing installPath dir" "$(jq -n --arg p "$work/no-such-dir" '{plugins: {"pr-review-toolkit@claude-plugins-official": [{scope: "user", installPath: $p}]}}')"
+inst_case "with a non-array plugin entry" "$(jq -n --arg p "$plugins/1.0.9" '{plugins: {"pr-review-toolkit@claude-plugins-official": {scope: "user", installPath: $p}}}')"
+printf '{}' >"$inst"; chmod 000 "$inst"
+CODEX_STUB_OUT="$good" run 42 code-reviewer
+chmod 644 "$inst"
+[ "$rc" = 3 ] && ! codex_ran && grep -qF 'cannot read' "$work/stderr" \
+  && ok "an unreadable installed_plugins.json exits 3" || ng "unreadable installed_plugins.json"
+rm -f "$inst"
+# Without the file the cache fallback is taken, and stderr says which version.
+CODEX_STUB_OUT="$good" run 42 code-reviewer
+[ "$rc" = 0 ] && grep -qF "fell back to $plugins/1.0.10" "$work/stderr" \
+  && ok "the cache fallback names the version it took" || ng "fallback message"
 
 # With CLAUDE_CONFIG_DIR set, everything is read from there and nothing from
 # ~/.claude. $HOME/.claude gets its own installed_plugins.json and default cache
@@ -342,9 +375,9 @@ printf '%s\n' 'BODY_OF_HOME_INSTALL' >"$home_inst/agents/code-reviewer.md"
 home_cache="$HOME/.claude/plugins/cache/claude-plugins-official/pr-review-toolkit/9.9.9"
 mkdir -p "$home_cache/agents"
 printf '%s\n' 'BODY_OF_HOME_CACHE' >"$home_cache/agents/code-reviewer.md"
-jq -n --arg p "$home_inst" '{plugins: {"pr-review-toolkit@claude-plugins-official": [{installPath: $p}]}}' >"$HOME/.claude/plugins/installed_plugins.json"
+jq -n --arg p "$home_inst" '{plugins: {"pr-review-toolkit@claude-plugins-official": [{scope: "user", installPath: $p}]}}' >"$HOME/.claude/plugins/installed_plugins.json"
 cfg="$work/cfg"; mkdir -p "$cfg/plugins"
-jq -n --arg p "$plugins/1.0.9" '{plugins: {"pr-review-toolkit@claude-plugins-official": [{installPath: $p}]}}' >"$cfg/plugins/installed_plugins.json"
+jq -n --arg p "$plugins/1.0.9" '{plugins: {"pr-review-toolkit@claude-plugins-official": [{scope: "user", installPath: $p}]}}' >"$cfg/plugins/installed_plugins.json"
 CLAUDE_CONFIG_DIR="$cfg" CODEX_STUB_OUT="$good" run 42 code-reviewer
 [ "$rc" = 0 ] && grep -qF 'BODY_OF_1.0.9' "$work/stdin" && ! grep -qF 'BODY_OF_1.0.10' "$work/stdin" \
   && ! grep -qF 'BODY_OF_HOME' "$work/stdin" \
@@ -371,5 +404,49 @@ CODEX_STUB_OUT="$good" run 42 pr-test-analyzer
 # An empty findings array is a valid, successful review.
 CODEX_STUB_OUT='{"findings":[]}' run 42 code-reviewer
 [ "$rc" = 0 ] && jq -e '.findings == []' "$out" >/dev/null && ok "empty findings succeed" || ng "empty findings"
+
+# --new-dir. HOME is $outhome (outside /tmp) so that ~/.claude/jobs is a root of
+# its own. new_dir [VAR=value ...]: runs `codex-review --new-dir` under env with
+# CLAUDE_JOB_DIR unset unless given; sets rc and nd (the printed path).
+new_dir() {
+  out="$work/stdout"; : >"$work/args"
+  env -u CLAUDE_JOB_DIR HOME="$outhome" "$@" CODEX_ARGS="$work/args" PATH="$stub:$PATH" \
+    "$bin" --new-dir >"$out" 2>"$work/stderr"
+  rc=$?
+  nd="$(cat "$out")"
+}
+tmp_real="$(readlink -f /tmp)"
+mkdir -p "$outhome/.claude/jobs/j2"
+new_dir CLAUDE_JOB_DIR="$outhome/.claude/jobs/j2"
+[ "$rc" = 0 ] && [ "$(wc -l <"$out")" = 1 ] && [ -d "$nd" ] && ! codex_ran \
+  && case "$nd" in "$outhome/.claude/jobs/j2/tmp/codex-review."*) true ;; *) false ;; esac \
+  && ok "--new-dir creates the dir under <CLAUDE_JOB_DIR>/tmp" || ng "new-dir job dir: $nd"
+# A prohibitions file written into it is accepted by a review.
+printf 'NEWDIR_PROHIBITION\n' >"$nd/prohibitions.txt"
+HOME="$outhome" CODEX_STUB_OUT="$good" run 42 code-reviewer "$nd/prohibitions.txt"
+[ "$rc" = 0 ] && grep -qF NEWDIR_PROHIBITION "$work/stdin" \
+  && ok "a prohibitions file in the --new-dir dir is accepted" || ng "new-dir prohibitions"
+nd1="$nd"; new_dir CLAUDE_JOB_DIR="$outhome/.claude/jobs/j2"
+[ "$rc" = 0 ] && [ -d "$nd" ] && [ "$nd" != "$nd1" ] && ok "--new-dir makes a new dir each run" || ng "new-dir fresh"
+# Without CLAUDE_JOB_DIR, or with one outside the roots, the dir goes to /tmp and
+# nothing is created under the job dir.
+new_dir
+[ "$rc" = 0 ] && [ -d "$nd" ] && [ "$(dirname "$nd")" = "$tmp_real" ] \
+  && ok "--new-dir without CLAUDE_JOB_DIR creates the dir directly under /tmp" || ng "new-dir unset: $nd"
+rm -rf "$nd"
+outjob="$outhome/elsewhere/job"; mkdir -p "$outjob"
+new_dir CLAUDE_JOB_DIR="$outjob"
+[ "$rc" = 0 ] && [ "$(dirname "$nd")" = "$tmp_real" ] && [ ! -e "$outjob/tmp" ] \
+  && ok "--new-dir ignores a CLAUDE_JOB_DIR outside the roots" || ng "new-dir outside: $nd"
+rm -rf "$nd"
+# A job dir under the roots whose tmp/ is a symlink leading outside them is not used.
+mkdir -p "$outhome/.claude/jobs/j3"; ln -s "$outjob" "$outhome/.claude/jobs/j3/tmp"
+new_dir CLAUDE_JOB_DIR="$outhome/.claude/jobs/j3"
+[ "$rc" = 0 ] && [ "$(dirname "$nd")" = "$tmp_real" ] && [ -z "$(ls -A "$outjob")" ] \
+  && ok "--new-dir ignores a job tmp/ that resolves outside the roots" || ng "new-dir tmp symlink: $nd"
+rm -rf "$nd"
+out="$work/stdout"
+env PATH="$stub:$PATH" "$bin" --new-dir extra >"$out" 2>"$work/stderr"; rc=$?
+[ "$rc" = 1 ] && [ ! -s "$out" ] && ok "--new-dir with another argument is rejected" || ng "new-dir extra arg"
 
 exit "$fail"
