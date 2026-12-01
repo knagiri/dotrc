@@ -271,6 +271,7 @@ kind_case quota "out of credits"
 kind_case quota "unexpected status 429 Too Many Requests"
 kind_case auth "unexpected status 401 Unauthorized: token expired"
 kind_case model "The 'no-such-model' model is not supported when using Codex with a ChatGPT account."
+kind_case model "The model \`gpt-5.1-codex\` does not exist or you do not have access to it."
 kind_case other "stream disconnected before completion"
 # Wording that only looks like a quota / auth / model failure stays other.
 kind_case other "model stream failed: unknown error"

@@ -447,7 +447,9 @@ classify() {
   local m="${1,,}"
   local quota='usage limit|out of credits|insufficient credits|rate limit|quota|too many requests|(status|http|code)[^0-9a-z]{0,3}429([^0-9]|$)'
   local auth='unauthori[sz]ed|unauthenticated|(status|http|code)[^0-9a-z]{0,3}40[13]([^0-9]|$)|forbidden|not logged in|log ?in again|authentication (failed|required|error)|token.*expired|refresh token'
-  local model='model[^.]{0,40}(not supported|not found|does not exist)|model_not_found|unknown model'
+  # "model" and the phrase may have a dotted model name between them
+  # (`gpt-5.1-codex`), so the gap is bounded by length only, not by a dot.
+  local model='model.{0,60}(not supported|not found|does not exist)|model_not_found|unknown model'
   if [[ "$m" =~ $quota ]]; then echo quota
   elif [[ "$m" =~ $auth ]]; then echo auth
   elif [[ "$m" =~ $model ]]; then echo model
