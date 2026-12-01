@@ -107,6 +107,9 @@ check '.codex_usage == {"input_tokens": 105, "cached_input_tokens": 41, "output_
   && ok "codex usage is summed over successful outputs" || ng "usage: $rec"
 check '.toolkit_only_items[] | select(.summary == "toolkit-1") | .specialist_severity == "Important"' \
   && ok "items keep severity and specialist_severity" || ng "item fields: $rec"
+# Rejected outputs are recorded with a reason; a perspective neither side ran is not.
+check '.codex_excluded == {"pr-test-analyzer": "empty"}' && grep -qF 'codex:pr-test-analyzer excluded: empty' "$work/stderr" \
+  && ok "an excluded codex output is recorded and reported with its reason" || ng "codex_excluded: $rec"
 
 # Argument and input errors.
 run 42 "$verdict" code-simplifier "$cdir"
@@ -144,11 +147,37 @@ run 42 "$verdict" code-reviewer,pr-test-analyzer,comment-analyzer,silent-failure
 rec="$(tail -n 1 "$log")"
 check '.pairs == [] and (.codex_failed | sort) == ["code-reviewer","comment-analyzer","pr-test-analyzer","silent-failure-hunter","type-design-analyzer"]' \
   && ok "stale, other-PR, non-JSON and mislabelled codex outputs are codex_failed" || ng "stale outputs: $rec"
-printf '%s\n' '{"perspective":"code-reviewer","pr":42,"head_sha":"'"$sha"'","findings":"x"}' >"$stale/code-reviewer.json"
+check '.codex_excluded == {"code-reviewer": "pr_mismatch", "pr-test-analyzer": "head_sha_mismatch",
+    "comment-analyzer": "pr_mismatch", "silent-failure-hunter": "invalid_json", "type-design-analyzer": "perspective_mismatch"}' \
+  && ok "each rejected output carries its reason" || ng "exclusion reasons: $rec"
+# A file present for a perspective whose toolkit side did not complete is still reported.
+run 42 "$verdict" "" "$stale"
+rec="$(tail -n 1 "$log")"
+check '(.codex_excluded | keys | length) == 5' && ok "rejected files are reported even without a toolkit pair" || ng "excluded without pair: $rec"
+# Element-level and key-set checks, the same as codex-review's.
+# bad_out <name> <json>: code-reviewer's output is <json>; it must be codex_failed with schema_mismatch.
+bad_out() {
+  printf '%s\n' "$2" >"$stale/code-reviewer.json"
+  run 42 "$verdict" code-reviewer "$stale"
+  rec="$(tail -n 1 "$log")"
+  [ "$rc" = 0 ] && check '.pairs == [] and .codex_failed == ["code-reviewer"] and .codex_excluded["code-reviewer"] == "schema_mismatch"' \
+    && ok "codex output with $1 is codex_failed (schema_mismatch)" || ng "$1: $rec"
+}
+hdr='"perspective":"code-reviewer","pr":42,"head_sha":"'"$sha"'"'
+fnd='{"title":"t","detail":"d","severity_label":"L","file":"x","line":1,"confidence":0.5}'
+bad_out "non-array findings" "{$hdr,\"findings\":\"x\",\"usage\":null}"
+bad_out "a finding missing keys" "{$hdr,\"findings\":[{\"title\":\"t\"}],\"usage\":null}"
+bad_out "a finding with an extra key" "{$hdr,\"findings\":[$(jq -c '. + {extra: 1}' <<<"$fnd")],\"usage\":null}"
+bad_out "a string confidence" "{$hdr,\"findings\":[$(jq -c '.confidence = "0.5"' <<<"$fnd")],\"usage\":null}"
+bad_out "an extra top-level key" "{$hdr,\"findings\":[$fnd],\"usage\":null,\"extra\":1}"
+bad_out "no usage key" "{$hdr,\"findings\":[$fnd]}"
+bad_out "a string usage" "{$hdr,\"findings\":[$fnd],\"usage\":\"x\"}"
+# A well-formed finding with line null and usage null is accepted.
+printf '%s\n' "{$hdr,\"findings\":[$(jq -c '.line = null' <<<"$fnd")],\"usage\":null}" >"$stale/code-reviewer.json"
 run 42 "$verdict" code-reviewer "$stale"
 rec="$(tail -n 1 "$log")"
-check '.pairs == [] and .codex_failed == ["code-reviewer"]' \
-  && ok "codex output with non-array findings is codex_failed" || ng "non-array findings: $rec"
+[ "$rc" = 0 ] && check '.pairs == ["code-reviewer"] and (.codex_excluded | has("code-reviewer") | not)' \
+  && ok "a valid output with line null and usage null is accepted" || ng "valid null fields: $rec"
 # A file with several JSON values is not a codex-review output, even if its last value is valid.
 multi="$work/multi"; mkdir -p "$multi"
 cx_out "$multi" code-reviewer 42 "$sha" 1 1 1
