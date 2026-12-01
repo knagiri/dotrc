@@ -60,8 +60,11 @@ cd "${dir:-.}" && exec "$@"
 STUB
 # codex stub. `login status` exits CODEX_STUB_LOGIN_RC. `exec` appends its argv
 # (one `[arg]` per line) to $CODEX_ARGS, copies stdin to $CODEX_STDIN, writes
-# $CODEX_STUB_OUT to the file after -o, appends its cwd to $CODEX_PWD, prints a turn.completed event, sleeps
-# CODEX_STUB_SLEEP seconds and exits CODEX_STUB_RC.
+# $CODEX_STUB_OUT to the file after -o, copies the file after --output-schema to
+# $CODEX_SCHEMA, appends its cwd to $CODEX_PWD, prints a turn.completed event (or,
+# with CODEX_STUB_ERROR set, an error and a turn.failed event carrying that
+# message, as codex-cli 0.172.0 does), sleeps CODEX_STUB_SLEEP seconds and exits
+# CODEX_STUB_RC.
 cat >"$stub/codex" <<'STUB'
 #!/usr/bin/env bash
 if [ "$1 ${2:-}" = "login status" ]; then exit "${CODEX_STUB_LOGIN_RC:-0}"; fi
@@ -72,12 +75,17 @@ out=""
 prev=""
 for a in "$@"; do
   [ "$prev" = "-o" ] && out="$a"
+  [ "$prev" = "--output-schema" ] && [ -n "${CODEX_SCHEMA:-}" ] && cp "$a" "$CODEX_SCHEMA"
   prev="$a"
 done
 cat >"$CODEX_STDIN"
 [ -n "$out" ] && printf '%s' "${CODEX_STUB_OUT-}" >"$out"
 echo '{"type":"thread.started"}'
-[ "${CODEX_STUB_NO_USAGE:-0}" = 1 ] || echo '{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":4,"output_tokens":2}}'
+if [ -n "${CODEX_STUB_ERROR:-}" ]; then
+  jq -cn --arg m "$CODEX_STUB_ERROR" '{type: "error", message: $m}, {type: "turn.failed", error: {message: $m}}'
+elif [ "${CODEX_STUB_NO_USAGE:-0}" != 1 ]; then
+  echo '{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":4,"output_tokens":2}}'
+fi
 sleep "${CODEX_STUB_SLEEP:-0}"
 exit "${CODEX_STUB_RC:-0}"
 STUB
@@ -90,15 +98,16 @@ for v in 1.0.9 1.0.10; do
   mkdir -p "$plugins/$v/agents"
   printf '%s\n' '---' 'name: code-reviewer' 'description: FRONTMATTER_MARKER' '---' '' "BODY_OF_$v" \
     >"$plugins/$v/agents/code-reviewer.md"
+  printf '%s\n' '---' 'name: silent-failure-hunter' '---' "SFH_BODY_OF_$v" >"$plugins/$v/agents/silent-failure-hunter.md"
 done
 
-good='{"findings":[{"title":"t1","detail":"d1","severity_label":"Important","file":"x.sh","line":3,"confidence":0.8}]}'
+good='{"findings":[{"perspective":"code-reviewer","title":"t1","detail":"d1","severity_label":"Important","file":"x.sh","line":3,"confidence":0.8}]}'
 
 # run <args...>: runs the wrapper with fresh logs; sets rc, out (stdout file).
 run() {
-  : >"$work/args"; : >"$work/pwd"; rm -f "$work/stdin"
+  : >"$work/args"; : >"$work/pwd"; rm -f "$work/stdin" "$work/schema"
   out="$work/stdout"
-  env CODEX_ARGS="$work/args" CODEX_STDIN="$work/stdin" CODEX_PWD="$work/pwd" \
+  env CODEX_ARGS="$work/args" CODEX_STDIN="$work/stdin" CODEX_PWD="$work/pwd" CODEX_SCHEMA="$work/schema" \
     CODEX_REVIEW_PLUGIN_ROOT="$plugins" PATH="$stub:$PATH" \
     timeout 60 "$bin" "$@" >"$out" 2>"$work/stderr"  # a regression that blocks (e.g. on a FIFO) fails instead of hanging
   rc=$?
@@ -106,6 +115,8 @@ run() {
 ok() { echo "ok: $1"; }
 ng() { echo "FAIL: $1 (rc=$rc stdout=$(cat "$out") stderr=$(cat "$work/stderr"))"; fail=1; }
 codex_ran() { grep -qxF '[exec]' "$work/args"; }
+# kind_is <kind>: the last stderr line is the failure line with that kind.
+kind_is() { tail -n 1 "$work/stderr" | grep -q "^codex-review: failure: $1: "; }
 
 run 42 code-simplifier
 [ "$rc" = 1 ] && ! codex_ran && ok "code-simplifier is rejected" || ng "code-simplifier"
@@ -114,7 +125,15 @@ run 42 nonexistent
 [ "$rc" = 1 ] && ! codex_ran && ok "unknown perspective is rejected" || ng "unknown perspective"
 
 run abc code-reviewer
-[ "$rc" = 1 ] && ok "non-numeric PR is rejected" || ng "non-numeric PR"
+[ "$rc" = 1 ] && kind_is usage && ok "non-numeric PR is rejected" || ng "non-numeric PR"
+
+# Malformed perspective lists are refused before anything runs.
+for bad in "code-reviewer,,silent-failure-hunter" "code-reviewer," ",code-reviewer" \
+    "code-reviewer, silent-failure-hunter" "code-reviewer,code-reviewer" "code-reviewer,code-simplifier" \
+    "code-reviewer pr-test-analyzer"; do
+  CODEX_STUB_OUT="$good" run 42 "$bad"
+  [ "$rc" = 1 ] && ! codex_ran && kind_is usage && ok "perspective list '$bad' is rejected" || ng "perspective list '$bad'"
+done
 
 # A readable file really named `--sandbox` sits in the cwd (under /tmp, so only
 # the -* rule can reject it).
@@ -199,11 +218,77 @@ CODEX_STUB_LOGIN_RC=1 CODEX_STUB_OUT="$good" run 42 code-reviewer
 # Happy path.
 CODEX_STUB_OUT="$good" run 42 code-reviewer
 if [ "$rc" = 0 ] \
-  && jq -e '.perspective == "code-reviewer"' "$out" >/dev/null \
+  && jq -e '.perspectives == ["code-reviewer"]' "$out" >/dev/null \
   && jq -e --argjson g "$good" '.findings == $g.findings' "$out" >/dev/null \
   && jq -e '.usage == {"input_tokens":10,"cached_input_tokens":4,"output_tokens":2}' "$out" >/dev/null; then
-  ok "success prints perspective, findings and usage"
+  ok "success prints perspectives, findings and usage"
 else ng "success output"; fi
+[ "$(jq -r 'keys | join(",")' "$out")" = "findings,head_sha,perspectives,pr,usage" ] \
+  && ok "success output has exactly the documented keys" || ng "output keys"
+
+# Several perspectives go into one codex exec: one run, every definition under its
+# own heading, the schema narrowed to the requested perspectives.
+two='{"findings":[{"perspective":"code-reviewer","title":"a","detail":"d","severity_label":"Important","file":"x","line":1,"confidence":0.5},{"perspective":"silent-failure-hunter","title":"b","detail":"d","severity_label":"HIGH","file":"x","line":null,"confidence":0.5}]}'
+CODEX_STUB_OUT="$two" run 42 silent-failure-hunter,code-reviewer
+if [ "$rc" = 0 ] && [ "$(grep -cxF '[exec]' "$work/args")" = 1 ] \
+  && jq -e '.perspectives == ["silent-failure-hunter", "code-reviewer"] and ([.findings[].perspective] == ["code-reviewer", "silent-failure-hunter"])' "$out" >/dev/null; then
+  ok "several perspectives run in one codex exec and keep the requested order"
+else ng "multi-perspective run"; fi
+if grep -qxF '### Perspective: silent-failure-hunter' "$work/stdin" && grep -qxF '### Perspective: code-reviewer' "$work/stdin" \
+  && grep -qxF 'SFH_BODY_OF_1.0.10' "$work/stdin" && grep -qxF 'BODY_OF_1.0.10' "$work/stdin" \
+  && grep -qF 'from these perspectives: silent-failure-hunter, code-reviewer.' "$work/stdin" \
+  && [ "$(grep -n -m1 -xF 'SFH_BODY_OF_1.0.10' "$work/stdin" | cut -d: -f1)" -lt "$(grep -n -m1 -xF '### Perspective: code-reviewer' "$work/stdin" | cut -d: -f1)" ]; then
+  ok "the prompt holds each definition under its own heading"
+else ng "multi-perspective prompt: $(cat "$work/stdin")"; fi
+jq -e '.properties.findings.items.properties.perspective.enum == ["silent-failure-hunter", "code-reviewer"]
+    and (.properties.findings.items.required | index("perspective"))' "$work/schema" >/dev/null 2>&1 \
+  && ok "codex gets a schema whose perspective enum is the requested list" || ng "narrowed schema: $(cat "$work/schema")"
+# A finding under a perspective that was not requested, or without one, is a schema failure.
+CODEX_STUB_OUT="$two" run 42 code-reviewer
+[ "$rc" = 5 ] && [ ! -s "$out" ] && kind_is schema && ok "a finding under an unrequested perspective exits 5 (schema)" || ng "unrequested perspective"
+CODEX_STUB_OUT="$(jq -c '.findings[0] |= del(.perspective)' <<<"$good")" run 42 code-reviewer
+[ "$rc" = 5 ] && [ ! -s "$out" ] && kind_is schema && ok "a finding without a perspective exits 5 (schema)" || ng "no perspective"
+# One missing definition among several stops the run before codex.
+CODEX_STUB_OUT="$good" run 42 code-reviewer,comment-analyzer
+[ "$rc" = 3 ] && ! codex_ran && kind_is definition && grep -qF 'agents/comment-analyzer.md' "$work/stderr" \
+  && ok "a missing definition among several exits 3 (definition)" || ng "missing one of several"
+
+# Failure kinds. codex's error / turn.failed message decides auth / model / quota;
+# an unmatched one is "other", with the message kept as the excerpt.
+# kind_case <kind> <message>
+kind_case() {
+  CODEX_STUB_OUT='' CODEX_STUB_RC=1 CODEX_STUB_ERROR="$2" run 42 code-reviewer
+  [ "$rc" = 5 ] && [ ! -s "$out" ] && kind_is "$1" && tail -n 1 "$work/stderr" | grep -qF -- "-- codex: $2" \
+    && ok "codex error '$2' is kind $1 with the message as excerpt" || ng "kind $1 for '$2'"
+}
+kind_case quota "You've hit your usage limit. Upgrade to Pro or try again later."
+kind_case quota "out of credits"
+kind_case quota "unexpected status 429 Too Many Requests"
+kind_case auth "unexpected status 401 Unauthorized: token expired"
+kind_case model "The 'no-such-model' model is not supported when using Codex with a ChatGPT account."
+kind_case other "stream disconnected before completion"
+# A message with a newline is kept on the one failure line; a long one is cut to 300 characters.
+CODEX_STUB_OUT='' CODEX_STUB_RC=1 CODEX_STUB_ERROR="$(printf 'first line\nsecond %0400d' 0)" run 42 code-reviewer
+last="$(tail -n 1 "$work/stderr")"
+[ "$rc" = 5 ] && kind_is other && [[ "$last" == *"-- codex: first line second 000"* ]] && [ "${#last}" -lt 400 ] \
+  && ok "the excerpt is flattened to one line and cut short" || ng "excerpt shape: $last"
+# Without an error event: a non-zero exit is other, an empty or bad output is schema.
+CODEX_STUB_OUT="$good" CODEX_STUB_RC=3 run 42 code-reviewer
+[ "$rc" = 5 ] && kind_is other && ok "a non-zero exit without an error event is kind other" || ng "plain non-zero kind"
+CODEX_STUB_OUT='' run 42 code-reviewer
+[ "$rc" = 5 ] && kind_is schema && ok "an empty output is kind schema" || ng "empty output kind"
+CODEX_STUB_OUT='{"findings":"x"}' run 42 code-reviewer
+[ "$rc" = 5 ] && kind_is schema && ok "a schema-violating output is kind schema" || ng "schema kind"
+# The timeout's status decides, even when codex printed an error event first.
+CODEX_STUB_OUT="$good" CODEX_STUB_SLEEP=5 CODEX_REVIEW_TIMEOUT=1 CODEX_STUB_ERROR="usage limit" run 42 code-reviewer
+[ "$rc" = 5 ] && kind_is timeout && ok "a timeout is kind timeout whatever the events say" || ng "timeout kind"
+CODEX_STUB_LOGIN_RC=1 run 42 code-reviewer
+[ "$rc" = 4 ] && kind_is auth && ok "a failed login status is kind auth" || ng "login kind"
+GH_FAIL=1 run 42 code-reviewer
+[ "$rc" = 2 ] && kind_is gh && ok "a gh failure is kind gh" || ng "gh kind"
+# A success prints no failure line.
+CODEX_STUB_OUT="$good" run 42 code-reviewer
+[ "$rc" = 0 ] && ! grep -qF 'failure:' "$work/stderr" && ok "a success prints no failure line" || ng "failure line on success"
 # --sandbox must be immediately followed by read-only, not merely both present.
 if grep -A1 -xF '[--sandbox]' "$work/args" | grep -qxF '[read-only]' \
   && grep -qxF '[--ephemeral]' "$work/args" \
@@ -285,7 +370,7 @@ GH_VIEW_NOSHA=1 CODEX_STUB_OUT="$good" run 42 code-reviewer
 [ "$rc" = 2 ] && ! codex_ran && ok "pr view without headRefOid exits 2 without running codex" || ng "view without sha"
 
 # Schema-shape branches. line: null is valid; extra keys, a string confidence are not.
-f='{"title":"t","detail":"d","severity_label":"L","file":"x","line":null,"confidence":0.5}'
+f='{"perspective":"code-reviewer","title":"t","detail":"d","severity_label":"L","file":"x","line":null,"confidence":0.5}'
 CODEX_STUB_OUT="{\"findings\":[$f]}" run 42 code-reviewer
 [ "$rc" = 0 ] && jq -e '.findings[0].line == null' "$out" >/dev/null && ok "line: null is accepted" || ng "line null"
 CODEX_STUB_OUT="{\"findings\":[$(jq -c '. + {extra: 1}' <<<"$f")]}" run 42 code-reviewer
