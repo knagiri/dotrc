@@ -140,11 +140,14 @@ thread の resolve は reply コメントの投稿とは別物で、`gh-commands
       - `<PROHIBITIONS>`（a-1 の埋め方に従う。「なし」なら省いてよい）
       - 一時ファイルの置き場所（判定 subagent prompt の「一時ファイル」の段落を同じ文面で入れる）
 
-      **codex の並走**: 選んだ各 agent の観点（agent 名から `pr-review-toolkit:` を外したもの）ごとに、
-      toolkit agent の dispatch と並べて `codex-review <PR> <観点> [<prohibitions-file>]` を Bash の
-      `run_in_background` で起動し、stdout を `<CODEX_DIR>/<観点>.json` へ保存する。`<CODEX_DIR>` は
+      **codex の並走**: 選んだ全 agent の観点（agent 名から `pr-review-toolkit:` を外したもの）を `,` で
+      つないで、toolkit agent の dispatch と並べて
+      `codex-review <PR> <観点>[,<観点>...] [<prohibitions-file>] > <CODEX_DIR>/codex.json 2> <CODEX_DIR>/codex.stderr`
+      を Bash の `run_in_background` で **1 回だけ**起動する。観点ごとに分けて呼ばない（呼ぶたびに codex が
+      規約やファイルを読み直し、その分だけ codex の枠を消費する）。stderr を保存するのは、失敗の種別
+      （`codex-review: failure: <種別>: ...` の行）を `codex-review-tally` が記録に残すため。`<CODEX_DIR>` は
       **実行ごとに `codex-review --new-dir` で新しく作り**、stdout に出たパスをリテラルで使う。固定パスを
-      使い回すと、今回走らせなかった観点や起動できなかった観点に前回の出力が残る。作成をラッパーに
+      使い回すと、起動できなかったときに前回の出力が残る。作成をラッパーに
       寄せているのは、`printenv` / `mkdir` / `mktemp` / `rm` を手順から無くすため（allowlist に無い
       コマンドや `$VAR` の展開を含むコマンドは、人間不在の session を承認待ちで止める）。ラッパーは
       `<CLAUDE_JOB_DIR>/tmp` が作れて禁止事項の基準の下に解決され、その下に作れればそこに作り（job の
@@ -153,37 +156,45 @@ thread の resolve は reply コメントの投稿とは別物で、`gh-commands
       観点の選び方は上の toolkit の選び方をそのまま使い、別に持たない。`<PROHIBITIONS>` が渡されていれば原文を
       Write ツールで `<CODEX_DIR>/prohibitions.txt` に書いて第 3 引数に渡し、「なし」なら省く（ラッパーは
       禁止事項ファイルを一時ディレクトリの下でしか受け付けず、`--new-dir` が作る dir は常にその下にある）。
-      `codex-review --new-dir` が非 0 で終わった、または `prohibitions.txt` の Write が失敗したときは、
-      codex の起動と比較の記録（`codex-review-tally`）を省き、失敗した操作と終了コードを最終サマリに
-      残して toolkit 側を続ける。禁止事項を載せずに codex を走らせると不変条件が破れるため。
+      `codex-review --new-dir` が非 0 で終わったときは、codex の起動と比較の記録
+      （`codex-review-tally`）を省き、失敗した操作と終了コードを最終サマリに残して toolkit 側を続ける
+      （記録先の dir が無い）。`prohibitions.txt` の Write が失敗したときは、codex は起動しない
+      （禁止事項を載せずに走らせると不変条件が破れるため）が、`codex-review-tally` は撃つ（`codex.json` /
+      `codex.stderr` が無いので `codex_excluded: missing`・`codex_failure: no_stderr` として記録され、
+      失敗した PR が記録から落ちない）。失敗した操作と終了コードは最終サマリに残す。
       それ以外（実装の意図・HOW・`<SCOPE>`）は渡さない（不変条件「author とは
       独立」。ラッパーは PR と観点の定義だけで prompt を組む）。
-      toolkit agent と codex の全観点の終了を待ってから集約する。待たずに進むと遅い観点が恒常的に落ち、
-      比較が偏るため。最大 5 並列になるが、プロセスはネットワーク待ちが支配的で CPU をほぼ使わないので
-      `shared-machine-load.md` §1 の理由付きの例外に当たる。この並走は toolkit agent を codex へ置き換えて
+      toolkit agent と codex の終了を待ってから集約する。待たずに進むと遅い側が恒常的に落ち、
+      比較が偏るため。この並走は toolkit agent を codex へ置き換えて
       劣化しないかの比較データを貯めるためのもので、設計は `dotrc/docs/design/codex-specialist-review.md`。
       実例: dotrc/docs/incidents/codex-dir-mktemp-approval-prompt.md
       実例: dotrc/docs/incidents/codex-dir-steps-moved-into-wrapper.md
 
       **集約**: 返ってきた各 agent の最終メッセージを、agent 名を見出しにして連結し
       `<SPECIALIST_FINDINGS>` とする（a-1 が判定役へ渡す）。exit 0 で終わった `codex-review` の出力は
-      `codex:<観点>` を見出しにし、`findings` の各要素を（`severity_label` を重大度ラベルとして）並べて
-      同じく連結する。見出しが判定役の `source` に写る名前になる。orchestrator は取捨選択も仕分けもしない。
+      `findings` を各要素の `perspective` で分け、観点ごとに `codex:<観点>` を見出しにして（`severity_label`
+      を重大度ラベルとして）並べ、同じく連結する。指摘の無かった観点も見出しを置いて「指摘なし」と書く。
+      見出しが判定役の `source` に写る名前になり、`codex-review-tally` は `source` から観点ごとに数える
+      ので、1 回の出力でも見出しは観点ごとに分ける。orchestrator は取捨選択をしない。
 
       **失敗の扱い**: plugin が無く agent が使えない環境では、この手順を丸ごと skip する。個々の
       agent の dispatch 失敗・出力なしは再 dispatch せず、その agent を落として先へ進む。どちらも
       収束を止めず（手順 0 の `missing` と同じ扱い）、5 回の上限にも a-1 の再 dispatch 枠にも
       数えない。dispatch したもの・skip / 失敗したものは記録し、手順 3.b / 4 の最終サマリに載せる。
       `<SPECIALIST_FINDINGS>` には落ちた agent を「（失敗: <agent 名>）」と書き、全滅・skip のときは
-      「なし（専門レビューは skip / 全失敗）」とする。`codex-review` も同じ扱いで、非 0 で終わった観点
-      （codex が無い・未ログインの exit 4、コマンドが見つからない・実行を拒否された場合を含む）は
-      「（失敗: codex:<観点>）」と終了コードを書いて先へ進む。exit 0 以外の出力を「指摘なし」と
-      読まない。
+      「なし（専門レビューは skip / 全失敗）」とする。`codex-review` も同じ扱いで、非 0 で終わったら
+      （codex が無い・未ログインの exit 4、コマンドが見つからない・実行を拒否された場合を含む）、
+      要求した全観点を「（失敗: codex:<観点>）」とし、`<CODEX_DIR>/codex.stderr` に `failure:` 行が
+      あればその種別を、無ければ（ラッパーが起動しない・拒否された・`set -e` で落ちた場合）終了コードと
+      取得できた起動エラーを書いて先へ進む（tally はこの場合 `unclassified` / `no_stderr` として記録する）。exit 0 以外の出力を「指摘なし」と読まない。
 
       **比較の記録**: a-1 でイテレーション 1 の判定 verdict を得た直後に、verdict JSON を Write ツールで
       `<CODEX_DIR>/verdict.json` へ書き、`codex-review-tally <PR> <CODEX_DIR>/verdict.json <toolkit-ok> <CODEX_DIR>` を実行する。
-      `<toolkit-ok>` は成功した toolkit agent の観点名の `,` 区切り（全滅なら空文字）。専門レビューを
-      丸ごと skip したときは呼ばない。失敗してもループは止めず、最終サマリに一言残す。
+      `<toolkit-ok>` は成功した toolkit agent の観点名の `,` 区切り（全滅なら空文字）。**codex が失敗した
+      ときも必ず実行する**。codex は 1 PR 1 回なので失敗はほぼ常に全観点の失敗になり、ここで省くと
+      失敗した PR だけ記録から抜け、何が原因で失敗したかも残らない（tally は出力が無くても
+      `codex.stderr` から失敗の種別を記録する）。省くのは専門レビューを丸ごと skip したときと、
+      `<CODEX_DIR>` を作れなかったとき（上記）だけで、`prohibitions.txt` の Write 失敗では省かない。tally が失敗してもループは止めず、最終サマリに一言残す。
 
    a-1. **判定**: `Task(subagent_type: "general-purpose", model: "opus", ...)` で fresh subagent を 1 つ dispatch する。
       後述の「判定 subagent prompt」を、`<PR>` / `<owner>` / `<repo>`、`<PROHIBITIONS>`（下記）、手順 0 または a-0 時点の
