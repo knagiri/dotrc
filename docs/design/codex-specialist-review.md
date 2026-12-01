@@ -15,13 +15,18 @@ codex レビューを並走させ、判定役がどちらの指摘を採用し�
 
 ## 作り方
 
-観点ごとに `codex exec` を 1 回ずつ並列に走らせる。観点の選び方は toolkit agent と同じ基準を共有し、
-観点の定義も toolkit の agent 定義（インストール済みの版の本文）をそのまま codex に渡す。観点単位で
-toolkit と突き合わせられ、1 回の codex が 1 観点に集中するので指摘が薄まらない。代償として PR あたり
-最大 5 回 codex を呼ぶ。
+選んだ全観点を 1 回の `codex exec` で見させる（1 PR 1 回）。観点の選び方は toolkit agent と同じ基準を
+共有し、観点の定義も toolkit の agent 定義（インストール済みの版の本文）を観点ごとの見出しの下に
+並べて codex に渡す。各 finding には要求した観点のどれで見つけたか（`perspective`）を必須で書かせ、
+orchestrator はそれで `codex:<観点>` の見出しに分けて判定役へ渡す。比較は判定役が `source` に写した
+見出しから数えるので、1 回にまとめても観点単位で toolkit と突き合わせられる。
 
-退けた案は 2 つある。1 回の codex で全観点をまとめて見る案は、枠と時間は小さいが観点が浅くなりうる。
-まさに比較で検出したい劣化の形なので、並走で codex の枠が足りないと分かったときの退避先として残す。
+退けた案は 2 つある。観点ごとに `codex exec` を 1 回ずつ並列に走らせる案は、1 回の codex が 1 観点に
+集中するので指摘は薄まりにくいが、規約やファイルの読み込みを観点の数だけ繰り返す。codex 1 回の
+input は 1 回で 140〜750 万 token（9 割が cache）に達し、2〜3 観点の PR を 3〜4 本回すと ChatGPT の
+シートの 5 時間枠が尽きて全観点が失敗した。並走は比較データを集めるためのもので、枠切れで記録が
+欠けては目的を果たせないので採らない。まとめたことで観点が浅くならないかは、観点ごとの採用件数
+（「比較の数え方」）で引き続き見る。
 codex 内部の multi-agent で観点を分ける案は、`--ephemeral` 下で subagent の起動が黙って失敗する
 （codex CLI 0.172.0 で、exit 0 のまま親が subagent の結果を捏造した要約を返すのを観測した）。
 `--ephemeral` を外すと rollout の後片付けが要り、subagent の出力にスキーマも強制できない。得るものが
@@ -42,6 +47,13 @@ Claude 側の Bash 呼び出し数本の削減だけなので採らない。
   ことまでは保証しない。リトライはせず、呼び出し側の再実行に任せる
 - **失敗を「指摘なし」として出さない。** codex の非 0・timeout・空出力・スキーマ不一致では stdout に
   何も出さず非 0 で終わる。空の findings 配列は、レビューが最後まで走ったときだけ意味を持つ
+- **失敗の種別を stderr の最後の 1 行に出す。** `codex-review: failure: <種別>: <メッセージ>` の形で、
+  枠切れ・認証・モデル・timeout・スキーマ不一致を後から見分けるため。種別はまず構造から決める
+  （timeout の終了ステータス、`--json` events に error / turn.failed があるか）。ただし codex の
+  error events はメッセージ文字列しか持たない（codex-cli 0.172.0 で観測）ので、認証・モデル・
+  クレジット / 上限の区別はその文言の照合に頼る。文言は codex の契約ではなく変わりうるので、
+  照合できないものは `other` に落とし、メッセージの抜粋を必ず残す。終了コードは種別ごとに
+  分けない（種別は記録のためのもので、呼び出し側の分岐には使わないため）
 - **規約は codex 自身に読ませる。** cwd の repo の `CLAUDE.md` / `.claude/rules/` と global の
   `~/.claude/CLAUDE.md` / `~/.claude/rules/` を読むよう指示する。toolkit agent は Claude Code の session
   内で global の規約も暗黙に読んでいるので、比較の条件を揃えるため（置き換え後の codex にもどのみち要る）
@@ -79,8 +91,8 @@ install された環境では user scope が 0 件として止まる（exit 3）
 したデータが混ざり、しかも記録からは見分けられないため。cache の `sort -V` 最大へ落ちるのは
 `installed_plugins.json` のエントリ自体が無い場合だけで、どの版へ落ちたかを stderr に出す（cache には旧版が
 残りうるので、toolkit 側と揃う保証は無い。`CODEX_REVIEW_PLUGIN_ROOT` の設定時も、このファイルが無い
-ときに限り同じ）。SKILL は `codex-review` の stdout だけを保存するので、この fallback が起きたかは
-`compare.jsonl` から判別できない。既知の限界とする。禁止事項の
+ときに限り同じ）。`codex-review-tally` が stderr を読むのは codex が失敗したときだけなので、
+成功した実行でこの fallback が起きたかは `compare.jsonl` から判別できない。既知の限界とする。禁止事項の
 基準は `$HOME/.claude/jobs` で、`CLAUDE_CONFIG_DIR`・`TMPDIR`・`CLAUDE_JOB_DIR` には追従しない
 （`$HOME` からは導かれる）。
 
@@ -100,10 +112,11 @@ stderr に出して `/tmp` に作る。未設定なら黙って `/tmp` に作る
 codex が同じ問題を指摘したら 1 項目にまとめて `source` に両方を書かせる。この指示は比較を `source`
 から数えるためのもので、比較を行わない構成では不要になる。
 
-比較は両側とも成功した観点の組だけで行う。片側が失敗した観点の指摘は `unpaired` として件数だけ数え、
+比較は両側とも成功した観点の組だけで行う。codex 側で成功した観点は、その 1 回の実行が成功したときの
+要求した観点の全部で、失敗したときは無い。片側が失敗した観点の指摘は `unpaired` として件数だけ数え、
 toolkit だけ / codex だけには入れない。codex の失敗が「codex の取りこぼし」に数えられて判断が
-偏るのを防ぐため。同じ理由で、orchestrator は全観点の終了を待ってから判定役へ進む（待たないと遅い
-観点が恒常的に落ちる）。
+偏るのを防ぐため。同じ理由で、orchestrator は toolkit と codex の両方の終了を待ってから判定役へ
+進む（待たないと遅い側が恒常的に落ちる）。
 
 読み方は次のとおり。
 
@@ -117,14 +130,24 @@ paired でなければ、もう片側だけを持つ項目として数える）�
 codex 出所が 1 つずつあれば成り立ち、同じ観点である必要は無い。書式の崩れた `source`（未知の観点名、
 prefix の無い観点名）は分類に使わず、record の `malformed` に載せて警告する。
 
+観点ごとの内訳（`adopted_by_perspective` / `not_adopted_by_perspective`）も同じ分類を観点別に数える。
+置き換えの判断は観点ごとに変わりうる（ある観点は codex で足り、別の観点は toolkit が要る）ため。
+項目は `source` が名指す既知の観点すべてに、項目全体としての分類のまま数える。観点ごとに出所を
+絞って分類し直すと、codex が toolkit と別の観点の見出しで同じ問題を拾ったときに、片方の観点では
+toolkit だけ・もう片方では codex だけに数えられ、取りこぼしに見えてしまうため。代わりに観点別の
+件数の和は全体の件数を超えうる。観点別の token 消費は、1 回の実行にまとまっていて分けられないので
+記録しない。
+
 codex の出力は `pr` と `head_sha` を持ち、`codex-review-tally` は今の PR・head commit と一致する
 出力だけを完了として数える。出力 dir は実行ごとに新しく作るが、前回の出力が混ざっても成功に
 数えないための二重の備えである。findings の要素は `codex-review` が出力前に掛けるのと同じ検証
 （`bin/lib/codex-review-findings.jq`）を通す。検証が両側で食い違うと、壊れた出力が完了として
-比較に入りうるため。数えなかった観点は理由（ファイル無し・JSON 不正・PR / head 不一致・スキーマ
-不一致等）とともに record の `codex_excluded` に残す。記録されるのはファイルがあるか toolkit 側が
-完了した観点だけで、両側とも走らなかった観点は載らない。`codex_failed` だけでは codex 自体の失敗と
-受け渡しの不備を見分けられず、比較の母数の欠け方を後から読めないため。
+比較に入りうるため。数えなかったときは理由（ファイル無し・JSON 不正・PR / head 不一致・スキーマ
+不一致等）を record の `codex_excluded` に、`codex-review` の stderr から取った失敗の種別と抜粋を
+`codex_failure` に残す。`codex_failed` だけでは codex 自体の失敗と受け渡しの不備を見分けられず、
+枠切れのような原因も後から読めないため。codex は 1 PR 1 回なので失敗はほぼ常に全観点の失敗に
+なる。その PR を記録から落とすと失敗の頻度も原因も残らないので、orchestrator は codex が失敗しても
+tally を撃ち、tally は出力が無くても record を書く。
 
 ログは `${XDG_STATE_HOME:-$HOME/.local/state}/codex-review/compare.jsonl` に、`pr-review-loop` の
 1 巡目 1 回につき 1 行で追記する（同じ PR を再実行すれば行が増える）。`codex-review-tally --summary` は
@@ -134,5 +157,5 @@ codex の出力は `pr` と `head_sha` を持ち、`codex-review-tally` は今�
 ## 既定と前提
 
 opt-in の仕組みは持たず、codex が使える環境ではどの repo でも並走する。業務 repo のコードを codex に
-送ってよいことを前提にしている。codex が無い・未ログインの環境では各観点が失敗として扱われ、
+送ってよいことを前提にしている。codex が無い・未ログインの環境では全観点が失敗として扱われ、
 toolkit だけのレビューとして従来どおり進む。並走の失敗は収束条件にもイテレーション上限にも数えない。
