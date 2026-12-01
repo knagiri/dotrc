@@ -10,7 +10,7 @@
 | `gh-await-reviews` / `gh-list-threads` / `gh-resolve-thread` / `gh-reply-thread` | `dot/claude/skills/pr-review-loop/SKILL.md`「使うラッパー」 |
 | `gh-automerge <PR>` | `dot/claude/skills/pr-automerge/SKILL.md`「`gh-automerge` の契約」 |
 | `gh-automerge --disable <PR>` | `dot/claude/skills/implement-and-review/SKILL.md` 手順 4 |
-| `gh-issue-file` / `gh-issue-mark-delegated` / `gh-issue-group` | `dot/claude/rules/issue-workflow.md` |
+| `gh-issue-file` / `gh-issue-mark-delegated` / `gh-issue-group` / `gh-issue-read` | `dot/claude/rules/issue-workflow.md` |
 
 allowlist にどう載せるかは `dot/claude/rules/claude-settings.md`「gh コマンドの allow 方針」。
 
@@ -50,6 +50,14 @@ allow すると、prompt injection 1 つで任意の mutation・protection バ�
   持つときだけ、操作ごとに固定した `gh issue create` / `edit` / `close` / `reopen` を撃つ（attach は
   既に親を持つ観測を拒否する）。起票者は見ない（issue repo は private で collaborator を招かない
   前提。`docs/design/agent-issue-workflow.md`）
+- **issue repo の読み取りは `gh-issue-read` に限る。** issue repo に届くと仮定できるのは
+  `MISE_ENV=gh` の個人 PAT だけで、hosts.yml の token は届かないことがある（素の gh が使う）ので（`docs/design/agent-issue-workflow.md`）、読み取りにもその token が要る。
+  ただし `MISE_ENV=gh mise exec -- gh *` のような形で allow すると、書き込み権限を持つ token で任意の
+  gh を撃てる。ラッパーはサブコマンドを `issue view` / `issue list` に、repo を `-R <issue repo>` に
+  固定し、token の射程を issue repo の読み取りに限る。flag は素通しするが、repo を差し替えうるもの
+  （`-R` / `--repo`。gh は後に書かれた `-R` を使う）と `--web` は拒否する。repo を呼び出し側に
+  書かせないので、`-R` を付け忘れて cwd の public repo の同番号 issue をエラー無しに読む事故は
+  `gh-issue-read` を使う限り起きない
 
 ラッパーは **repo 単位**で、特定 PR に固定されない（`gh-automerge <別PR>` も allowlist 上は通る）。
 `--auto` は branch protection / required checks を尊重するので、未通過の PR を強制 merge はできない。

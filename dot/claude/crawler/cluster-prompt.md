@@ -12,12 +12,12 @@ issue repo の観測 issue（label `observation`）を、グループ（label `g
 ## 読むもの
 
 ```
-gh issue list -R <repo> --label observation --state all --search "created:>=<since>" --limit 200 --json number,title,body,parent
-gh issue list -R <repo> --label group --state all --limit 200 --json number,title,body,state,closedAt
-gh issue view -R <repo> <N> --json number,title,body,parent,subIssues
+gh-issue-read list --label observation --state all --search "created:>=<since>" --limit 200 --json number,title,body,parent
+gh-issue-read list --label group --state all --limit 200 --json number,title,body,state,closedAt
+gh-issue-read view <N> --json number,title,body,parent,subIssues
 ```
 
-`<repo>` と `<since>` は末尾の `issue repo:` と `since:` の値。`-R` は必ずサブコマンドの直後に置く。
+`<since>` は末尾の `since:` の値。`gh-issue-read` は常に issue repo を読む（`-R` は付けない。付けると拒否される）。
 観測は close 済みのものも含む（その場で
 直されて close 済みで起票された観測も、件数に数えるためグループに入れる）。`parent` が null の観測が
 振り分けの対象。
