@@ -132,13 +132,15 @@ func RealDeps(hd hibernate.Deps, runningDelegates func() (map[string]int, error)
 // its own event (hook's upsertSession clears terminated_at on every event, and
 // Dispatch sets it again for SessionEnd). So the latest event of such a session is normally
 // "ended", not idle_done: it is skipped as not idle and not resumed (which
-// would fork it). Only the session's own later hook event other than
-// SessionEnd, such as idle_done, brings the ledger back from gone, and then it
-// goes through the ordinary running path. Nobody else writes that event, so an
-// idle session that nobody touches can stay undelivered. The skip is not
-// counted as a failure, so it never reaches MaxFailures, and nothing but the
-// pr-watch "skipped" log line shows it. The skip reason says the ledger has the
-// session as gone while the listing has it, because that line is the only clue.
+// would fork it). The ledger comes back from gone through the session's own
+// later hook event other than SessionEnd, such as idle_done, or -- for a row
+// gone through a ForcedEnd -- through the next reconcile sweep, which revives
+// a row the listing has; either way it then goes through the ordinary running
+// path on a later pass. A row gone through SessionEnd waits for the session's
+// own hook event. The skip is not counted as a failure, so it never reaches
+// MaxFailures, and nothing but the pr-watch "skipped" log line shows it. The
+// skip reason says the ledger has the session as gone while the listing has
+// it, because that line is the only clue.
 //
 // The transcript must also be under the config dir the launched claude reads
 // (a resume elsewhere opens an empty session under the same id). The cwd and

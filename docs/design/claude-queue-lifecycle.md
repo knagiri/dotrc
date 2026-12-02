@@ -117,6 +117,24 @@ Claude Code の transcript 自動削除（`cleanupPeriodDays`）より古い ses
 `gone` → `running` は resume（利用者の選択、または PR 監視による自動再開）で起き、同じ session id で
 hook が再び届いた時点で記録される。
 
+### `gone` から戻す（reconcile）
+
+reconcile の close は 1 回の一覧の読み出しに拠るので、別の config dir の環境から走った reconcile のように一覧の取り違えが
+あると、生きている session をまとめて `gone` にしうる。そのまま放っておくと、`gone` を戻すのは session 自身の hook event
+だけなので、idle のまま誰も触らない session は `gone` のまま残り、PR 監視の配送も止まる。
+
+そこで reconcile は close と同じ一覧のスナップショットで逆向きも突き合わせ、次をすべて満たす行を戻す。
+
+- `terminated_at` が入っていて、最新の event が `ForcedEnd`。`SessionEnd` で正規に終わった行は戻さない。終わった直後の
+  session が一覧にまだ残っている瞬間を、生きていると取り違えないため
+- transcript が reconcile を走らせた環境の config dir 配下にある（close と同じ判定。別の config dir の行・path の無い行は触らない）
+- 一覧に session id が載っている
+
+戻すときは、最後の `ForcedEnd` 以外の event より後ろにある `ForcedEnd` を消し、`terminated_at` を NULL に戻す（1 行ごとに
+1 transaction）。`ForcedEnd` を残して合成 event を足さないのは、queue view の `activity_at` と休眠の idle 経過時間が戻した
+時刻にリセットされるため。`done_at` には触らない。戻した session の短い id は reconcile の出力（CLI・picker・watch の
+journal）に残る。
+
 ### 親子関係と cascade
 
 - 親が `done` になったら、その子をすべて `done` にし、`running` の子はプロセスも止める
@@ -203,7 +221,9 @@ interactive / background の別は台帳の kind で決まる（載っている 
 ちょうど 1 件載っていない（台帳 `running` で一覧に無い、または一覧に複数回載る）ときは配送せず次の tick に回す。台帳が `gone` を書く経路は最新 event を
 `ended` にするので、`gone` かつ一覧に載っている session は通常 `idle_done` でなく、次に `idle_done` へ戻るまで配送しない
 （resume しないので fork も起きない）。台帳の `gone` を戻すのは session 自身の hook event（`SessionEnd` 以外。hook の upsert が
-`terminated_at` を消す）だけなので、idle のまま誰も触らない session には配送されないまま残りうる。この skip は失敗に数えないので
+`terminated_at` を消す）と、reconcile の戻し（下記「`gone` から戻す」）である。`ForcedEnd` で `gone` になった行は次の reconcile が
+戻すので、idle のまま誰も触らない session も次の tick 以降は running の経路で配送される。`SessionEnd` で `gone` になった行は
+reconcile も戻さないので、session 自身の hook event まで配送されない。この skip は失敗に数えないので
 `MaxFailures` にも届かず、pr-watch の `skipped` ログ以外には表に出ない（理由文は台帳が `gone` で一覧に載っていることを前置する）。
 
 | 状態 | 配送 |

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -677,5 +678,211 @@ func TestSweep_UnresolvableConfigDirClosesNothing(t *testing.T) {
 	}
 	if got := liveIDsOf(t, conn); len(got) != 4 {
 		t.Errorf("live after sweep = %v, want all 4", got)
+	}
+}
+
+// reviveFixture is a ledger in which every row is gone (so nothing is tracked
+// and only the revive step can need the roster), run from a temporary config
+// dir. Each row's events are listed oldest first, with created_at 100, 200, ...
+// <config dir>/projects does not exist, so the transcript step is skipped.
+func reviveFixture(t *testing.T) *sql.DB {
+	t.Helper()
+	dir := t.TempDir()
+	other := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", dir)
+	conn, err := db.Open(filepath.Join(t.TempDir(), "r.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	mine := func(id string) any { return filepath.Join(dir, "projects", "-x", id+".jsonl") }
+	for _, s := range []struct {
+		id     string
+		path   any
+		events []string // event_type:state
+	}{
+		{"forced-listed", mine("forced-listed"), []string{"UserPromptSubmit:working", "Stop:idle_done", "ForcedEnd:ended"}},
+		{"ended-listed", mine("ended-listed"), []string{"Stop:idle_done", "SessionEnd:ended"}},
+		{"other-dir", filepath.Join(other, "projects", "-x", "other-dir.jsonl"), []string{"Stop:idle_done", "ForcedEnd:ended"}},
+		{"empty-path", "", []string{"Stop:idle_done", "ForcedEnd:ended"}},
+		{"null-path", nil, []string{"Stop:idle_done", "ForcedEnd:ended"}},
+		{"forced-unlisted", mine("forced-unlisted"), []string{"Stop:idle_done", "ForcedEnd:ended"}},
+		{"forced-twice", mine("forced-twice"), []string{"Stop:idle_done", "ForcedEnd:ended", "UserPromptSubmit:working", "ForcedEnd:ended", "ForcedEnd:ended"}},
+		{"only-forced", mine("only-forced"), []string{"ForcedEnd:ended"}},
+	} {
+		if _, err := conn.Exec("INSERT INTO sessions(session_id, transcript_path, kind, terminated_at) VALUES (?, ?, 'interactive', 1)", s.id, s.path); err != nil {
+			t.Fatal(err)
+		}
+		for i, e := range s.events {
+			typ, state, _ := strings.Cut(e, ":")
+			if _, err := conn.Exec("INSERT INTO events(session_id, event_type, state, created_at) VALUES (?, ?, ?, ?)", s.id, typ, state, 100*(i+1)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	return conn
+}
+
+// reviveListed is a roster listing every row of reviveFixture but forced-unlisted.
+func reviveListed() ([]string, error) {
+	return []string{"forced-listed", "ended-listed", "other-dir", "empty-path", "null-path", "forced-twice", "only-forced"}, nil
+}
+
+func eventTypes(t *testing.T, conn *sql.DB, id string) []string {
+	t.Helper()
+	rows, err := conn.Query("SELECT event_type FROM events WHERE session_id = ? ORDER BY id", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+// A row gone through a ForcedEnd, under this config dir and on the roster, is
+// put back as it was before the ForcedEnd: the trailing ForcedEnd events are
+// gone, terminated_at is cleared, and the queue view shows its earlier state
+// and activity time. Rows that ended through SessionEnd, that belong to another
+// config dir or name none, that the roster does not list, or that have no event
+// but ForcedEnds to fall back to, stay as they were. The roster is read even
+// though nothing is tracked.
+func TestSweep_RevivesForcedEndedRowsTheRosterLists(t *testing.T) {
+	conn := reviveFixture(t)
+	reads := 0
+	res, err := sweep(conn,
+		func() ([]string, error) { reads++; return reviveListed() },
+		func(string) error { t.Error("nothing is done, so nothing may be stopped"); return nil },
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reads != 1 {
+		t.Errorf("roster read %d times, want once", reads)
+	}
+	if want := []string{"forced-listed", "forced-twice"}; !reflect.DeepEqual(res.Revived, want) || res.Closed != 0 {
+		t.Errorf("result = %+v, want Revived %v and nothing closed", res, want)
+	}
+	if got, want := res.RevivedShort(), []string{"forced-l", "forced-t"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("RevivedShort = %v, want %v", got, want)
+	}
+	if got, want := liveIDsOf(t, conn), []string{"forced-listed", "forced-twice"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("live after sweep = %v, want %v", got, want)
+	}
+
+	for _, c := range []struct {
+		id         string
+		events     []string
+		state      string
+		activityAt int64
+	}{
+		{"forced-listed", []string{"UserPromptSubmit", "Stop"}, "idle_done", 200},
+		// Only the ForcedEnds after the last real event go; an earlier one,
+		// followed by the session's own event, stays.
+		{"forced-twice", []string{"Stop", "ForcedEnd", "UserPromptSubmit"}, "working", 300},
+		{"ended-listed", []string{"Stop", "SessionEnd"}, "gone", 100},
+		{"other-dir", []string{"Stop", "ForcedEnd"}, "gone", 100},
+		{"empty-path", []string{"Stop", "ForcedEnd"}, "gone", 100},
+		{"null-path", []string{"Stop", "ForcedEnd"}, "gone", 100},
+		{"forced-unlisted", []string{"Stop", "ForcedEnd"}, "gone", 100},
+		{"only-forced", []string{"ForcedEnd"}, "gone", 100},
+	} {
+		if got := eventTypes(t, conn, c.id); !reflect.DeepEqual(got, c.events) {
+			t.Errorf("%s: events = %v, want %v", c.id, got, c.events)
+		}
+		var state string
+		var activityAt int64
+		if err := conn.QueryRow("SELECT effective_state, activity_at FROM queue WHERE session_id = ?", c.id).Scan(&state, &activityAt); err != nil {
+			t.Errorf("%s: queue row: %v", c.id, err)
+			continue
+		}
+		if state != c.state || activityAt != c.activityAt {
+			t.Errorf("%s: effective_state, activity_at = %s, %d; want %s, %d", c.id, state, activityAt, c.state, c.activityAt)
+		}
+	}
+
+	// A second sweep finds nothing more to revive.
+	if res, err := sweep(conn, reviveListed, func(string) error { return nil }); err != nil || len(res.Revived) != 0 {
+		t.Errorf("second sweep: %+v, %v; want nothing revived", res, err)
+	}
+}
+
+// done_at is left as it was: a revive moves the process axis only.
+func TestSweep_ReviveKeepsDone(t *testing.T) {
+	conn := reviveFixture(t)
+	if _, err := conn.Exec("UPDATE sessions SET done_at = 42 WHERE session_id = 'forced-listed'"); err != nil {
+		t.Fatal(err)
+	}
+	res, err := sweep(conn, reviveListed, func(string) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(res.Revived, "forced-listed") {
+		t.Fatalf("Revived = %v, want forced-listed in it", res.Revived)
+	}
+	var doneAt int64
+	if err := conn.QueryRow("SELECT done_at FROM sessions WHERE session_id = 'forced-listed'").Scan(&doneAt); err != nil || doneAt != 42 {
+		t.Errorf("done_at = %d (%v), want 42", doneAt, err)
+	}
+}
+
+// An unreadable roster revives nothing and is an error, like it closes nothing.
+func TestSweep_UnreadableRosterRevivesNothing(t *testing.T) {
+	conn := reviveFixture(t)
+	res, err := sweep(conn, func() ([]string, error) { return nil, errors.New("roster down") }, func(string) error { return nil })
+	if err == nil {
+		t.Error("a sweep on an unreadable roster did not report an error")
+	}
+	if len(res.Revived) != 0 {
+		t.Errorf("Revived = %v, want none", res.Revived)
+	}
+	if got := liveIDsOf(t, conn); len(got) != 0 {
+		t.Errorf("live after sweep = %v, want none", got)
+	}
+	if got, want := eventTypes(t, conn, "forced-listed"), []string{"UserPromptSubmit", "Stop", "ForcedEnd"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("events = %v, want %v", got, want)
+	}
+}
+
+// Revive's guard is part of its write: a session whose own event came in after
+// the candidates were read (here a SessionEnd) is not revived.
+func TestRevive_RechecksTheLatestEvent(t *testing.T) {
+	conn := reviveFixture(t)
+	if _, err := conn.Exec("INSERT INTO events(session_id, event_type, state) VALUES ('forced-listed', 'SessionEnd', 'ended')"); err != nil {
+		t.Fatal(err)
+	}
+	ok, err := db.Revive(conn, "forced-listed")
+	if err != nil || ok {
+		t.Errorf("Revive = %v, %v; want false, nil", ok, err)
+	}
+	if got := liveIDsOf(t, conn); len(got) != 0 {
+		t.Errorf("live = %v, want none", got)
+	}
+}
+
+// The candidates are the rows whose latest event is a ForcedEnd, whatever
+// their path; a row that ended through SessionEnd is not one. (Revive checks
+// the same again, so this is tested on its own.)
+func TestForcedGone(t *testing.T) {
+	conn := reviveFixture(t)
+	if _, err := conn.Exec("UPDATE sessions SET terminated_at = NULL WHERE session_id = 'forced-unlisted'"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.ForcedGone(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, g := range got {
+		ids = append(ids, g.SessionID)
+	}
+	if want := []string{"empty-path", "forced-listed", "forced-twice", "null-path", "only-forced", "other-dir"}; !reflect.DeepEqual(ids, want) {
+		t.Errorf("ForcedGone = %v, want %v", ids, want)
 	}
 }

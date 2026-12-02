@@ -568,7 +568,7 @@ func reconcileSweep(conn *sql.DB) {
 		fmt.Fprintf(os.Stderr, "done %d session(s) with no transcript\n", res.NoTranscript)
 	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "reconcile close/stop skipped:", err)
+		fmt.Fprintln(os.Stderr, "reconcile close/stop/revive skipped:", err)
 		return
 	}
 	for _, e := range res.StopErrors {
@@ -579,6 +579,9 @@ func reconcileSweep(conn *sql.DB) {
 	}
 	if res.Stopped > 0 {
 		fmt.Fprintf(os.Stderr, "stopped %d done background session(s)\n", res.Stopped)
+	}
+	if len(res.Revived) > 0 {
+		fmt.Fprintf(os.Stderr, "revived %d session(s) the roster lists: %s\n", len(res.Revived), strings.Join(res.RevivedShort(), " "))
 	}
 }
 
