@@ -79,7 +79,7 @@ set -euo pipefail
 # path and `git-reap-gone` still sees a clean worktree.
 #
 # Usage:
-#   claude-worktree [--global] [--tmux] [--model <alias>] [--seed <path>]... <name> [-b <branch>] [-- <prompt...>]
+#   claude-worktree [--global] [--tmux] [--model <alias>] [--delegator <name>:<session-id>] [--seed <path>]... <name> [-b <branch>] [-- <prompt...>]
 #
 #   --global       anchor the worktree to the repo this script lives in (e.g.
 #                  your dotfiles repo), not cwd. Use for repo-independent work.
@@ -99,6 +99,14 @@ set -euo pipefail
 #                  caller picks the model for the role it is delegating. Omitted
 #                  means claude keeps its inherited default model; an empty value
 #                  is rejected rather than silently falling back to it.
+#   --delegator <name>:<session-id>
+#                  use this session as the delegator instead of resolving the
+#                  caller from this process's ancestors (split at the last ':').
+#                  The prompt gets the same `## 委譲元` block and a bg launch
+#                  records the same `claude-queue link --parent <session-id>`.
+#                  For launches with no claude ancestor that still belong to a
+#                  session, e.g. one fired later by a timer it set up. Both parts
+#                  must be non-empty and the id must match [A-Za-z0-9-]+.
 #   --seed <path>  copy <path> from cwd's checkout into the same relative path in
 #                  the new worktree (repeatable). For files the delegated session
 #                  needs but which the branch does not carry (gitignored specs,
@@ -143,6 +151,7 @@ prompt=""
 anchor_global=0
 use_tmux=0
 model=""
+explicit_delegator=""
 seeds=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -157,6 +166,14 @@ while [ $# -gt 0 ]; do
       shift; [ $# -gt 0 ] || usage 1
       [ -n "$1" ] || { echo "claude-worktree: --model needs a non-empty alias" >&2; exit 1; }
       model="$1"; shift ;;
+    --delegator)
+      shift; [ $# -gt 0 ] || usage 1
+      explicit_delegator="$1"; shift
+      if [[ "$explicit_delegator" != *:* ]] || [ -z "${explicit_delegator%:*}" ] \
+         || [[ ! "${explicit_delegator##*:}" =~ ^[A-Za-z0-9-]+$ ]]; then
+        echo "claude-worktree: --delegator must be <name>:<session-id> (got: $explicit_delegator)" >&2
+        exit 1
+      fi ;;
     --seed) shift; [ $# -gt 0 ] || usage 1; seeds+=("$1"); shift ;;
     --global) anchor_global=1; shift ;;
     # Deprecated spelling of --global, kept working so existing call sites and
@@ -578,7 +595,14 @@ resolve_delegator() {
   done
 }
 
-resolve_delegator
+# An explicit --delegator stands in for the lookup: the caller knows the session
+# this launch belongs to even when no claude is among its ancestors.
+if [ -n "$explicit_delegator" ]; then
+  delegator="${explicit_delegator%:*}"
+  delegator_sid="${explicit_delegator##*:}"
+else
+  resolve_delegator
+fi
 
 # Inject the name as a bare datum. This script's contract ends at supplying
 # the one fact the delegate cannot derive (who started it); what to report,

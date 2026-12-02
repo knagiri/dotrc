@@ -48,7 +48,7 @@ jobs:
             bin/claude-digest \
             bin/claude-hook-git-guard \
             bin/claude-review \
-            bin/claude-schedule-bg \
+            bin/claude-schedule \
             bin/claude-session \
             bin/claude-spinoff \
             bin/claude-stop-bg \
@@ -81,7 +81,7 @@ jobs:
             test/claude-digest.test.sh \
             test/claude-hook-git-guard.test.sh \
             test/claude-review.test.sh \
-            test/claude-schedule-bg.test.sh \
+            test/claude-schedule.test.sh \
             test/claude-session.test.sh \
             test/claude-spinoff.test.sh \
             test/claude-stop-bg.test.sh \

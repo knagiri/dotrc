@@ -38,20 +38,29 @@ spawn から 0.5 秒後に signal で落ちている。
 daemon が既に動いていたので、daemon 停止中に `KillMode=process` で job が生き残ることは再現して
 いない。
 
+## 同じ形の tmux server
+
+時刻起動を `claude-spinoff`（tmux の window に interactive session を起こす）でも行うように
+したとき、同じ形が tmux server にも当てはまる。起動時刻に tmux server が動いていなければ
+`claude-spinoff` の `tmux new-session -d` が server を起こし、server は unit の cgroup に入る。
+`tmux new-session -d` は即座に戻るので、既定の `KillMode=control-group` では main process の終了と
+ともに server と中の session が kill される。こちらは構造からの推論で、再現はしていない。
+`KillMode=process` は両方の形を同じく塞ぐ。
+
 ## 既知の限界
 
-`KillMode=process` で job が生き残ると、daemon も unit の cgroup と引き継いだ env だけの環境で
-常駐し続けうる（未検証）。daemon 停止中の発火を再現していないので、残り方も確かめていない。
+`KillMode=process` で job が生き残ると、daemon（spinoff なら tmux server）も unit の cgroup と
+引き継いだ env だけの環境で常駐し続けうる（未検証）。daemon 停止中の発火を再現していないので、残り方も確かめていない。
 
 ## 直し方
 
 - unit に `KillMode=process` を付ける。main process（既に終了している）だけが kill 対象になり、
   cgroup に残る daemon と job は生き残る
-- 仕込みを agent がその都度組み立てず、`bin/claude-schedule-bg` に固定する（`KillMode=process`、
-  `RemainAfterElapse=no`、PATH / HOME / CLAUDE_CONFIG_DIR の引き継ぎ、claude の絶対パス解決、同名 unit の拒否、
+- 仕込みを agent がその都度組み立てず、`bin/claude-schedule` に固定する（`KillMode=process`、
+  `RemainAfterElapse=no`、PATH / HOME / CLAUDE_CONFIG_DIR の引き継ぎ、起動側（`claude-spinoff` / `claude-worktree`）の絶対パス解決、同名 unit の拒否、
   登録の確認）
 
 ## 反映先
 
-- `bin/claude-schedule-bg`（ヘッダコメント）
-- `dot/claude/skills/schedule-bg-session/SKILL.md`「仕込む」
+- `bin/claude-schedule`（ヘッダコメント）
+- `dot/claude/skills/schedule-session/SKILL.md`「仕込む」
