@@ -104,7 +104,7 @@ resume の起点を古い時点へ戻すことがある（終了時に transcrip
   作り、次の reconcile で閉じるか、次の hook event が本来の key で開き直すのに任せる
 - `terminated_at` が非 NULL（gone）: 開いている instance を作らない。gone は導出で再現される
 
-移行後は `terminated_at` と `tmux_pane` を書かず、読む側（`queue` view、`LiveSessions`、
+移行後は `terminated_at` と `tmux_pane` を書かず、読む側（`queue` view、`LiveTranscripts`、
 `idx_sessions_pane_live` など）を instance 表へ移す。列そのものを落とすかは実装に任せる。
 
 ## 却下案: `SessionEnd` の hook で `claude agents` の一覧を引く
