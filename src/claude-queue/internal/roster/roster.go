@@ -62,7 +62,7 @@ func List() ([]Agent, error) {
 func parse(data []byte) ([]Agent, error) {
 	var agents []Agent
 	if err := json.Unmarshal(data, &agents); err != nil {
-		return nil, fmt.Errorf("parse roster: %w", err)
+		return nil, fmt.Errorf("parse `claude agents --json` output: %w", err)
 	}
 	return agents, nil
 }

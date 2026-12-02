@@ -158,7 +158,7 @@ func TestHibernate_NoPaneSkipped(t *testing.T) {
 // Review focus 3: a session still listed after the SIGTERM keeps its pane.
 func TestHibernate_StopTimeoutKeepsPane(t *testing.T) {
 	r := &recorder{pane: "%5", window: "@2", visible: map[string]bool{}, present: true,
-		endErr: errors.New("session aaaaaaaa is still in the roster after SIGTERM")}
+		endErr: errors.New("session aaaaaaaa is still in the `claude agents` listing after SIGTERM")}
 	err := Hibernate(interactive(), r.deps())
 	if err == nil || IsSkip(err) || !strings.Contains(err.Error(), "left open") {
 		t.Fatalf("err = %v, want a failure naming the pane left open", err)

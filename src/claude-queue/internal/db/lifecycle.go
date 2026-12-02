@@ -276,7 +276,7 @@ func ResolveSessionID(conn *sql.DB, prefix string) (string, error) {
 	}
 	switch len(ids) {
 	case 0:
-		return "", fmt.Errorf("no session in the ledger starts with %q", prefix)
+		return "", fmt.Errorf("no session in the queue DB starts with %q", prefix)
 	case 1:
 		return ids[0], nil
 	}

@@ -173,8 +173,8 @@ func TestRun_NoneIsDisplayed(t *testing.T) {
 		withFakes(t, mux, func() ([]roster.Agent, error) { return nil, errors.New("no roster") })
 		line := FormatLine(db.Row{SessionID: testUUID, EffectiveState: db.StateGone}, "", "", "", false, 0, false)
 		run(nil, &bytes.Buffer{}, func(*sql.DB) {}, func(string, []string) (string, error) { return line, nil }, 0)
-		if len(mux.messages) != 1 || !strings.Contains(mux.messages[0], "roster unreadable") {
-			t.Errorf("messages = %q, want the roster reason", mux.messages)
+		if len(mux.messages) != 1 || !strings.Contains(mux.messages[0], "`claude agents` listing is unreadable") {
+			t.Errorf("messages = %q, want the unreadable-listing reason", mux.messages)
 		}
 	})
 	t.Run("done guard", func(t *testing.T) {

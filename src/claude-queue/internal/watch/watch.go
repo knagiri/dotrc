@@ -182,7 +182,7 @@ func Run(args []string) {
 
 	conn, err := db.Open(db.DefaultPath())
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "watch: open ledger:", err)
+		fmt.Fprintln(os.Stderr, "watch: open queue DB:", err)
 		os.Exit(1)
 	}
 	defer conn.Close()

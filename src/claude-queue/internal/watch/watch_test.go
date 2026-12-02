@@ -86,7 +86,7 @@ func TestWatch_StubsCatchEveryEffect(t *testing.T) {
 	if c.sweeps != 1 || c.prWatches != 1 || c.prRefs != 1 || len(c.hibernated) != 1 || c.hibernated[0] != "idleidle-1" {
 		t.Fatalf("sweeps = %d, PR watches = %d, PR refs = %d, hibernated = %v; output:\n%s", c.sweeps, c.prWatches, c.prRefs, c.hibernated, &out)
 	}
-	for _, want := range []string{"reconcile: closed 1", "hibernated idleidle (background, idle 3h)", "skipped busybusy: roster status is \"busy\""} {
+	for _, want := range []string{"reconcile: closed 1", "hibernated idleidle (background, idle 3h)", "skipped busybusy: status in the `claude agents` listing is \"busy\""} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("output lacks %q:\n%s", want, &out)
 		}
@@ -112,7 +112,7 @@ func TestWatch_ReportsTranscriptStepOutcome(t *testing.T) {
 		}
 	}
 	got = run(reconcile.Result{Revived: []string{"aaaaaaaa-0000", "bbbbbbbb-0000"}}, nil)
-	if !strings.Contains(got, "reconcile: revived 2 session(s) the roster lists: aaaaaaaa bbbbbbbb") {
+	if !strings.Contains(got, "reconcile: revived 2 session(s) the `claude agents` listing has: aaaaaaaa bbbbbbbb") {
 		t.Errorf("revived sessions not reported by short id:\n%s", got)
 	}
 	got = run(reconcile.Result{NoTranscriptErr: errors.New("boom")}, nil)
@@ -149,8 +149,8 @@ func TestWatch_ReportsSkipsAndFailures(t *testing.T) {
 		t.Fatalf("skip not reported:\n%s", &out)
 	}
 	out.Reset()
-	Pass(ledger(t), Options{Idle: 2 * time.Hour}, (&calls{}).deps(errors.New("still in the roster")), &out)
-	if !strings.Contains(out.String(), "failed idleidle: still in the roster") {
+	Pass(ledger(t), Options{Idle: 2 * time.Hour}, (&calls{}).deps(errors.New("still in the `claude agents` listing")), &out)
+	if !strings.Contains(out.String(), "failed idleidle: still in the `claude agents` listing") {
 		t.Fatalf("failure not reported:\n%s", &out)
 	}
 }

@@ -387,7 +387,7 @@ func DecideAction(t Target) Action {
 		return Action{Kind: "none", Reason: "no tmux pane and no session id recorded"}
 	}
 	if !t.RosterOK {
-		return Action{Kind: "none", Reason: "live agent roster unreadable, so the session may still be running: not resuming"}
+		return Action{Kind: "none", Reason: "the `claude agents` listing is unreadable, so the session may still be running: not resuming"}
 	}
 	if t.RosterMatches > 1 {
 		// The roster already has two processes on this session id -- the
@@ -396,7 +396,7 @@ func DecideAction(t Target) Action {
 		// entry is the "real" one, so the conservative answer is to leave
 		// both alone and report what was seen.
 		return Action{Kind: "none", Reason: fmt.Sprintf(
-			"session %s appears %d times in the live roster (pids %v): not touching it",
+			"session %s appears %d times in the `claude agents` listing (pids %v): not touching it",
 			shortID(t.SessionID), t.RosterMatches, t.DuplicatePIDs)}
 	}
 	if t.InRoster {
@@ -409,7 +409,7 @@ func DecideAction(t Target) Action {
 				shortID(t.SessionID), t.PID, t.Origin)}
 		}
 		if t.PID <= 0 {
-			return Action{Kind: "none", Reason: "session runs on another tmux server but the roster recorded no pid to end it with"}
+			return Action{Kind: "none", Reason: "session runs on another tmux server but the `claude agents` listing gave no pid to end it with"}
 		}
 	}
 	if reason := resumeBlocked(t); reason != "" {
@@ -432,13 +432,13 @@ func resumeBlocked(t Target) string {
 	case t.TranscriptLookupErr != nil:
 		return "cannot resume: transcript lookup failed: " + t.TranscriptLookupErr.Error()
 	case t.TranscriptPath == "":
-		return "cannot resume: the ledger recorded no transcript path for this session and none was found under the config dir"
+		return "cannot resume: the queue DB recorded no transcript path for this session and none was found under the config dir"
 	case !t.TranscriptExists:
 		return "cannot resume: transcript " + t.TranscriptPath + " is not on disk (the session may have ended before writing one)"
 	case t.TranscriptForeign:
 		return "cannot resume: transcript " + t.TranscriptPath + " is outside the current config dir"
 	case t.Cwd == "":
-		return "cannot resume: the ledger recorded no working directory for this session"
+		return "cannot resume: the queue DB recorded no working directory for this session"
 	case !t.CwdExists:
 		return "cannot resume: working directory " + t.Cwd + " no longer exists (its worktree was reaped)"
 	}
@@ -952,7 +952,7 @@ func describeTarget(mux multiplexer.Multiplexer, sel selection, list func() ([]r
 	}
 	agents, err := list()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "roster lookup skipped:", err)
+		fmt.Fprintln(os.Stderr, "`claude agents` listing lookup skipped:", err)
 	}
 	pane := reachablePane(mux, agents, sessionID, ledgerPane, err == nil)
 

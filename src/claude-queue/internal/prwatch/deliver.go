@@ -261,7 +261,7 @@ func goneListed(p db.PRWatch, err error) error {
 	if !p.Gone || !errors.As(err, &s) {
 		return err
 	}
-	return &hibernate.SkipError{Reason: "the ledger has it as gone but the `claude agents` listing has it: " + s.Reason}
+	return &hibernate.SkipError{Reason: "the queue DB has it as gone but the `claude agents` listing has it: " + s.Reason}
 }
 
 // hostUp returns a SkipError unless what the launch goes into -- the tmux

@@ -134,18 +134,18 @@ func check(c Candidate, deps Deps) (string, error) {
 	// the same pass. Applies to both kinds, ahead of the kind switch.
 	agents, err := deps.List()
 	if err != nil {
-		return "", &SkipError{Reason: fmt.Sprintf("cannot re-read the roster to confirm the session is idle: %v", err)}
+		return "", &SkipError{Reason: fmt.Sprintf("cannot re-read the `claude agents` listing to confirm the session is idle: %v", err)}
 	}
 	a, n := agentFor(agents, c.SessionID)
 	if n != 1 {
-		return "", &SkipError{Reason: fmt.Sprintf("session is listed %d times in the roster on re-check, not once", n)}
+		return "", &SkipError{Reason: fmt.Sprintf("session is listed %d times in the `claude agents` listing on re-check, not once", n)}
 	}
 	if a.Status != roster.StatusIdle {
 		return "", &SkipError{Reason: fmt.Sprintf("status is %q on re-check, not idle", a.Status)}
 	}
 	state, at, found, err := deps.LatestEvent(c.SessionID)
 	if err != nil {
-		return "", &SkipError{Reason: fmt.Sprintf("cannot re-read the ledger to confirm the idle_done event: %v", err)}
+		return "", &SkipError{Reason: fmt.Sprintf("cannot re-read the queue DB to confirm the idle_done event: %v", err)}
 	}
 	if !found || state != "idle_done" || at != c.IdleSince {
 		return "", &SkipError{Reason: fmt.Sprintf("latest event changed since the idle check (now %q at %d, was idle_done at %d)", state, at, c.IdleSince)}
