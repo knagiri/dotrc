@@ -100,16 +100,23 @@ func MarkGoneDone(conn *sql.DB, sessionID string, now int64) (bool, error) {
 	return n > 0, nil
 }
 
-// ForcedGone returns the sessions whose process the ledger has as gone because
-// of a ForcedEnd: terminated_at is set and the latest event is a ForcedEnd.
-// Whichever wrote the ForcedEnd (reconcile's close or the hook's sibling end)
-// counts. A session that ended through its own SessionEnd is not returned. Done rows
-// are included: this is about the process axis only. Ordered by session_id.
+// ForcedGone returns the open sessions whose process the ledger has as gone
+// because of a ForcedEnd: done_at is NULL, terminated_at is set and the latest
+// event is a ForcedEnd. Whichever wrote the ForcedEnd (reconcile's close or the
+// hook's sibling end) counts. A session that ended through its own SessionEnd
+// is not returned. Ordered by session_id.
+//
+// Done rows are left out because the schema cannot tell which writer a
+// ForcedEnd came from: the hook's sibling end marks a /clear'd session done
+// in the same write, and reviving such a row would make it done but running,
+// which DoneButRunning then has reconcile `claude stop` -- stopping a process
+// that is still there. A done row has nothing to gain from a revive anyway: it
+// is not listed in the queue.
 func ForcedGone(conn *sql.DB) ([]GoneSession, error) {
 	rows, err := conn.Query(`
 		SELECT s.session_id, COALESCE(s.transcript_path, '')
 		FROM sessions s
-		WHERE s.terminated_at IS NOT NULL
+		WHERE s.terminated_at IS NOT NULL AND s.done_at IS NULL
 		  AND (SELECT event_type FROM events e WHERE e.session_id = s.session_id ORDER BY e.id DESC LIMIT 1) = 'ForcedEnd'
 		ORDER BY s.session_id
 	`)
@@ -133,11 +140,12 @@ func ForcedGone(conn *sql.DB) ([]GoneSession, error) {
 // and reports whether it did. The session's latest event is then the one
 // before the ForcedEnd, so its state, prior state and activity time are what
 // they were before it was ended; no event is added, since one would move the
-// activity time to now. done_at is left alone.
+// activity time to now. done_at is only read, never written.
 //
-// The conditions are part of the write: only a session still gone whose
-// latest event is still a ForcedEnd, and which has an event other than
-// ForcedEnd to fall back to, is revived. A session that ended through
+// The conditions are part of the write: only a session still gone and still
+// open (see ForcedGone for why done rows are left out) whose latest event is
+// still a ForcedEnd, and which has an event other than ForcedEnd to fall back
+// to, is revived. A session that ended through
 // SessionEnd, or whose own hook event came in after the caller looked, is
 // left as it is, and a session with no other event is not left without
 // events (the queue view lists a session through its latest event).
@@ -151,7 +159,7 @@ func Revive(conn *sql.DB, sessionID string) (bool, error) {
 	// it reads anything the delete depends on.
 	res, err := tx.Exec(`
 		UPDATE sessions SET terminated_at = NULL
-		WHERE session_id = ?1 AND terminated_at IS NOT NULL
+		WHERE session_id = ?1 AND terminated_at IS NOT NULL AND done_at IS NULL
 		  AND (SELECT event_type FROM events WHERE session_id = ?1 ORDER BY id DESC LIMIT 1) = 'ForcedEnd'
 		  AND EXISTS (SELECT 1 FROM events WHERE session_id = ?1 AND event_type != 'ForcedEnd')
 	`, sessionID)

@@ -129,13 +129,18 @@ hook が再び届いた時点で記録される。
 
 - `terminated_at` が入っていて、最新の event が `ForcedEnd`。`SessionEnd` で正規に終わった行は戻さない。終わった直後の
   session が一覧にまだ残っている瞬間を、生きていると取り違えないため
+- `done_at` が NULL（`open`）。`ForcedEnd` の書き手は schema で区別できず、`/clear` の sibling は `done` も付ける。`done` の行を
+  戻すと「`done` なのに running」になり、reconcile の stop（`DoneButRunning`）がまだ居るプロセスを `claude stop` しうる。
+  `done` の行は一覧にも出ないので、戻して得るものも無い
 - transcript が reconcile を走らせた環境の config dir 配下にある（close と同じ判定。別の config dir の行・path の無い行は触らない）
 - 一覧に session id が載っている
 
+`/clear` でない sibling（`open` のままの旧行）が一覧に載り続けていれば戻す。一覧がその id のプロセスがあると言っている以上、
+`gone` のほうが誤りだからである。
+
 戻すときは、最後の `ForcedEnd` 以外の event より後ろにある `ForcedEnd` を消し、`terminated_at` を NULL に戻す（1 行ごとに
 1 transaction）。`ForcedEnd` を残して合成 event を足さないのは、queue view の `activity_at` と休眠の idle 経過時間が戻した
-時刻にリセットされるため。`done_at` には触らない。stop の段は戻しの段より前なので、戻った done かつ background の行は次の
-sweep で初めて止める。戻しの失敗は他の段と他の行を止めず、出力に出る。戻した session の短い id は reconcile の出力（CLI・
+時刻にリセットされるため。`done_at` は読むだけで書かない。戻しの失敗は他の段と他の行を止めず、出力に出る。戻した session の短い id は reconcile の出力（CLI・
 picker の stderr、watch の journal）に出る。
 
 ### 親子関係と cascade
@@ -225,7 +230,7 @@ interactive / background の別は台帳の kind で決まる（載っている 
 `ended` にするので、`gone` かつ一覧に載っている session は通常 `idle_done` でなく、次に `idle_done` へ戻るまで配送しない
 （resume しないので fork も起きない）。台帳の `gone` を戻すのは session 自身の hook event（`SessionEnd` 以外。hook の upsert が
 `terminated_at` を消す）と、reconcile の戻し（上記「`gone` から戻す」）である。`ForcedEnd` で `gone` になった行のうち、transcript が reconcile の config dir 配下にあり、
-一覧に載り、`ForcedEnd` 以外の event を持つ行は次の reconcile が戻す。その行は、同じ tick（watch.Pass は reconcile の後に PR 監視を
+一覧に載り、`open` で、`ForcedEnd` 以外の event を持つ行は次の reconcile が戻す。その行は、同じ tick（watch.Pass は reconcile の後に PR 監視を
 走らせる）を含むその後で running の経路で配送される。`SessionEnd` で `gone` になった行は
 reconcile も戻さないので、session 自身の hook event まで配送されない。この skip は失敗に数えないので
 `MaxFailures` にも届かず、pr-watch の `skipped` ログ以外には表に出ない（理由文は台帳が `gone` で一覧に載っていることを前置する）。

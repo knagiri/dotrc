@@ -39,13 +39,19 @@
 // the same pane or after /clear. Left alone such a row stays gone until the
 // session's own next hook event, which an idle session nobody touches never
 // fires, and meanwhile the PR watch skips it. So a row the ledger has as gone
-// through a ForcedEnd -- whichever of the two wrote it -- whose transcript lies
-// under this config dir and which the roster lists is revived (db.Revive): the
+// through a ForcedEnd -- whichever of the two wrote it -- that is still open,
+// whose transcript lies under this config dir and which the roster lists is
+// revived (db.Revive): the
 // trailing ForcedEnd events are deleted and terminated_at is cleared, so the
 // row is what it was before the ForcedEnd. A row that ended through SessionEnd is not revived: a session that
 // has just ended can still be on the roster for a moment, and its own end is
-// better evidence than that. The rule for rows of other config dirs or with no
-// transcript path is the same as for closing: they are left alone.
+// better evidence than that. A done row is not revived either: the schema
+// cannot tell the two writers apart, the hook's /clear end marks the row done,
+// and a revived done row would be stopped by the stop step below while its
+// process is still there (see db.ForcedGone). An open sibling the roster still
+// lists is revived: the roster saying its process is there outweighs the
+// ForcedEnd. The rule for rows of other config dirs or with no transcript path
+// is the same as for closing: they are left alone.
 package reconcile
 
 import (
@@ -196,9 +202,7 @@ func shortID(id string) string {
 // roster lists (db.Revive). The candidates are read before the roster, like
 // the tracked rows, so a row this sweep closes is not among them -- and the
 // roster does not list it anyway. A row whose latest event is not a ForcedEnd
-// (it ended through SessionEnd) is not revived. The stop step runs before this
-// one, so a revived row that is done and background is stopped by the next
-// sweep (db.DoneButRunning), not this one. A failure here (the candidate query
+// (it ended through SessionEnd), and a done row, is not revived. A failure here (the candidate query
 // or one revive) is recorded in Result.ReviveErrors and does not stop the
 // other steps or the other rows.
 func Sweep(conn *sql.DB) (Result, error) {
