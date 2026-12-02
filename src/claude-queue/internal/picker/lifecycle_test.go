@@ -3,6 +3,7 @@ package picker
 import (
 	"bytes"
 	"database/sql"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -20,6 +21,9 @@ func seedDB(t *testing.T, stmts ...string) string {
 	t.Setenv("CLAUDE_QUEUE_DB", path)
 	t.Setenv("CLAUDE_QUEUE_ASCII", "")
 	t.Setenv("TMUX", "")
+	// The listing looks transcripts up under the config dir; an empty one keeps
+	// the real ~/.claude out of every test.
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
 	conn, err := db.Open(path)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -31,6 +35,22 @@ func seedDB(t *testing.T, stmts ...string) string {
 		}
 	}
 	return path
+}
+
+// writeTranscript puts an empty transcript for sessionID in a project dir of
+// the config dir seedDB set, where the listing finds it without a recorded
+// path.
+func writeTranscript(t *testing.T, sessionID string) string {
+	t.Helper()
+	dir := filepath.Join(os.Getenv("CLAUDE_CONFIG_DIR"), "projects", "-w")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, sessionID+".jsonl")
+	if err := os.WriteFile(p, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
 }
 
 func listOut(t *testing.T, nowSec int64, flags ...string) string {
@@ -51,6 +71,7 @@ func TestListing_GoneShownByDefault(t *testing.T) {
 		"UPDATE sessions SET done_at = unixepoch() WHERE session_id = 'done-1'",
 		"INSERT INTO events(session_id, event_type, state, created_at) VALUES ('gone-1', 'SessionEnd', 'ended', unixepoch() - 10), ('done-1', 'SessionEnd', 'ended', unixepoch() - 10)",
 	)
+	writeTranscript(t, "gone-1")
 	out := listOut(t, time.Now().Unix())
 	if !strings.Contains(out, "gone-1") || !strings.HasPrefix(out, emoji[db.StateGone]+"\t") {
 		t.Errorf("gone session not listed with %s by default:\n%q", emoji[db.StateGone], out)
@@ -67,6 +88,7 @@ func TestShowResumableIsANoop(t *testing.T) {
 		"INSERT INTO sessions(session_id, terminated_at) VALUES ('gone-1', unixepoch() - 10)",
 		"INSERT INTO events(session_id, event_type, state, created_at) VALUES ('gone-1', 'SessionEnd', 'ended', unixepoch() - 10)",
 	)
+	writeTranscript(t, "gone-1")
 	// One clock for both renders, so the comparison sees only the flag.
 	now := time.Now().Unix()
 	if a, b := listOut(t, now), listOut(t, now, "--show-resumable"); a != b || a == "" {
