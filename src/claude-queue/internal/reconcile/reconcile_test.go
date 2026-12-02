@@ -3,6 +3,7 @@ package reconcile
 import (
 	"database/sql"
 	"errors"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -139,10 +140,10 @@ func sweepFixture(t *testing.T) *sql.DB {
 	}
 	t.Cleanup(func() { conn.Close() })
 	for _, q := range []string{
-		"INSERT INTO sessions(session_id, kind) VALUES " +
-			"('done-run-0000', 'background'), " +
-			"('open-run-0000', 'background'), " +
-			"('done-ia-00000', 'interactive')",
+		"INSERT INTO sessions(session_id, kind, transcript_path) VALUES " +
+			"('done-run-0000', 'background', '/cfg/x/projects/-x/done-run-0000.jsonl'), " +
+			"('open-run-0000', 'background', '/cfg/x/projects/-x/open-run-0000.jsonl'), " +
+			"('done-ia-00000', 'interactive', '/cfg/x/projects/-x/done-ia-00000.jsonl')",
 		"UPDATE sessions SET done_at = unixepoch() WHERE session_id IN ('done-run-0000', 'done-ia-00000')",
 	} {
 		if _, err := conn.Exec(q); err != nil {
@@ -288,7 +289,7 @@ func liveIDsOf(t *testing.T, conn *sql.DB) []string {
 // The roster can only rule on the rows of its own config dir: a row recorded
 // under another config dir is alive or not regardless of this roster, so it
 // must survive a sweep that does not list it, while a missing row of the
-// roster's own dir is closed.
+// roster's own dir is closed. The row with no transcript path stays live too.
 func TestSweep_ClosesOnlyRowsOfTheRosterConfigDir(t *testing.T) {
 	conn := configDirFixture(t)
 	inMine := func(path string) bool { return strings.HasPrefix(path, "/cfg/mine/projects/") }
@@ -328,5 +329,31 @@ func TestSweep_KeepsRowsWithoutTranscriptPath(t *testing.T) {
 	}
 	if got, want := liveIDsOf(t, conn), []string{"no-path", "other-alive"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("live after sweep = %v, want %v (NULL and empty paths kept)", got, want)
+	}
+}
+
+// Sweep wires the roster and roster.TranscriptInConfigDir together. A fake
+// `claude` on a PATH holding nothing else answers `agents --json` with an empty
+// roster and fails everything else, so no real session is reached (the fixture
+// has no done row, so stop is never called either).
+func TestSweep_WiresTheConfigDirTest(t *testing.T) {
+	bin := t.TempDir()
+	script := "#!/bin/sh\nif [ \"$1\" = agents ] && [ \"$2\" = --json ]; then echo '[]'; exit 0; fi\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(bin, "claude"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	t.Setenv("CLAUDE_CONFIG_DIR", "/cfg/mine")
+
+	conn := configDirFixture(t)
+	res, err := Sweep(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Closed != 1 {
+		t.Errorf("Closed = %d, want 1", res.Closed)
+	}
+	if got, want := liveIDsOf(t, conn), []string{"no-path", "other-alive"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("live after sweep = %v, want %v", got, want)
 	}
 }

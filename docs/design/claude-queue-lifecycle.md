@@ -76,9 +76,11 @@ picker の `ctrl-x` の誤操作を戻すための経路で、hook event は `do
 - `SessionEnd` の `reason` が `prompt_input_exit` 以外（ホスト停止の SIGTERM 等）
 - `claude agents` の一覧に居ない（reconcile。background の約 60 分後の自然消滅を含む）。一覧は
   reconcile を走らせた環境の config dir（`$CLAUDE_CONFIG_DIR`、無ければ `~/.claude`）の session しか
-  載せない一方、台帳は config dir を問わず 1 つなので、判定するのは transcript がその config dir 配下に
-  ある行だけにする。別の config dir の行と transcript の path が無い行は、一覧に居なくても閉じない。
-  別の config dir の行を閉じるのは、その config dir の環境から走った reconcile である
+  載せない一方、台帳は config dir を問わず 1 つなので、判定するのは transcript が `<config dir>/projects`
+  配下にある行だけにする。別の config dir の行と transcript の path が無い行は、一覧に居なくても閉じない。
+  別の config dir の行を閉じるのは、その config dir の環境から走った reconcile である。path の無い行は
+  reconcile では閉じず、`SessionEnd`・`ForcedEnd`・休眠でだけ閉じる（hook の upsert は COALESCE で
+  path を保持するので、path の無い行は hook が一度も path を届けられなかった古い行に限られる）
 - 休眠
 - 既存の `ForcedEnd` 経路（同 pane の新 session、picker の switch 失敗）のうち、`/clear` 以外
 

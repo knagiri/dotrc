@@ -107,8 +107,9 @@ type Result struct {
 // It then stops every background session whose work is done while its process
 // is still running (db.DoneButRunning) -- what a cascade leaves behind when it
 // marks a running delegate done. Only a session the roster lists is stopped:
-// one the roster does not list has either just been closed above or runs
-// under another config dir, where `claude stop` from here cannot reach it.
+// one the roster does not list has either just been closed above, runs under
+// another config dir (where `claude stop` from here cannot reach it), or has no
+// transcript path (so it was not closed above and is not stopped either).
 func Sweep(conn *sql.DB) (Result, error) {
 	return sweep(conn, liveIDs, roster.TranscriptInConfigDir, Stop)
 }
