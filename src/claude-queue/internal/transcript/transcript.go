@@ -137,8 +137,8 @@ func (x *Index) build() {
 // Only "not there" counts as missing, and only after every place was searched.
 // Any other failure, and a lookup that could not search at all (an id that is
 // not a plain file name, an empty config dir), is Unknown, so neither a read
-// error nor a skipped search is taken for absence. Two paths to the same file (a symlinked
-// project dir) count as one match.
+// error nor a skipped search is taken for absence. Two paths to the same file
+// (a symlinked project dir) count as one match.
 func (x *Index) Resolve(recorded, sessionID string) Lookup {
 	res := Lookup{Path: recorded, Status: Missing}
 	if _, ok, err := statFile(recorded); ok {

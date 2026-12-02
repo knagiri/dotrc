@@ -155,8 +155,9 @@ running、非 NULL が gone）を別々に持つ。picker の既定一覧は ope
 （`[~]`）・summary `gone (was <直前の state>)` で並ぶ。選べば上の到達手段で resume する。
 done は一覧に出ない。解決（後述）しても transcript が見つからない gone（transcript を書く前に
 終わった session。hook は `SessionEnd` だけでも行を作る。transcript が自動削除された古い session も）は、
-switch も resume もできないので reconcile が done にする（下記）。reconcile が走らなかった・失敗した回も一覧には
-出さない。ただし一覧に残る委譲先の祖先としては出る。複数の project dir に
+switch も resume もできないので reconcile が done にする（下記）。reconcile が判定しない行（config dir の外を指す行・path の無い行）は
+done にならず、transcript が見つからなければ open のまま一覧から外れ、GC にも乗らない。reconcile が走らなかった・失敗した回も
+同様に出さない。ただし一覧に残る委譲先の祖先としては出る。複数の project dir に
 同じ transcript がある行と、探索が「無い」以外の理由で失敗した行（読めない dir 等）は、
 transcript が在りうるので落とさず、失敗は stderr に 1 行出す。
 
@@ -177,6 +178,7 @@ done にするのは次だけで、idle の長さ・`claude agents` の一覧に
 - 親が done になったときの子孫（`session_links` を辿る cascade）
 - reconcile（picker の起動時・`claude-queue reconcile`・`claude-queue watch`。watch の `--dry-run` では reconcile しない）が、
   解決しても transcript が見つからない gone を見つけたとき。その session だけを done にし、委譲先へは cascade しない。
+  `<config dir>/projects` 自体が無いときは見送る（環境の異常で、全 gone を一括 done にしないため）。
   判定するのは記録された path がこの config dir の下を指す行だけで、config dir の外を指す行と path の無い行は触らない。
   transcript が見つからないまま reopen しても、次の reconcile で done に戻る
 

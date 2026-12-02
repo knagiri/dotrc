@@ -568,7 +568,7 @@ func reconcileSweep(conn *sql.DB) {
 		fmt.Fprintf(os.Stderr, "done %d session(s) with no transcript\n", res.NoTranscript)
 	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "reconcile skipped:", err)
+		fmt.Fprintln(os.Stderr, "reconcile close/stop skipped:", err)
 		return
 	}
 	for _, e := range res.StopErrors {
@@ -827,11 +827,12 @@ func listing(conn *sql.DB, f pickerFlags, asciiMode bool, nowSec int64) (string,
 
 // unpickable reports a row the open list leaves out: a gone session whose
 // transcript is transcript.Missing. These are the rows reconcile.Sweep marks
-// done (see its doneWithoutTranscript for why, and which rows it leaves), so
-// this only covers a listing whose sweep did not run or failed (--list, the
-// Tab reload, skips it on purpose). A row whose lookup was ambiguous or failed
-// is kept, as it is by the sweep: a transcript may exist, and only a lookup
-// that established absence may hide a row.
+// done (see its doneWithoutTranscript for why), plus the rows it does not
+// judge, which stay open but hidden: one recorded under another config dir or
+// with no path, and any row of a listing whose sweep did not run or failed
+// (--list and the Tab reload skip it on purpose). A row whose lookup was
+// ambiguous or failed is kept, as it is by the sweep: a transcript may exist,
+// and only a lookup that established absence may hide a row.
 //
 // It acts through forestOpts.Keep, so such a row is still listed when a kept
 // delegate needs it as an ancestor.

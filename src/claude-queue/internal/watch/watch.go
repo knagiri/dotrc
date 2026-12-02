@@ -91,7 +91,7 @@ func Pass(conn *sql.DB, opts Options, deps Deps, out io.Writer) {
 			fmt.Fprintf(out, "reconcile: done %d session(s) with no transcript\n", res.NoTranscript)
 		}
 		if err != nil {
-			fmt.Fprintln(out, "reconcile: failed:", err)
+			fmt.Fprintln(out, "reconcile: close/stop failed:", err)
 		} else {
 			for _, e := range res.StopErrors {
 				fmt.Fprintln(out, "reconcile: stop failed:", e)

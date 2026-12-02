@@ -377,6 +377,81 @@ func TestDeliver_MissingCwdSkipped(t *testing.T) {
 	}
 }
 
+// With no recorded path the transcript is looked for under the config dir: a
+// delivery goes ahead from the one found, and skips with its own reason when
+// there is none.
+func TestDeliver_NoRecordedTranscriptPath(t *testing.T) {
+	cfg := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", cfg)
+	unrecorded := func() db.PRWatch {
+		p := pin(t)
+		p.TranscriptPath = ""
+		return p
+	}
+
+	w := &world{}
+	var skip *hibernate.SkipError
+	if err := Deliver(unrecorded(), "m", w.deps()); !errors.As(err, &skip) || !strings.Contains(skip.Reason, "no transcript recorded and none found") || len(w.ran) != 0 {
+		t.Fatalf("none found: err = %v, ran %q; want the dedicated skip", err, w.ran)
+	}
+
+	found := filepath.Join(cfg, "projects", "-repo", sid+".jsonl")
+	if err := os.MkdirAll(filepath.Dir(found), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(found, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w = &world{}
+	var window []string
+	d := w.deps()
+	d.WindowName = func(tr, _ string) string { window = append(window, tr); return "w" }
+	if err := Deliver(unrecorded(), "m", d); err != nil {
+		t.Fatalf("found by search: %v", err)
+	}
+	if len(w.ran) != 1 || !slices.Equal(window, []string{found}) {
+		t.Errorf("ran %q, window named from %q; want one launch named from %q", w.ran, window, found)
+	}
+}
+
+// A running session whose transcript is missing or ambiguous is skipped before
+// anything is stopped: stopping it would leave it gone for a resume that cannot
+// work.
+func TestDeliver_RunningSessionWithoutUsableTranscriptSkippedBeforeStop(t *testing.T) {
+	cfg := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", cfg)
+	for _, rel := range []string{"projects/-a/" + sid + ".jsonl", "projects/-b/" + sid + ".jsonl"} {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(cfg, rel)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cfg, rel), []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// In order: the missing case removes what the ambiguous one needs.
+	for _, tc := range []struct{ name, recorded string }{
+		{"ambiguous", filepath.Join(cfg, "projects", "-c", sid+".jsonl")},
+		{"missing", filepath.Join(cfg, "projects", "-c", sid+".jsonl")},
+	} {
+		name, recorded := tc.name, tc.recorded
+		if name == "missing" {
+			if err := os.RemoveAll(filepath.Join(cfg, "projects")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		w := &world{latest: "idle_done", agents: []roster.Agent{{SessionID: sid, PID: stray, Kind: roster.KindInteractive, Status: roster.StatusIdle}}}
+		p := pin(t)
+		p.Gone = false
+		p.TranscriptPath = recorded
+		if err := Deliver(p, "m", w.deps()); !hibernate.IsSkip(err) {
+			t.Fatalf("%s: err = %v, want a skip", name, err)
+		}
+		if len(w.ended)+len(w.stopped)+len(w.ran) != 0 {
+			t.Errorf("%s: acted before skipping: ended %v stopped %v ran %q", name, w.ended, w.stopped, w.ran)
+		}
+	}
+}
+
 func TestMessage_Activity(t *testing.T) {
 	m := Message(pr, Activity{State: StateOpen}, []Event{
 		{Kind: KindReview, ReviewState: "CHANGES_REQUESTED"},

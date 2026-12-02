@@ -463,3 +463,79 @@ func TestSweep_TranscriptStepFailureKeepsTheOtherCounts(t *testing.T) {
 		t.Errorf("result = %+v, want NoTranscriptErr set and the close reported", res)
 	}
 }
+
+// With no <config dir>/projects the step is skipped: the recorded paths point
+// under a directory that is gone, which is an environment fault, not the absence
+// of each session's transcript.
+func TestSweep_NoProjectsDirIsNotDone(t *testing.T) {
+	conn, cfg := transcriptFixture(t)
+	if err := os.RemoveAll(filepath.Join(cfg, "projects")); err != nil {
+		t.Fatal(err)
+	}
+	res, err := sweep(conn, func() ([]string, error) { return []string{idWorking}, nil }, func(string) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.NoTranscript != 0 || res.NoTranscriptErr != nil {
+		t.Errorf("result = %+v, want the step skipped", res)
+	}
+	if got := doneIDs(t, conn); len(got) != 0 {
+		t.Errorf("done = %v, want none", got)
+	}
+}
+
+// A reopen clears only done_at, so while the transcript stays missing the next
+// sweep marks the session done again, at the later time.
+func TestSweep_ReopenedWithoutTranscriptIsDoneAgain(t *testing.T) {
+	conn, _ := transcriptFixture(t)
+	live := func() ([]string, error) { return []string{idWorking}, nil }
+	if _, err := sweep(conn, live, func(string) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	// Age the first done so the second is distinguishable.
+	if _, err := conn.Exec("UPDATE sessions SET done_at = 1 WHERE session_id = ?", idMissing); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := db.Reopen(conn, idMissing); err != nil || !ok {
+		t.Fatalf("reopen: ok=%v err=%v", ok, err)
+	}
+	if got := doneIDs(t, conn); len(got) != 0 {
+		t.Fatalf("done after reopen = %v, want none", got)
+	}
+	res, err := sweep(conn, live, func(string) error { return nil })
+	if err != nil || res.NoTranscript != 1 {
+		t.Fatalf("second sweep: %+v, %v; want the session marked again", res, err)
+	}
+	var doneAt int64
+	if err := conn.QueryRow("SELECT done_at FROM sessions WHERE session_id = ?", idMissing).Scan(&doneAt); err != nil || doneAt <= 1 {
+		t.Errorf("done_at = %d (%v), want the second sweep's time", doneAt, err)
+	}
+}
+
+// A failure part-way still reports the rows already marked, next to the error.
+func TestSweep_TranscriptStepFailurePartWayKeepsCount(t *testing.T) {
+	conn, _ := transcriptFixture(t)
+	const idMissing2 = "00000000-0000-0000-0000-000000000000" // sorts before idMissing
+	cfg := os.Getenv("CLAUDE_CONFIG_DIR")
+	if _, err := conn.Exec("INSERT INTO sessions(session_id, transcript_path, kind, terminated_at) VALUES (?, ?, 'interactive', 1)",
+		idMissing2, filepath.Join(cfg, "projects", "-repo-sub", idMissing2+".jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec("INSERT INTO events(session_id, event_type, state) VALUES (?, 'Stop', 'idle_done')", idMissing2); err != nil {
+		t.Fatal(err)
+	}
+	// GoneOpen is ordered by session_id: idMissing2 is marked, idMissing fails.
+	if _, err := conn.Exec("CREATE TRIGGER second_fails BEFORE UPDATE OF done_at ON sessions WHEN NEW.session_id = '" + idMissing + "' BEGIN SELECT RAISE(ABORT, 'boom'); END"); err != nil {
+		t.Fatal(err)
+	}
+	res, err := sweep(conn, func() ([]string, error) { return []string{idWorking}, nil }, func(string) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.NoTranscript != 1 || res.NoTranscriptErr == nil {
+		t.Errorf("result = %+v, want NoTranscript 1 and NoTranscriptErr set", res)
+	}
+	if got, want := doneIDs(t, conn), []string{idMissing2}; !reflect.DeepEqual(got, want) {
+		t.Errorf("done = %v, want %v", got, want)
+	}
+}

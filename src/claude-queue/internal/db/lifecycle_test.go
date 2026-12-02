@@ -339,7 +339,9 @@ func TestMarkGoneDone(t *testing.T) {
 	for _, id := range []string{idParent, idChild} {
 		insertSession(t, conn, id, "")
 	}
-	_ = LinkSession(conn, "bbbbbbbb", idParent, "", "")
+	if err := LinkSession(conn, "bbbbbbbb", idParent, "", ""); err != nil {
+		t.Fatal(err)
+	}
 
 	if ok, err := MarkGoneDone(conn, idParent, 1000); err != nil || ok {
 		t.Fatalf("running session: ok=%v err=%v, want left open", ok, err)

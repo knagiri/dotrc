@@ -82,6 +82,9 @@ Claude Code の transcript 自動削除（`cleanupPeriodDays`）より古い ses
 
 - 状態は新設しない。done にした後は他の `done` と同じに扱う。ただし transcript が見つからないまま reopen
   しても、reopen は `done_at` だけを消すので、次の reconcile で再び `done` になる
+- `<config dir>/projects` が無い（dir でない）ときは段全体を見送る。記録 path がその下を指すのに dir
+  自体が無いのは、個々の session の不在ではなく環境の異常（移動・未マウント・復元途中）で、`done` は
+  永続する判定のため、全 `gone` を一括で `done` にしかねない
 - 判定するのは、記録された transcript の path がこの config dir（`<config dir>/projects`）の下を指す行だけ。
   台帳は config dir ごとに分かれず 1 つで、探索はこの config dir しか見ないので、config dir の外を指す行や
   path の無い行は別の config dir に transcript があるかもしれず、触らない
@@ -233,14 +236,15 @@ background の委譲元も、daemon は最後の client が切れて数秒で終
 ## 一覧と GC
 
 - picker の既定一覧は `open` な session。`gone` は 💤 で区別し、選べば resume する。transcript が
-  解決しても見つからない `gone` は reconcile が `done` にする。reconcile が走らなかった・失敗した回も一覧には出さない（委譲先の祖先としては出る）。`done` は出さず、
+  解決しても見つからない `gone` は reconcile が `done` にする。reconcile が判定しない行（config dir の外を指す行・path の無い行）と、reconcile が走らなかった・失敗した回の同じ行は、`done` にならず `open` のまま一覧から隠れる（委譲先の祖先としては出る。GC にも乗らない）。`done` は出さず、
   `ctrl-r` で切り替える done 一覧（GC 前の `done` を done にした時刻の新しい順）にだけ出る
 - 並び順は state で段を分けず、最後のアクティビティ（`ended` 以外の最新 event の時刻）の新しい順。
   休眠・再起動の `SessionEnd` はこの時刻を動かさないので、休眠した session は止まる前の位置に留まる
 - 現在の `--show-resumable` の役割（終了済みから resume 候補を拾い直す）は、`open / gone` が既定一覧に
   載ることで吸収される
 - GC は `done` になってから 7 日経った session だけを削除する。`gone` は期間に関わらず消さない
-  （transcript の無い `gone` は上記のとおり `done` になってから GC に乗る）
+  （transcript の無い `gone` は上記のとおり `done` になってから GC に乗る。reconcile が判定しない行は
+  `done` にならないので GC にも乗らない）
 
 ## 移行
 

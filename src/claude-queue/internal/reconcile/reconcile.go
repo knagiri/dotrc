@@ -33,6 +33,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"time"
 
@@ -93,9 +94,9 @@ type Result struct {
 	// NoTranscript counts the gone sessions marked done because their
 	// transcript is missing (see doneWithoutTranscript).
 	NoTranscript int
-	// NoTranscriptErr is why that step failed part-way. It does not fail
-	// the sweep: the closes and stops of the same sweep still stand and are
-	// reported, and the next sweep tries again.
+	// NoTranscriptErr is why that step failed (before judging any row, or
+	// part-way). It does not fail the sweep: the closes and stops of the same
+	// sweep still stand and are reported, and the next sweep tries again.
 	NoTranscriptErr error
 	// StopErrors are the stops that failed, one message each. They do not fail
 	// the sweep: the session stays done, and the next sweep tries again.
@@ -211,6 +212,12 @@ func sweep(conn *sql.DB, list func() ([]string, error), stop func(sessionID stri
 // It runs before the sweep closes anything, so it judges only the sessions
 // that were gone when the sweep started.
 //
+// The step is skipped when <config dir>/projects is not a directory. A recorded
+// path under it with the directory itself gone is an environment fault (moved,
+// unmounted, mid-restore), not the absence of each session's transcript, and a
+// done is a persisted verdict: judging then would mark every gone session of
+// this config dir done at once.
+//
 // Only a lookup that established absence acts. An ambiguous lookup (a
 // transcript exists) or a failed one (absence unknown) leaves the row open, and
 // a session that is not gone is left whatever its transcript says: its process
@@ -221,7 +228,7 @@ func doneWithoutTranscript(conn *sql.DB, now int64) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	if len(gone) == 0 {
+	if len(gone) == 0 || !projectsDirExists() {
 		return 0, nil
 	}
 	idx := transcript.NewIndex()
@@ -242,6 +249,17 @@ func doneWithoutTranscript(conn *sql.DB, now int64) (int, error) {
 		}
 	}
 	return n, nil
+}
+
+// projectsDirExists reports whether <config dir>/projects is a directory. It is
+// false when the config dir cannot be resolved.
+func projectsDirExists() bool {
+	dir, err := roster.ConfigDir()
+	if err != nil {
+		return false
+	}
+	fi, err := os.Stat(filepath.Join(dir, "projects"))
+	return err == nil && fi.IsDir()
 }
 
 // Run is the CLI entrypoint for `claude-queue reconcile`.
@@ -266,7 +284,7 @@ func Run(args []string) {
 		fmt.Fprintf(os.Stderr, "reconcile: done %d session(s) with no transcript\n", res.NoTranscript)
 	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "reconcile: skipped:", err)
+		fmt.Fprintln(os.Stderr, "reconcile: close/stop skipped:", err)
 		return
 	}
 	for _, e := range res.StopErrors {
