@@ -567,7 +567,7 @@ for mode in fail object; do
     "$(if [ "$rcf" -eq 0 ] && grep -A3 "SESSION $early" <<<"$dfail" | grep -qx 'REACH: RESUMABLE'
        then echo 0; else echo 1; fi)"
   check "roster mode $mode: the fallback is warned about on stderr" \
-    "$(if grep -qF 'claude-digest: could not read the session roster; reachability falls back to RESUMABLE/CWD_GONE' "$sandbox/err-roster"
+    "$(if grep -qF 'claude-digest: could not read the `claude agents` listing; reachability falls back to RESUMABLE/CWD_GONE' "$sandbox/err-roster"
        then echo 0; else echo 1; fi)"
 done
 echo '[]' >"$sandbox/roster.json"

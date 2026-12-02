@@ -41,9 +41,10 @@ set -euo pipefail
 #
 # A delegate does NOT exit when its task completes: it stays at `status: idle`
 # waiting for further input (a different state from `status: waiting` /
-# `waitingFor: permission prompt`). It falls off the roster roughly an hour
-# later, but that expiry fires no `SessionEnd` hook, so claude-queue is left
-# with a ghost row whose `terminated_at` never gets filled in. Only
+# `waitingFor: permission prompt`). It falls off the `claude agents` listing
+# roughly an hour later, but that expiry fires no `SessionEnd` hook, so
+# claude-queue is left with a ghost row whose `terminated_at` never gets filled
+# in. Only
 # `claude-stop-bg` closes the tracking cleanly (it writes the done mark before
 # stopping; a bare `claude stop` ends with reason "other" and leaves the work
 # open), which is why the delegator closes the session itself once it has the

@@ -368,12 +368,12 @@ OPEN   6 件  origin/main に未統合 → session の「残り」として出�
 
 ## 到達手段
 
-`claude agents --json` の roster（`sessionId` で join できる）と cwd の実在で 3 分類する。
+`claude agents --json` の一覧（`sessionId` で join できる）と cwd の実在で 3 分類する。
 
 | 分類 | 条件 | 日報に書く到達手段 |
 |---|---|---|
-| LIVE | roster に `sessionId` がある | claude-queue picker（`C-q q`） |
-| RESUMABLE | roster に無いが cwd が実在 | `claude --resume <uuid>` |
+| LIVE | 一覧に `sessionId` がある | claude-queue picker（`C-q q`） |
+| RESUMABLE | 一覧に無いが cwd が実在 | `claude --resume <uuid>` |
 | CWD_GONE | cwd が消滅 | 到達不可。記録のみ |
 
 実測（2026-09-08 の cli 30 session）: LIVE 10 / RESUMABLE 17 / CWD_GONE 3。
@@ -416,7 +416,7 @@ session をキーにした 1 本のリスト。優先度順に並べ、「残り
 
 | 材料 | 加点 | 誰が決めるか |
 |---|---|---|
-| roster の `state` が `blocked`（承認待ちで凍結） | +4 | スクリプト |
+| `claude agents` の一覧の `state` が `blocked`（承認待ちで凍結） | +4 | スクリプト |
 | OPEN ブランチを残している | +2 | スクリプト |
 | session が質問で終わっている | +1 | 段1 の LLM |
 | 委譲先が未完了・不足を報告した | +1 | 段1 の LLM |
@@ -434,7 +434,7 @@ session をキーにした 1 本のリスト。優先度順に並べ、「残り
 消えるので、測定の 2 週間後に見たら中身が入れ替わっている、というのがまさに観測された。
 
 一方 transcript は追記専用で消えない。だから履歴の出所は transcript に一本化し、
-claude-queue は使わない。roster（`claude agents --json`）だけは「今生きているか」という
+claude-queue は使わない。`claude agents` の一覧（`claude agents --json`）だけは「今生きているか」という
 現在時刻の情報なので、そちらから取る。
 
 ## スケジュール — 「前夜に生成」と「5 時境界」は両立しない
