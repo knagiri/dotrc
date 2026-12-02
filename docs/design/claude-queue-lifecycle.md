@@ -2,7 +2,7 @@
 
 ## 目的
 
-claude-queue の DB は、session の「プロセスが生きているか」と「作業が終わったか」を
+claude-queue の queue DB は、session の「プロセスが生きているか」と「作業が終わったか」を
 `sessions.terminated_at` の 1 本で表している。ホスト再起動・`/clear`・background の自然消滅は
 プロセスが消えただけで作業は終わっていないが、いずれも `terminated_at` が立ち、一覧から外れる。
 pin（`waiting_event_id`）は最新 event に紐づくので終了 event で外れ、resumable 一覧は親子関係も

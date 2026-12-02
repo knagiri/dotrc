@@ -2,7 +2,7 @@
 
 ## 目的
 
-claude-queue の DB は session の状態を作業の軸（`done_at`）とプロセスの軸（`terminated_at`）に
+claude-queue の queue DB は session の状態を作業の軸（`done_at`）とプロセスの軸（`terminated_at`）に
 分けている（[claude-queue-lifecycle.md](claude-queue-lifecycle.md)「状態モデル」）。ところがプロセスの
 軸は session ごとに 1 つの値で、`sessions.tmux_pane` と `terminated_at` を 1 個ずつしか持たない。
 同じ session id を握る claude プロセスは実際には 0〜N 個ありうるので、2 個目が現れるとこの表現が破れる。

@@ -31,8 +31,7 @@ Description=claude-queue watch: reconcile and hibernate idle Claude Code session
 Type=oneshot
 Environment=PATH=%h/ghq/github.com/knagiri/dotrc/bin:%h/.local/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=%h/ghq/github.com/knagiri/dotrc/bin/claude-queue watch
-# Each interactive stop waits up to 10s for the session to leave the `claude
-# agents` listing, so a pass over many idle sessions takes a while; it should
-# still never pile up
-# behind the next tick.
+# Each interactive stop waits up to 10s for the session to leave the
+# `claude agents` listing, so a pass over many idle sessions takes a while; it
+# should still never pile up behind the next tick.
 TimeoutStartSec=5min

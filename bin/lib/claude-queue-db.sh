@@ -11,7 +11,8 @@ cq_db_path() {
   printf '%s\n' "${CLAUDE_QUEUE_DB:-$HOME/.claude/session-queue.db}"
 }
 
-# cq_sqlite_available -- true when the queue DB can be read at all.
+# cq_sqlite_available -- true when the sqlite3 command exists and the queue DB
+# file exists.
 cq_sqlite_available() {
   command -v sqlite3 >/dev/null 2>&1 && [ -f "$(cq_db_path)" ]
 }

@@ -82,7 +82,7 @@ mark_done() {
     return 1
   fi
   claude-queue "done" "$id" >/dev/null || {
-    echo "claude-stop-bg: could not mark $id done in the ledger" >&2
+    echo "claude-stop-bg: could not mark $id done in the queue DB" >&2
     return 1
   }
 }

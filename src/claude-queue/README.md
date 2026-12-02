@@ -6,8 +6,10 @@ tmux popup + fzf picker で該当 pane にジャンプするための Go CLI。
 **Status:** v0.1 MVP。subagent 追跡 / dismiss / preview は v0.3 予定。
 
 この doc の「`claude agents` の一覧」（`claude agents --json` が返す実行中 session の一覧）は、
-コード（package 名・識別子・コメント）では roster と呼ぶ。「queue DB」（`~/.claude/session-queue.db`）は
-ledger と呼ぶ。
+コードの package 名・識別子（bin/ の shell スクリプトの変数名を含む）では roster と呼ぶ。
+「queue DB」（既定は `~/.claude/session-queue.db`、`CLAUDE_QUEUE_DB` で上書きできる）は ledger と呼ぶ。
+Go のコメントと bin/ の shell スクリプトの実装内コメントには旧称（roster / ledger）が残っていて、
+`claude agents` の一覧・queue DB という言い方と混在している。
 
 ## Dependencies
 
@@ -237,8 +239,8 @@ dir を理由に出す。探索中の「無い」以外のエラー（権限等�
    ホスト共有の `claude daemon run` が fork するため、daemon が pane の中から起きていると配下の
    全 background が無関係なその pane に解決されてしまう。よって background は pane を解決せず、
    必ず手順 2 の `claude attach` に落とす。queue DB の `tmux_pane` を最後の手段として見るのは
-   **一覧を読めなかったときだけ**
-   （一覧は読めたが該当 session が無い場合は含まない — それはプロセス終了の証拠なので
+   **`claude agents` の一覧を読めなかったときだけ**
+   （`claude agents` の一覧は読めたが該当 session が無い場合は含まない — それはプロセス終了の証拠なので
    使わない）。pane id は server 単位のカウンタで新しい server は `%0` から振り直すため、
    実在するだけでは同一 session の pane だと確認したことにならない。switch が失敗しても row は
    terminate しない — 直前に確認したのは pane の実在（かつ可能なら identity）であって、失敗は
