@@ -106,10 +106,14 @@ func TestWatch_ReportsTranscriptStepOutcome(t *testing.T) {
 		return out.String()
 	}
 	got := run(reconcile.Result{NoTranscript: 2}, errors.New("roster down"))
-	for _, want := range []string{"reconcile: done 2 session(s) with no transcript", "reconcile: close/stop failed: roster down"} {
+	for _, want := range []string{"reconcile: done 2 session(s) with no transcript", "reconcile: close/stop/revive failed: roster down"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("output lacks %q:\n%s", want, got)
 		}
+	}
+	got = run(reconcile.Result{Revived: []string{"aaaaaaaa-0000", "bbbbbbbb-0000"}}, nil)
+	if !strings.Contains(got, "reconcile: revived 2 session(s) the roster lists: aaaaaaaa bbbbbbbb") {
+		t.Errorf("revived sessions not reported by short id:\n%s", got)
 	}
 	got = run(reconcile.Result{NoTranscriptErr: errors.New("boom")}, nil)
 	if !strings.Contains(got, "reconcile: marking sessions with no transcript done failed: boom") {

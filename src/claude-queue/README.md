@@ -40,7 +40,7 @@ make install
 | `claude-queue hook <event>` | stdin JSON を受け取り SQLite に状態書き込み（Claude Code hook 経由で呼ばれる） |
 | `claude-queue status` | tmux status-right 用のカウンタ文字列を stdout に出力 |
 | `claude-queue picker` | fzf を popup で起動し、選択 session へ到達する（到達手段の決定は後述）。`--show-working` で一覧を広げる。キー操作は「pin とメモ」と「session の状態」の節を参照。`--show-resumable` / `--show-stale` は受け付けるが何もしない（gone は既定で並び、stale は廃止した） |
-| `claude-queue reconcile` | `claude agents --json` に載っていない running の session を gone にし、done なのに running な background session を `claude stop` する。それより前に、解決しても transcript が見つからない gone を done にする。gone にするのも done にするのも、transcript が実行環境の config dir 配下にある session だけ（picker 起動時に自動実行される） |
+| `claude-queue reconcile` | `claude agents --json` に載っていない running の session を gone にし、done なのに running な background session を `claude stop` し、`ForcedEnd` で gone になったのに一覧に載っている open な session を running に戻す。それより前に、解決しても transcript が見つからない gone を done にする。gone にするのも戻すのも done にするのも、transcript が実行環境の config dir 配下にある session だけ（picker 起動時に自動実行される） |
 | `claude-queue watch [--idle-minutes N] [--pr-debounce-minutes M] [--dry-run]` | 無人の定期処理を 1 回行う。reconcile、PR 監視（監視中の PR に新しい活動があれば session を起こす。後述）、委譲先の PR 番号の解決（後述）のあと、`idle_done` から N 分（既定 120）以上動いていない session のプロセスを止める（休眠。作業は open のまま gone になる）。`dot/systemd-user/claude-queue-watch.timer` が 3 分おきに起動する。止めたもの・skip とその理由を 1 行ずつ出し、exit は常に 0（DB を開けないときだけ 1）。`--dry-run` は reconcile も PR 監視も PR 番号の解決も停止もせず、休眠の対象を出すだけ（後述）。ただし DB を開くこと自体の書き込み（`queue` view の作り直し（定義が変わったとき）・未適用の移行・WAL への切り替え）は止めないので、実データで試すときは `dot/claude/rules/dotrc-deploy.md` §6 に従い DB のコピーを指す |
 | `claude-queue reset [--force]` | DB (`~/.claude/session-queue.db`) を削除、対話 y/N |
 | `claude-queue link --parent <session-id> --child <short-id> [--repo <owner/repo>] [--branch <name>]` | 委譲の親子関係と、委譲先の repo / branch を記録する（`bin/claude-worktree` の bg 経路が呼ぶ）。picker の木表示、孤児の判定、PR 番号・branch からの検索に使う。設計は `docs/design/claude-queue-session-tree.md` |
@@ -368,8 +368,9 @@ SSH agent 等が消えた env になるので作らない）
 `claude --bg --resume <id> "<指示文>"`。running な session には入力欄へ
 打ち込まず、休眠と同じ手順で止めてから resume する。running かどうかは台帳か `claude agents` の一覧のどちらかが
 running と言えば running とする（台帳が gone でも一覧に載っていれば running 扱いで、止める条件は同じ。gone の行は最新 event が
-ended なのが普通で、その場合は次に idle_done へ戻るまで配送しない。resume しないので fork も起きない。台帳の gone を戻すのは session 自身の
-hook event（SessionEnd 以外）だけなので、idle のまま誰も触らない session には配送されないまま残りうる。この skip は失敗に数えず
+ended なのが普通で、その場合は次に idle_done へ戻るまで配送しない。resume しないので fork も起きない。台帳の gone は session 自身の
+hook event（SessionEnd 以外）のほか、ForcedEnd で gone になった行のうち、open で、transcript が reconcile の config dir 配下にあり、一覧に載り、ForcedEnd 以外の event を持つ行は次の reconcile が戻すので、同じ pass を含むその後で running として配送される（`docs/design/claude-queue-lifecycle.md`「`gone` から戻す」）。
+SessionEnd で gone になった行は session 自身の hook event まで配送されない。この skip は失敗に数えず
 MaxFailures にも届かないので、pr-watch の skipped ログ以外には表に出ない）。次のときは配送せず次の pass に回す:
 running かつ open な委譲先がいる、running として扱うのに一覧にちょうど 1 件載っていない、
 `claude agents` の一覧を読めない、running で `idle_done` にいない、window が表示中、cwd か transcript が無い、tmux server が居ない（interactive）、

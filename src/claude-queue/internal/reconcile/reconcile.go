@@ -1,6 +1,8 @@
-// Package reconcile closes ledger rows whose sessions are no longer running,
-// stops the background sessions whose work is done but whose process is still
-// up, and marks done the gone sessions whose transcript is missing.
+// Package reconcile matches the ledger against the live roster in both
+// directions: it closes ledger rows whose sessions are no longer running and
+// revives rows it closed whose sessions turn out to be running. It also stops
+// the background sessions whose work is done but whose process is still up,
+// and marks done the gone sessions whose transcript is missing.
 //
 // Closing a row here moves the process axis only (db.TerminateSession): the
 // session becomes gone and stays listed, because a process vanishing says
@@ -29,6 +31,27 @@
 // dir is the one that can close it. A row with no transcript path names no
 // config dir, so no sweep closes it: it ends through SessionEnd, ForcedEnd or
 // hibernation instead.
+//
+// The other direction undoes an end that was wrong. A close rests on one
+// roster snapshot, and a snapshot that does not match the sessions actually
+// running (a session briefly missing from the listing, say) closes one that is
+// running. A ForcedEnd also comes from the hook, when a new session starts in
+// the same pane or after /clear. Left alone such a row stays gone until the
+// session's own next hook event, which an idle session nobody touches never
+// fires, and meanwhile the PR watch skips it. So a row the ledger has as gone
+// through a ForcedEnd -- whichever of the two wrote it -- that is still open,
+// whose transcript lies under this config dir and which the roster lists is
+// revived (db.Revive): the trailing ForcedEnd events are deleted and
+// terminated_at is cleared, so the row is what it was before the ForcedEnd. A
+// row that ended through SessionEnd is not revived: a session that has just
+// ended can still be on the roster for a moment, and its own end is better
+// evidence than that. A done row is not revived either: the schema
+// cannot tell the two writers apart, the hook's /clear end marks the row done,
+// and a revived done row would be stopped by the stop step below while its
+// process is still there (see db.ForcedGone). An open sibling the roster still
+// lists is revived: the roster saying its process is there outweighs the
+// ForcedEnd. The rule for rows of other config dirs or with no transcript path
+// is the same as for closing: they are left alone.
 package reconcile
 
 import (
@@ -39,6 +62,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/knagiri/dotrc/src/claude-queue/internal/db"
@@ -90,11 +114,20 @@ func sessionIDs(agents []roster.Agent) []string {
 }
 
 // Result is what one sweep did: how many rows it closed, how many done-but-
-// running background sessions it stopped, and how many gone sessions with no
-// transcript it marked done.
+// running background sessions it stopped, which wrongly closed rows it revived,
+// and how many gone sessions with no transcript it marked done.
 type Result struct {
 	Closed  int
 	Stopped int
+	// Revived are the session ids revived (see the package doc), in
+	// session_id order.
+	Revived []string
+	// ReviveErrors are the failures of the revive step, one message each: the
+	// candidate query failing (nothing is revived then) or a single revive
+	// failing (the other rows are still tried). They do not fail the sweep: the
+	// closes and stops of the same sweep still stand, and the next sweep tries
+	// again.
+	ReviveErrors []string
 	// NoTranscript counts the gone sessions marked done because their
 	// transcript is missing (see doneWithoutTranscript).
 	NoTranscript int
@@ -107,27 +140,56 @@ type Result struct {
 	StopErrors []string
 }
 
+// RevivedShort returns the 8-char prefixes of Result.Revived.
+func (r Result) RevivedShort() []string {
+	out := make([]string, len(r.Revived))
+	for i, id := range r.Revived {
+		out[i] = shortID(id)
+	}
+	return out
+}
+
+// RevivedSummary returns "revived N session(s) the roster lists: <short ids>",
+// or "" when nothing was revived.
+func (r Result) RevivedSummary() string {
+	if len(r.Revived) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("revived %d session(s) the roster lists: %s", len(r.Revived), strings.Join(r.RevivedShort(), " "))
+}
+
+// shortID is the 8-char prefix of a session id.
+func shortID(id string) string {
+	if len(id) > 8 {
+		return id[:8]
+	}
+	return id
+}
+
 // Sweep marks done the gone sessions whose transcript is missing
-// (doneWithoutTranscript), matches the ledger against the live roster and
-// terminates every tracked session the roster does not list, returning what it
-// did. Both steps judge only the rows whose transcript lies under this config
-// dir (roster.TranscriptInConfigDir); a row recorded under another config dir,
-// or with no transcript path, is neither marked done nor closed here (see the
-// package doc).
+// (doneWithoutTranscript), matches the ledger against the live roster in both
+// directions -- terminating every tracked session the roster does not list,
+// and reviving every row gone through a ForcedEnd that the roster does list --
+// and returns what it did. All three judge only the rows whose transcript lies
+// under this config dir (roster.TranscriptInConfigDir); a row recorded under
+// another config dir, or with no transcript path, is neither marked done,
+// closed nor revived here (see the package doc).
 //
 // The transcript step comes first and reads no roster, so it runs when the
 // roster cannot be read or nothing is tracked. It judges only the sessions that
 // were already gone when the sweep started: one this sweep closes below is not
 // marked done in the same sweep. A close can be undone (the session's next hook
-// event makes it running again) and a done cannot, so a close that rests on the
-// roster is not promoted to done by the same sweep. Its failure is
-// Result.NoTranscriptErr, not an error.
+// event makes it running again, or the next sweep's revive does) and a done
+// cannot, so a close that rests on the roster is not promoted to done by the
+// same sweep. Its failure is Result.NoTranscriptErr, not an error.
 //
 // A roster that cannot be read is returned as an error, never as an empty
 // roster: "claude agents failed" is not evidence that anything died, and
 // treating it as one would terminate every tracked session at once. Nothing is
-// closed or stopped then, and the Result carries only what the transcript step
-// did. Callers skip the rest of the pass on error.
+// closed, stopped or revived then, and the Result carries only what the
+// transcript step did. Callers skip the rest of the pass on error. The roster
+// is read once, and closing, stopping and reviving are all decided against that
+// snapshot.
 //
 // It then stops every background session whose work is done while its process
 // is still running (db.DoneButRunning) -- what a cascade leaves behind when it
@@ -135,6 +197,15 @@ type Result struct {
 // row it does not list is either one just closed above, or one this roster
 // cannot rule on and so left open (a row of another config dir, which `claude
 // stop` from here cannot reach, or a row with no transcript path).
+//
+// Last, it revives the rows the ledger has as gone because of a ForcedEnd
+// (db.ForcedGone) whose transcript lies under this config dir and which the
+// roster lists (db.Revive). The candidates are read before the roster, like
+// the tracked rows, so a row this sweep closes is not among them -- and the
+// roster does not list it anyway. A row whose latest event is not a ForcedEnd
+// (it ended through SessionEnd), and a done row, is not revived. A failure here
+// (the candidate query or one revive) is recorded in Result.ReviveErrors and
+// does not stop the other steps or the other rows.
 func Sweep(conn *sql.DB) (Result, error) {
 	return sweep(conn, liveIDs, Stop)
 }
@@ -144,14 +215,23 @@ func Sweep(conn *sql.DB) (Result, error) {
 // stop ends in SessionEnd(reason=other), which the hook records as gone, so
 // hibernation uses it too without marking any work done.
 func Stop(sessionID string) error {
-	short := sessionID
-	if len(short) > 8 {
-		short = short[:8]
-	}
+	short := shortID(sessionID)
 	if out, err := exec.Command("claude", "stop", short).CombinedOutput(); err != nil {
 		return fmt.Errorf("claude stop %s: %w: %s", short, err, out)
 	}
 	return nil
+}
+
+// forcedInConfigDir returns the rows of forced whose transcript lies under this
+// config dir, in order.
+func forcedInConfigDir(forced []db.GoneSession) []db.GoneSession {
+	var out []db.GoneSession
+	for _, g := range forced {
+		if roster.TranscriptInConfigDir(g.TranscriptPath) {
+			out = append(out, g)
+		}
+	}
+	return out
 }
 
 // inConfigDir returns the ids of the rows this config dir's roster can rule
@@ -182,35 +262,63 @@ func sweep(conn *sql.DB, list func() ([]string, error), stop func(sessionID stri
 	if err != nil {
 		return res, err
 	}
+	// A failing candidate query stops the revive step only: close and stop do
+	// not depend on it. The candidates are narrowed to this config dir before
+	// deciding whether the roster is worth reading: an open ForcedEnd-gone row
+	// of another config dir, or with no transcript path, cannot be revived from
+	// here and stays in the ledger, so without the narrowing every sweep would
+	// read the roster for it.
+	forced, err := db.ForcedGone(conn)
+	if err != nil {
+		res.ReviveErrors = append(res.ReviveErrors, err.Error())
+		forced = nil
+	}
+	candidates := forcedInConfigDir(forced)
 	// Every DoneButRunning row has terminated_at IS NULL, so it is in tracked:
-	// with nothing tracked there is nothing to close and nothing to stop, and
+	// with nothing tracked and nothing to revive there is nothing to do, and
 	// reading the roster would only cost a subprocess (and a skip message
 	// where claude is not installed).
-	if len(tracked) > 0 {
-		live, err := list()
-		if err != nil {
+	if len(tracked) == 0 && len(candidates) == 0 {
+		return res, nil
+	}
+	live, err := list()
+	if err != nil {
+		return res, err
+	}
+	for _, id := range ToClose(inConfigDir(tracked), live) {
+		if err := db.TerminateSession(conn, id); err != nil {
 			return res, err
 		}
-		for _, id := range ToClose(inConfigDir(tracked), live) {
-			if err := db.TerminateSession(conn, id); err != nil {
-				return res, err
-			}
-			res.Closed++
-		}
+		res.Closed++
+	}
 
-		leftovers, err := db.DoneButRunning(conn)
-		if err != nil {
-			return res, err
+	leftovers, err := db.DoneButRunning(conn)
+	if err != nil {
+		return res, err
+	}
+	for _, id := range leftovers {
+		if !slices.Contains(live, id) {
+			continue
 		}
-		for _, id := range leftovers {
-			if !slices.Contains(live, id) {
-				continue
-			}
-			if err := stop(id); err != nil {
-				res.StopErrors = append(res.StopErrors, err.Error())
-				continue
-			}
-			res.Stopped++
+		if err := stop(id); err != nil {
+			res.StopErrors = append(res.StopErrors, err.Error())
+			continue
+		}
+		res.Stopped++
+	}
+
+	// A row closed above is not on the roster, so it is not revived here.
+	for _, g := range candidates {
+		if !slices.Contains(live, g.SessionID) {
+			continue
+		}
+		ok, err := db.Revive(conn, g.SessionID)
+		if err != nil {
+			res.ReviveErrors = append(res.ReviveErrors, err.Error())
+			continue
+		}
+		if ok {
+			res.Revived = append(res.Revived, g.SessionID)
 		}
 	}
 
@@ -307,11 +415,17 @@ func Run(args []string) {
 		fmt.Fprintf(os.Stderr, "reconcile: done %d session(s) with no transcript\n", res.NoTranscript)
 	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "reconcile: close/stop skipped:", err)
+		fmt.Fprintln(os.Stderr, "reconcile: close/stop/revive skipped:", err)
 		return
 	}
 	for _, e := range res.StopErrors {
 		fmt.Fprintln(os.Stderr, "reconcile: stop failed:", e)
+	}
+	for _, e := range res.ReviveErrors {
+		fmt.Fprintln(os.Stderr, "reconcile: revive failed:", e)
+	}
+	if s := res.RevivedSummary(); s != "" {
+		fmt.Fprintln(os.Stderr, "reconcile:", s)
 	}
 	fmt.Fprintf(os.Stderr, "reconcile: closed %d session(s) missing from the roster, stopped %d done background session(s)\n", res.Closed, res.Stopped)
 }
