@@ -125,11 +125,12 @@ func RealDeps(hd hibernate.Deps, runningDelegates func() (map[string]int, error)
 // candidate, not resumed.
 //
 // The stop conditions are the same for a gone-but-listed session as for a
-// running one. Both ways the ledger writes gone leave an event whose state is
+// running one. Every way the ledger writes gone leaves an event whose state is
 // "ended" as the latest one: reconcile's db.TerminateSession inserts a
-// ForcedEnd event, and the SessionEnd hook records its own event (hook's
-// upsertSession clears terminated_at on every event, and Dispatch sets it
-// again for SessionEnd). So the latest event of such a session is normally
+// ForcedEnd event, the hook's forcedEndSiblings does the same for a sibling
+// when a new session starts in the same pane, and the SessionEnd hook records
+// its own event (hook's upsertSession clears terminated_at on every event, and
+// Dispatch sets it again for SessionEnd). So the latest event of such a session is normally
 // "ended", not idle_done: it is skipped as not idle and not resumed (which
 // would fork it). Only the session's own later hook event other than
 // SessionEnd, such as idle_done, brings the ledger back from gone, and then it
