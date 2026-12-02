@@ -104,6 +104,17 @@ func RealDeps(hd hibernate.Deps, runningDelegates func() (map[string]int, error)
 //   - its window is on screen in an attached client: the person is there, and
 //     the PR will still say the same thing when they leave.
 //
+// Whether the session is running is read from the `claude agents` listing
+// (Hibernate.List), not from p.Gone. The ledger's gone is not evidence that no
+// process is left: a running session can be recorded as gone, and resuming a
+// session that is still running makes claude fork it into a new session id
+// that the delivery never reaches, so the PR watch would deliver again and
+// fork again. So a watch whose session is listed is stopped first even when
+// the ledger has it as gone, and when the listing cannot be read nothing is
+// launched. Only a session the listing lacks is resumed directly; for one
+// that is listed, the listing's kind decides between a tmux window and
+// `claude --bg`.
+//
 // The transcript must also be under the config dir the launched claude reads
 // (a resume elsewhere opens an empty session under the same id). The cwd and
 // the transcript are checked before anything is stopped, because a resume
@@ -143,10 +154,18 @@ func Deliver(p db.PRWatch, msg string, deps Deps) error {
 		return &hibernate.SkipError{Reason: fmt.Sprintf("cannot resume: working directory %q no longer exists", p.Cwd)}
 	}
 
+	agents, err := deps.Hibernate.List()
+	if err != nil {
+		return &hibernate.SkipError{Reason: fmt.Sprintf("cannot read the listing: %v", err)}
+	}
+	// A watch whose session the ledger has as running goes through the stop
+	// even when the listing lacks it (candidate skips it then), and so does one
+	// the ledger has as gone but the listing still has.
+	running := !p.Gone || listed(agents, p.SessionID)
 	background := p.Kind == db.KindBackground
 	var c hibernate.Candidate
-	if !p.Gone {
-		c, err = candidate(p, deps.Hibernate)
+	if running {
+		c, err = candidate(p, agents, deps.Hibernate)
 		if err != nil {
 			return err
 		}
@@ -155,7 +174,7 @@ func Deliver(p db.PRWatch, msg string, deps Deps) error {
 	if err := hostUp(p, background, deps); err != nil {
 		return err
 	}
-	if !p.Gone {
+	if running {
 		if err := hibernate.Hibernate(c, deps.Hibernate); err != nil {
 			if hibernate.IsSkip(err) {
 				return err
@@ -208,14 +227,20 @@ func hostUp(p db.PRWatch, background bool, deps Deps) error {
 	return nil
 }
 
-// candidate is the hibernate.Candidate that stops the running session p: its
-// process from the `claude agents` listing, and its latest idle_done event,
-// which hibernation re-checks before it stops anything.
-func candidate(p db.PRWatch, hd hibernate.Deps) (hibernate.Candidate, error) {
-	agents, err := hd.List()
-	if err != nil {
-		return hibernate.Candidate{}, &hibernate.SkipError{Reason: fmt.Sprintf("cannot read the listing: %v", err)}
+// listed reports whether the `claude agents` listing has sessionID.
+func listed(agents []roster.Agent, sessionID string) bool {
+	for _, a := range agents {
+		if a.SessionID == sessionID {
+			return true
+		}
 	}
+	return false
+}
+
+// candidate is the hibernate.Candidate that stops the running session p: its
+// process from agents (the `claude agents` listing), and its latest idle_done event,
+// which hibernation re-checks before it stops anything.
+func candidate(p db.PRWatch, agents []roster.Agent, hd hibernate.Deps) (hibernate.Candidate, error) {
 	var found []roster.Agent
 	for _, a := range agents {
 		if a.SessionID == p.SessionID {

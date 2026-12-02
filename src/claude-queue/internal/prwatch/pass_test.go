@@ -29,6 +29,7 @@ type world struct {
 	activity Activity
 	pollErr  error
 	agents   []roster.Agent
+	listErr  error // the listing cannot be read
 	latest   string
 	visible  bool
 	children int
@@ -75,7 +76,7 @@ func (w *world) deps() Deps {
 				w.stopped = append(w.stopped, id)
 				return nil
 			},
-			List: func() ([]roster.Agent, error) { return w.agents, nil },
+			List: func() ([]roster.Agent, error) { return w.agents, w.listErr },
 			LatestEvent: func(string) (string, int64, bool, error) {
 				return w.latest, now.Unix() - 600, w.latest != "", nil
 			},
@@ -373,6 +374,89 @@ func TestDeliver_MissingCwdSkipped(t *testing.T) {
 	}
 	if len(w.ended)+len(w.ran) != 0 {
 		t.Errorf("stopped a session it cannot resume: ended %v, ran %q", w.ended, w.ran)
+	}
+}
+
+// The ledger's gone is not taken as proof that no process is left: a session
+// recorded as gone but still listed is stopped before it is resumed, because
+// resuming a running session makes claude fork it into a new session id. The
+// listing's kind, not the ledger's, picks how it is resumed.
+func TestDeliver_GoneButListedStoppedThenResumed(t *testing.T) {
+	for _, kind := range []string{roster.KindInteractive, roster.KindBackground} {
+		w := &world{latest: "idle_done", agents: []roster.Agent{{SessionID: sid, PID: stray, Kind: kind, Status: roster.StatusIdle}}}
+		var order []string
+		d := w.deps()
+		end, stop, run := d.Hibernate.End, d.Hibernate.Stop, d.Run
+		d.Hibernate.End = func(pid int, a string) error { order = append(order, "stop"); return end(pid, a) }
+		d.Hibernate.Stop = func(id string) error { order = append(order, "stop"); return stop(id) }
+		d.Run = func(a, e []string, dir string) error { order = append(order, "run"); return run(a, e, dir) }
+		p := pin(t)
+		p.Kind = db.KindInteractive
+		if kind == roster.KindInteractive {
+			p.Kind = db.KindBackground
+		}
+		if err := Deliver(p, "m", d); err != nil {
+			t.Fatalf("%s: %v", kind, err)
+		}
+		if !slices.Equal(order, []string{"stop", "run"}) {
+			t.Errorf("%s: order = %v, the resume must come after the stop", kind, order)
+		}
+		bg := len(w.ran) == 1 && slices.Equal(w.ran[0], []string{"claude", "--bg", "--resume", sid, "m"})
+		if bg != (kind == roster.KindBackground) {
+			t.Errorf("%s: resumed by the ledger's kind, not the listing's: %q", kind, w.ran)
+		}
+	}
+}
+
+// When the stop of a gone-but-listed session is refused (here: it is in a
+// turn, or its window is on screen), nothing is resumed.
+func TestDeliver_GoneButListedStopRefusedNotResumed(t *testing.T) {
+	agents := []roster.Agent{{SessionID: sid, PID: stray, Kind: roster.KindInteractive, Status: roster.StatusIdle}}
+	for name, w := range map[string]*world{
+		"not idle":  {latest: "working", agents: agents},
+		"on screen": {latest: "idle_done", visible: true, agents: agents},
+	} {
+		err := Deliver(pin(t), "m", w.deps())
+		if !hibernate.IsSkip(err) {
+			t.Errorf("%s: err = %v, want a skip", name, err)
+		}
+		if n := len(w.ran) + len(w.ended) + len(w.stopped); n != 0 {
+			t.Errorf("%s: acted anyway: ran %q ended %v stopped %v", name, w.ran, w.ended, w.stopped)
+		}
+	}
+}
+
+// A gone session whose listing cannot be read may still be running, so it is
+// not resumed (that would fork it) and nothing is launched.
+func TestDeliver_GoneListingUnreadableSkipped(t *testing.T) {
+	for _, kind := range []string{db.KindInteractive, db.KindBackground} {
+		w := &world{listErr: errors.New("claude agents: boom")}
+		p := pin(t)
+		p.Kind = kind
+		err := Deliver(p, "m", w.deps())
+		if !hibernate.IsSkip(err) || !strings.Contains(err.Error(), "listing") {
+			t.Errorf("%s: err = %v", kind, err)
+		}
+		if n := len(w.ran) + len(w.ended) + len(w.stopped); n != 0 {
+			t.Errorf("%s: acted anyway: ran %q ended %v stopped %v", kind, w.ran, w.ended, w.stopped)
+		}
+	}
+}
+
+// A gone session the listing lacks is resumed directly, with nothing stopped,
+// even while other sessions are listed.
+func TestDeliver_GoneUnlistedResumedDirectly(t *testing.T) {
+	w := &world{latest: "idle_done", agents: []roster.Agent{{SessionID: "otheraaa-3333", PID: stray, Kind: roster.KindBackground, Status: roster.StatusIdle}}}
+	p := pin(t)
+	p.Kind = db.KindBackground
+	if err := Deliver(p, "m", w.deps()); err != nil {
+		t.Fatal(err)
+	}
+	if len(w.ended)+len(w.stopped)+len(w.killed) != 0 {
+		t.Errorf("stopped something: ended %v stopped %v killed %v", w.ended, w.stopped, w.killed)
+	}
+	if want := []string{"claude", "--bg", "--resume", sid, "m"}; len(w.ran) != 1 || !slices.Equal(w.ran[0], want) {
+		t.Errorf("ran %q", w.ran)
 	}
 }
 
