@@ -153,7 +153,9 @@ done の session には pin もメモも書けない（一覧に出ないので�
 台帳は session ごとに、作業（`done_at`。NULL が open）とプロセス（`terminated_at`。NULL が
 running、非 NULL が gone）を別々に持つ。picker の既定一覧は open な session で、gone は 💤
 （`[~]`）・summary `gone (was <直前の state>)` で並ぶ。選べば上の到達手段で resume する。
-done は一覧に出ない。
+done は一覧に出ない。transcript がどこにも無い gone（transcript を書く前に終わった session。
+hook は `SessionEnd` だけでも行を作る）は、switch も attach も resume もできないので一覧に
+出さない。ただし一覧に残る委譲先の祖先としては出る。
 
 一覧は state で段を分けず、最後のアクティビティ（`ended` 以外の最新 event の時刻）の新しい順に
 並ぶ。休眠や再起動の `SessionEnd` はこの時刻を動かさないので、休眠した session は止まる前の
@@ -201,6 +203,14 @@ gone の session は `tmux_pane` を運ばない（view が NULL にする）。
 単位のカウンタで新しい server は `%0` から振り直すので、再起動後は無関係な live pane に衝突する。
 transcript / cwd の実在は選んだ時点で確かめ、欠けていれば理由を出す（後述の到達手段 5）。
 
+`sessions.transcript_path` は最新の hook 入力の値で、実ファイルとずれることがある。repo root で
+始めた session を subdirectory から `claude --resume` すると、Claude Code は subdirectory 側の
+project dir の path を報告するが、ファイルは元の project dir に残る。picker は DB を書き換えず、
+読み出し側で解決する。記録された path が実在すればそれを使い、無ければ
+`<config dir>/projects/*/<session id>.jsonl` を探して 1 件だけ見つかればそれを使う（0 件・複数件
+なら記録された path のまま）。config dir は `$CLAUDE_CONFIG_DIR`、無ければ `~/.claude`。
+ai-title・到達手段の判定・window 名はすべてこの解決結果から取る。
+
 ### picker の到達手段
 
 選択された session への到達手段を次の順で決める。
@@ -240,7 +250,11 @@ transcript / cwd の実在は選んだ時点で確かめ、欠けていれば理
 5. **resume は transcript と cwd が実在するときだけ行う**。存在しない uuid を `--resume` に
    渡してもエラーにならず、その id で空の新規 session が立ってしまう。短命 session は jsonl を
    書かないので `transcript_path` があってもファイルが無いことがあり、reap 済み worktree の
-   session は cwd 側が消えている。どちらが欠けたかを stderr に出して終わる
+   session は cwd 側が消えている。どちらが欠けたかを出して終わる
+
+どの手段も取れないとき（上の 5 や、done の session を選んだとき）は、理由を stderr に加えて
+`tmux display-message` でも 5 秒出す。popup は picker の終了とともに閉じ、stderr はそれと一緒に
+消えるため。
 
 session 名 = `<main-repo-basename>_<name>`（正準規約。`claude-worktree --tmux` と共有する）。
 popup を開いた時点の current session には作らない。
@@ -438,7 +452,7 @@ bind-key C-l run-shell "claude-queue nav forward --client '#{client_name}' --pan
 |---|---|
 | status-right が更新されない | `~/.claude/session-queue.db` 存在確認、`claude-queue status` 単体起動 |
 | hook が動かない | `CLAUDE_QUEUE_DEBUG=1` で `~/.claude/session-queue.log` 確認 |
-| picker から jump できない | picker が理由を stderr に出す（resume できない場合は transcript / cwd のどちらが欠けているかまで出る）。`tmux_pane` 列は NULL でも stale でも picker が再解決を試みるので、DB を見るだけでは jump 不能と断定できない。`claude agents --json` の生存扱いと `tmux list-panes -a` のプロセス実在を合わせて見る |
+| picker から jump できない | picker が理由を stderr と tmux の message 行に出す（resume できない場合は transcript / cwd のどちらが欠けているかまで出る）。`tmux_pane` 列は NULL でも stale でも picker が再解決を試みるので、DB を見るだけでは jump 不能と断定できない。`claude agents --json` の生存扱いと `tmux list-panes -a` のプロセス実在を合わせて見る |
 | DB が壊れた | `claude-queue reset` |
 
 ## Manual verification checklist
