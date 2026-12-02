@@ -1,6 +1,7 @@
 package prwatch
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -23,7 +24,9 @@ type Deps struct {
 	Poll func(pr, dir string) (Activity, error)
 	// Hibernate is how a running session is stopped before it is resumed:
 	// the hibernation stop, with all of its re-checks (still idle, still the
-	// same idle_done event, its window not on screen).
+	// same idle_done event, its window not on screen). Its List (the
+	// `claude agents` listing) is also what Deliver reads, whatever the ledger
+	// says, to tell whether a session is alive.
 	Hibernate hibernate.Deps
 	// RunningDelegates maps a session to its delegates still running with
 	// open work (db.RunningDelegateCounts).
@@ -117,15 +120,24 @@ func RealDeps(hd hibernate.Deps, runningDelegates func() (map[string]int, error)
 // as gone, and when the listing cannot be read nothing is launched. Only a
 // session the ledger has as gone and the listing lacks is resumed directly;
 // for one that is listed, the listing's kind decides between a tmux window and
-// `claude --bg`. A session the ledger has as running but the listing does not
-// have exactly once is skipped by candidate, not resumed.
+// `claude --bg`. A session that takes the running path (the ledger has it as
+// running, or the listing has it) but is not listed exactly once is skipped by
+// candidate, not resumed.
 //
 // The stop conditions are the same for a gone-but-listed session as for a
-// running one. The ledger writes gone by inserting an ended event (and
-// SessionEnd), so the latest event of such a session is normally "ended", not
-// idle_done: it is skipped as not idle and not resumed (which would fork it)
-// until a later hook event, such as idle_done, brings the ledger back from gone
-// and it goes through the ordinary running path.
+// running one. Both ways the ledger writes gone leave an event whose state is
+// "ended" as the latest one: reconcile's db.TerminateSession inserts a
+// ForcedEnd event, and the SessionEnd hook records its own event (hook's
+// upsertSession clears terminated_at on every event, and Dispatch sets it
+// again for SessionEnd). So the latest event of such a session is normally
+// "ended", not idle_done: it is skipped as not idle and not resumed (which
+// would fork it). Only the session's own later hook event other than
+// SessionEnd, such as idle_done, brings the ledger back from gone, and then it
+// goes through the ordinary running path. Nobody else writes that event, so an
+// idle session that nobody touches can stay undelivered. The skip is not
+// counted as a failure, so it never reaches MaxFailures, and nothing but the
+// pr-watch "skipped" log line shows it. The skip reason says the ledger has the
+// session as gone while the listing has it, because that line is the only clue.
 //
 // The transcript must also be under the config dir the launched claude reads
 // (a resume elsewhere opens an empty session under the same id). The cwd and
@@ -191,17 +203,17 @@ func Deliver(p db.PRWatch, msg string, deps Deps) error {
 	if running {
 		c, err = candidate(p, agents, deps.Hibernate)
 		if err != nil {
-			return err
+			return goneListed(p, err)
 		}
 		background = c.Kind == roster.KindBackground
 	}
 	if err := hostUp(p, background, deps); err != nil {
-		return err
+		return goneListed(p, err)
 	}
 	if running {
 		if err := hibernate.Hibernate(c, deps.Hibernate); err != nil {
 			if hibernate.IsSkip(err) {
-				return err
+				return goneListed(p, err)
 			}
 			return fmt.Errorf("stop before resume: %w", err)
 		}
@@ -230,6 +242,17 @@ func Deliver(p db.PRWatch, msg string, deps Deps) error {
 	launch := []string{"claude", "--resume", p.SessionID, msg}
 	tmux := append([]string{"tmux"}, multiplexer.DetachedOpenArgs(name, deps.WindowName(p.TranscriptPath, p.SessionID), p.Cwd, launch)...)
 	return deps.Run(tmux, os.Environ(), p.Cwd)
+}
+
+// goneListed prefixes a skip of a session the ledger has as gone but the
+// listing has with that disagreement. Any other error, and any skip of a
+// session the ledger has as running, comes back as it is.
+func goneListed(p db.PRWatch, err error) error {
+	var s *hibernate.SkipError
+	if !p.Gone || !errors.As(err, &s) {
+		return err
+	}
+	return &hibernate.SkipError{Reason: "the ledger has it as gone but the `claude agents` listing has it: " + s.Reason}
 }
 
 // hostUp returns a SkipError unless what the launch goes into -- the tmux

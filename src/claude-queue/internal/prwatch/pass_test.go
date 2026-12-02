@@ -381,7 +381,9 @@ func TestDeliver_MissingCwdSkipped(t *testing.T) {
 // The ledger's gone is not taken as proof that no process is left: a session
 // recorded as gone but still listed is stopped before it is resumed, because
 // resuming a running session makes claude fork it into a new session id. The
-// listing's kind, not the ledger's, picks how it is resumed.
+// listing's kind, not the ledger's, picks how it is resumed. The ledger's gone
+// row normally has "ended" as its latest event, so idle_done is put here only
+// to take the stop path.
 func TestDeliver_GoneButListedStoppedThenResumed(t *testing.T) {
 	for _, kind := range []string{roster.KindInteractive, roster.KindBackground} {
 		w := &world{latest: "idle_done", agents: []roster.Agent{{SessionID: sid, PID: stray, Kind: kind, Status: roster.StatusIdle}}}
@@ -409,30 +411,37 @@ func TestDeliver_GoneButListedStoppedThenResumed(t *testing.T) {
 	}
 }
 
-// When the stop of a gone-but-listed session is refused (here: it is in a
-// turn, or its window is on screen), nothing is resumed.
+// When the stop of a gone-but-listed session is refused (here: its latest
+// event is ended, which is what the ledger leaves a gone session with; it is
+// in a turn; or its window is on screen), nothing is resumed, and the skip
+// says that the ledger has it as gone while the listing has it.
 func TestDeliver_GoneButListedStopRefusedNotResumed(t *testing.T) {
-	agents := []roster.Agent{{SessionID: sid, PID: stray, Kind: roster.KindInteractive, Status: roster.StatusIdle}}
-	for name, w := range map[string]*world{
-		"not idle":  {latest: "working", agents: agents},
-		"on screen": {latest: "idle_done", visible: true, agents: agents},
-		// The ledger writes gone with an ended event, so this is the usual
-		// state of a gone session that is still listed.
-		"ended": {latest: "ended", agents: agents},
-	} {
-		err := Deliver(pin(t), "m", w.deps())
-		if !hibernate.IsSkip(err) {
-			t.Errorf("%s: err = %v, want a skip", name, err)
+	const want = "the ledger has it as gone but the `claude agents` listing has it"
+	for _, kind := range []string{roster.KindInteractive, roster.KindBackground} {
+		agents := []roster.Agent{{SessionID: sid, PID: stray, Kind: kind, Status: roster.StatusIdle}}
+		cases := map[string]*world{
+			"not idle": {latest: "working", agents: agents},
+			"ended":    {latest: "ended", agents: agents},
 		}
-		if n := len(w.ran) + len(w.ended) + len(w.stopped) + len(w.killed); n != 0 {
-			t.Errorf("%s: acted anyway: ran %q ended %v stopped %v", name, w.ran, w.ended, w.stopped)
+		if kind == roster.KindInteractive {
+			// A window on screen is only a thing for an interactive session.
+			cases["on screen"] = &world{latest: "idle_done", visible: true, agents: agents}
+		}
+		for name, w := range cases {
+			err := Deliver(pin(t), "m", w.deps())
+			if !hibernate.IsSkip(err) || !strings.Contains(err.Error(), want) {
+				t.Errorf("%s/%s: err = %v, want a skip saying %q", kind, name, err, want)
+			}
+			if n := len(w.ran) + len(w.ended) + len(w.stopped) + len(w.killed); n != 0 {
+				t.Errorf("%s/%s: acted anyway: ran %q ended %v stopped %v", kind, name, w.ran, w.ended, w.stopped)
+			}
 		}
 	}
 }
 
-// A session whose listing cannot be read may still be running, so it is not
-// resumed (that would fork it) and nothing is launched, whichever the ledger
-// says.
+// When the `claude agents` listing cannot be read, the session may still be
+// running, so it is not resumed (that would fork it) and nothing is launched,
+// whichever the ledger says.
 func TestDeliver_ListingUnreadableSkipped(t *testing.T) {
 	for _, gone := range []bool{true, false} {
 		for _, kind := range []string{db.KindInteractive, db.KindBackground} {
@@ -451,9 +460,10 @@ func TestDeliver_ListingUnreadableSkipped(t *testing.T) {
 	}
 }
 
-// A session the ledger has as running but the listing does not have exactly
-// once is not resumed: it cannot be told apart from a live one.
-func TestDeliver_RunningNotListedOnceSkipped(t *testing.T) {
+// A session that takes the running path (the ledger has it as running, or the
+// listing has it) but is not listed exactly once is not resumed: it cannot be
+// told apart from a live one.
+func TestDeliver_RunningPathNotListedOnceSkipped(t *testing.T) {
 	other := roster.Agent{SessionID: "otheraaa-3333", PID: stray, Kind: roster.KindBackground, Status: roster.StatusIdle}
 	mine := roster.Agent{SessionID: sid, PID: stray, Kind: roster.KindBackground, Status: roster.StatusIdle}
 	for name, c := range map[string]struct {
@@ -1067,6 +1077,67 @@ func TestDeliver_TmuxServerGoneAfterStop(t *testing.T) {
 	}
 	if !slices.Equal(w.killed, []string{"%7"}) || len(w.ran) != 0 {
 		t.Errorf("killed %v ran %q", w.killed, w.ran)
+	}
+}
+
+// The same as above for a session the ledger has as gone and the listing has
+// as interactive: it is stopped, and then the tmux server is gone, so nothing
+// is launched.
+func TestDeliver_GoneButListedTmuxServerGoneAfterStop(t *testing.T) {
+	w := &world{latest: "idle_done", agents: []roster.Agent{{SessionID: sid, PID: stray, Kind: roster.KindInteractive, Status: roster.StatusIdle}}}
+	d := w.deps()
+	d.TmuxServerRunning = func() bool { return len(w.killed) == 0 }
+	err := Deliver(pin(t), "m", d)
+	if !hibernate.IsSkip(err) || !strings.Contains(err.Error(), "stopped, but not resumed") {
+		t.Fatalf("err = %v", err)
+	}
+	if !slices.Equal(w.killed, []string{"%7"}) || len(w.ran) != 0 {
+		t.Errorf("killed %v ran %q", w.killed, w.ran)
+	}
+}
+
+// Through Pass: a session the ledger has as gone and the listing has, whose
+// latest event is ended, is skipped (not failed, not recorded as delivered,
+// no failure counted) however many ticks pass; once its own hook event puts
+// idle_done back it is stopped and delivered once.
+func TestPass_GoneButListedSkippedUntilIdle(t *testing.T) {
+	conn := ledger(t, sid)
+	// The ledger's usual gone row: its latest event is ended.
+	if _, err := conn.Exec("INSERT INTO events(session_id, event_type, state) VALUES (?, 'ForcedEnd', 'ended')", sid); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetPRSeen(conn, sid, pr, now.Unix()-600); err != nil {
+		t.Fatal(err)
+	}
+	w := &world{activity: news, latest: "ended", agents: []roster.Agent{{SessionID: sid, PID: stray, Kind: roster.KindInteractive, Status: roster.StatusIdle}}}
+	var out bytes.Buffer
+	clock := now
+	for range 3 {
+		if got := Pass(conn, clock, DefaultDebounce, w.deps(), &out); len(got) != 0 {
+			t.Fatalf("delivered to a session that is not idle: %v\n%s", got, &out)
+		}
+		clock = clock.Add(3 * time.Minute)
+	}
+	if n := len(w.ran) + len(w.ended) + len(w.stopped) + len(w.killed); n != 0 {
+		t.Fatalf("acted anyway: ran %q ended %v stopped %v killed %v", w.ran, w.ended, w.stopped, w.killed)
+	}
+	if at, upTo := deliveredState(t, conn, sid); at.Valid || upTo.Valid {
+		t.Errorf("a record of a delivery that never happened: at=%v upTo=%v", at, upTo)
+	}
+	s := out.String()
+	if !strings.Contains(s, "pr-watch: skipped pinnedaa") || !strings.Contains(s, "the ledger has it as gone") || strings.Contains(s, "failed pinnedaa") {
+		t.Errorf("skip not reported as a skip:\n%s", s)
+	}
+	if failures, _, _ := failState(t, conn, sid); failures.Int64 != 0 {
+		t.Errorf("failures = %v, a skip must not count", failures)
+	}
+
+	w.latest = "idle_done"
+	if got := Pass(conn, clock, DefaultDebounce, w.deps(), &out); !got[sid] {
+		t.Fatalf("not delivered once idle: %v\n%s", got, &out)
+	}
+	if !slices.Equal(w.ended, []int{stray}) || len(w.ran) != 1 {
+		t.Errorf("ended %v ran %q, want one stop and one launch", w.ended, w.ran)
 	}
 }
 
