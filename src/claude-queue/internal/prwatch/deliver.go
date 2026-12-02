@@ -138,8 +138,9 @@ func RealDeps(hd hibernate.Deps, runningDelegates func() (map[string]int, error)
 // a row the listing has (and that is open, whose transcript is under the
 // reconcile config dir, and which has an event other than ForcedEnd); either
 // way it then goes through the ordinary running path on that pass or a later
-// one. A row gone through SessionEnd waits for the session's own hook event. The skip is not counted as a failure, so it never reaches
-// MaxFailures, and nothing but the pr-watch "skipped" log line shows it. The
+// one. A row gone through SessionEnd waits for the session's own hook event.
+// The skip is not counted as a failure, so it never reaches MaxFailures, and
+// nothing but the pr-watch "skipped" log line shows it. The
 // skip reason says the ledger has the session as gone while the listing has
 // it, because that line is the only clue.
 //

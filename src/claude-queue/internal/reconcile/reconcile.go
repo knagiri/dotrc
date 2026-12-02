@@ -41,11 +41,11 @@
 // fires, and meanwhile the PR watch skips it. So a row the ledger has as gone
 // through a ForcedEnd -- whichever of the two wrote it -- that is still open,
 // whose transcript lies under this config dir and which the roster lists is
-// revived (db.Revive): the
-// trailing ForcedEnd events are deleted and terminated_at is cleared, so the
-// row is what it was before the ForcedEnd. A row that ended through SessionEnd is not revived: a session that
-// has just ended can still be on the roster for a moment, and its own end is
-// better evidence than that. A done row is not revived either: the schema
+// revived (db.Revive): the trailing ForcedEnd events are deleted and
+// terminated_at is cleared, so the row is what it was before the ForcedEnd. A
+// row that ended through SessionEnd is not revived: a session that has just
+// ended can still be on the roster for a moment, and its own end is better
+// evidence than that. A done row is not revived either: the schema
 // cannot tell the two writers apart, the hook's /clear end marks the row done,
 // and a revived done row would be stopped by the stop step below while its
 // process is still there (see db.ForcedGone). An open sibling the roster still
@@ -179,16 +179,17 @@ func shortID(id string) string {
 // roster cannot be read or nothing is tracked. It judges only the sessions that
 // were already gone when the sweep started: one this sweep closes below is not
 // marked done in the same sweep. A close can be undone (the session's next hook
-// event makes it running again, or the next sweep's revive does) and a done cannot, so a close that rests on the
-// roster is not promoted to done by the same sweep. Its failure is
-// Result.NoTranscriptErr, not an error.
+// event makes it running again, or the next sweep's revive does) and a done
+// cannot, so a close that rests on the roster is not promoted to done by the
+// same sweep. Its failure is Result.NoTranscriptErr, not an error.
 //
 // A roster that cannot be read is returned as an error, never as an empty
 // roster: "claude agents failed" is not evidence that anything died, and
 // treating it as one would terminate every tracked session at once. Nothing is
-// closed, stopped or revived then, and the Result carries only what the transcript step
-// did. Callers skip the rest of the pass on error. The roster is read once,
-// and closing, stopping and reviving are all decided against that snapshot.
+// closed, stopped or revived then, and the Result carries only what the
+// transcript step did. Callers skip the rest of the pass on error. The roster
+// is read once, and closing, stopping and reviving are all decided against that
+// snapshot.
 //
 // It then stops every background session whose work is done while its process
 // is still running (db.DoneButRunning) -- what a cascade leaves behind when it
@@ -202,9 +203,9 @@ func shortID(id string) string {
 // roster lists (db.Revive). The candidates are read before the roster, like
 // the tracked rows, so a row this sweep closes is not among them -- and the
 // roster does not list it anyway. A row whose latest event is not a ForcedEnd
-// (it ended through SessionEnd), and a done row, is not revived. A failure here (the candidate query
-// or one revive) is recorded in Result.ReviveErrors and does not stop the
-// other steps or the other rows.
+// (it ended through SessionEnd), and a done row, is not revived. A failure here
+// (the candidate query or one revive) is recorded in Result.ReviveErrors and
+// does not stop the other steps or the other rows.
 func Sweep(conn *sql.DB) (Result, error) {
 	return sweep(conn, liveIDs, Stop)
 }
@@ -262,9 +263,11 @@ func sweep(conn *sql.DB, list func() ([]string, error), stop func(sessionID stri
 		return res, err
 	}
 	// A failing candidate query stops the revive step only: close and stop do
-	// not depend on it. Done rows stay ForcedEnd-gone for good, so the
-	// candidates are narrowed to this config dir before deciding whether the
-	// roster is worth reading.
+	// not depend on it. The candidates are narrowed to this config dir before
+	// deciding whether the roster is worth reading: an open ForcedEnd-gone row
+	// of another config dir, or with no transcript path, cannot be revived from
+	// here and stays in the ledger, so without the narrowing every sweep would
+	// read the roster for it.
 	forced, err := db.ForcedGone(conn)
 	if err != nil {
 		res.ReviveErrors = append(res.ReviveErrors, err.Error())

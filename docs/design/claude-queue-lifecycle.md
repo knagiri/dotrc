@@ -131,7 +131,7 @@ hook が再び届いた時点で記録される。
   session が一覧にまだ残っている瞬間を、生きていると取り違えないため
 - `done_at` が NULL（`open`）。`ForcedEnd` の書き手は schema で区別できず、`/clear` の sibling は `done` も付ける。`done` の行を
   戻すと「`done` なのに running」になり、reconcile の stop（`DoneButRunning`）がまだ居るプロセスを `claude stop` しうる。
-  `done` の行は一覧にも出ないので、戻して得るものも無い
+  `done` の行は queue の一覧（picker）にも出ないので、戻して得るものも無い
 - transcript が reconcile を走らせた環境の config dir 配下にある（close と同じ判定。別の config dir の行・path の無い行は触らない）
 - 一覧に session id が載っている
 
