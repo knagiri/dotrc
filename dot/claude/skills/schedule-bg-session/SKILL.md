@@ -36,7 +36,7 @@ prompt は先頭が `-` でなく 100000 bytes 以下であること（claude �
 （二重起動になりうる）。3 は systemd-run 自体の失敗。
 
 transient unit は再起動で消え、linger が無効なら logout でも消える。仕込む時刻まで居続けるかは
-`loginctl show-user $USER -p Linger --value` で確かめる。
+`loginctl show-user "$(id -un)" -p Linger --value` で確かめる。
 
 **systemd-run を直接組み立てない。** `claude --bg` は bg daemon が止まっていると自分で起動し、
 その daemon は unit の cgroup に入る。`claude --bg` が即座に戻ると、既定の
