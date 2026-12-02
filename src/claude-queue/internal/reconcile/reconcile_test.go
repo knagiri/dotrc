@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/knagiri/dotrc/src/claude-queue/internal/db"
@@ -158,6 +159,7 @@ func TestSweep_StopsDoneButRunningBackground(t *testing.T) {
 		func() ([]string, error) {
 			return []string{"done-run-0000", "open-run-0000", "done-ia-00000"}, nil
 		},
+		everyDir,
 		func(id string) error { stopped = append(stopped, id); return nil },
 	)
 	if err != nil {
@@ -182,7 +184,7 @@ func TestSweep_DoesNotStopOpenSession(t *testing.T) {
 	stop := func(string) error { called = true; return nil }
 	if _, err := sweep(conn, func() ([]string, error) {
 		return []string{"done-run-0000", "open-run-0000", "done-ia-00000"}, nil
-	}, stop); err != nil {
+	}, everyDir, stop); err != nil {
 		t.Fatal(err)
 	}
 	if called {
@@ -190,7 +192,7 @@ func TestSweep_DoesNotStopOpenSession(t *testing.T) {
 	}
 
 	conn = sweepFixture(t)
-	res, err := sweep(conn, func() ([]string, error) { return nil, errors.New("roster down") }, stop)
+	res, err := sweep(conn, func() ([]string, error) { return nil, errors.New("roster down") }, everyDir, stop)
 	if err == nil {
 		t.Error("a sweep on an unreadable roster did not report an error")
 	}
@@ -213,6 +215,7 @@ func TestSweep_StopFailureIsReported(t *testing.T) {
 		func() ([]string, error) {
 			return []string{"done-run-0000", "open-run-0000", "done-ia-00000"}, nil
 		},
+		everyDir,
 		func(string) error { return errors.New("boom") },
 	)
 	if err != nil {
@@ -233,17 +236,97 @@ func TestSweep_ReadsTheRosterOnlyWhenSomethingIsTracked(t *testing.T) {
 	defer conn.Close()
 	reads := 0
 	list := func() ([]string, error) { reads++; return nil, errors.New("must not be read") }
-	if res, err := sweep(conn, list, func(string) error { return nil }); err != nil || !reflect.DeepEqual(res, Result{}) || reads != 0 {
+	if res, err := sweep(conn, list, everyDir, func(string) error { return nil }); err != nil || !reflect.DeepEqual(res, Result{}) || reads != 0 {
 		t.Errorf("nothing tracked: res=%+v err=%v reads=%d; want zero Result, no error, no read", res, err, reads)
 	}
 
 	conn = sweepFixture(t)
 	reads = 0
 	list = func() ([]string, error) { reads++; return nil, nil }
-	if _, err := sweep(conn, list, func(string) error { return nil }); err != nil {
+	if _, err := sweep(conn, list, everyDir, func(string) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if reads != 1 {
 		t.Errorf("tracked sessions: roster read %d times, want once", reads)
+	}
+}
+
+// everyDir accepts every transcript path, for the tests whose subject is not
+// the config dir.
+func everyDir(string) bool { return true }
+
+// configDirFixture is a ledger of live rows that the roster does not list:
+// one under the roster's config dir, one under another config dir and one
+// with no transcript path recorded.
+func configDirFixture(t *testing.T) *sql.DB {
+	t.Helper()
+	conn, err := db.Open(filepath.Join(t.TempDir(), "c.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	if _, err := conn.Exec(
+		"INSERT INTO sessions(session_id, transcript_path) VALUES " +
+			"('mine-gone', '/cfg/mine/projects/-x/mine-gone.jsonl'), " +
+			"('other-alive', '/cfg/other/projects/-x/other-alive.jsonl'), " +
+			"('no-path', NULL)",
+	); err != nil {
+		t.Fatal(err)
+	}
+	return conn
+}
+
+func liveIDsOf(t *testing.T, conn *sql.DB) []string {
+	t.Helper()
+	ids, err := db.LiveSessions(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ids
+}
+
+// The roster can only rule on the rows of its own config dir: a row recorded
+// under another config dir is alive or not regardless of this roster, so it
+// must survive a sweep that does not list it, while a missing row of the
+// roster's own dir is closed.
+func TestSweep_ClosesOnlyRowsOfTheRosterConfigDir(t *testing.T) {
+	conn := configDirFixture(t)
+	inMine := func(path string) bool { return strings.HasPrefix(path, "/cfg/mine/projects/") }
+	res, err := sweep(conn,
+		func() ([]string, error) { return []string{"unrelated"}, nil },
+		inMine,
+		func(string) error { t.Error("nothing is done, so nothing may be stopped"); return nil },
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Closed != 1 {
+		t.Errorf("Closed = %d, want 1", res.Closed)
+	}
+	if got, want := liveIDsOf(t, conn), []string{"no-path", "other-alive"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("live after sweep = %v, want %v", got, want)
+	}
+}
+
+// A row with no transcript path names no config dir, so it is never closed --
+// even by a config dir test that would accept any path.
+func TestSweep_KeepsRowsWithoutTranscriptPath(t *testing.T) {
+	conn := configDirFixture(t)
+	if _, err := conn.Exec("UPDATE sessions SET transcript_path = '' WHERE session_id = 'other-alive'"); err != nil {
+		t.Fatal(err)
+	}
+	res, err := sweep(conn,
+		func() ([]string, error) { return nil, nil },
+		everyDir,
+		func(string) error { return nil },
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Closed != 1 {
+		t.Errorf("Closed = %d, want 1", res.Closed)
+	}
+	if got, want := liveIDsOf(t, conn), []string{"no-path", "other-alive"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("live after sweep = %v, want %v (NULL and empty paths kept)", got, want)
 	}
 }

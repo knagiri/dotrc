@@ -352,6 +352,37 @@ func LiveSessions(conn *sql.DB) ([]string, error) {
 	return ids, nil
 }
 
+// LiveTranscript is a running row of the ledger with the transcript path the
+// hook last recorded for it ("" when none was recorded).
+type LiveTranscript struct {
+	SessionID      string
+	TranscriptPath string
+}
+
+// LiveTranscripts returns the same rows as LiveSessions, in the same order,
+// each with its transcript path.
+func LiveTranscripts(conn *sql.DB) ([]LiveTranscript, error) {
+	rows, err := conn.Query(
+		"SELECT session_id, COALESCE(transcript_path, '') FROM sessions WHERE terminated_at IS NULL ORDER BY started_at, session_id",
+	)
+	if err != nil {
+		return nil, fmt.Errorf("live transcripts: %w", err)
+	}
+	defer rows.Close()
+	var out []LiveTranscript
+	for rows.Next() {
+		var r LiveTranscript
+		if err := rows.Scan(&r.SessionID, &r.TranscriptPath); err != nil {
+			return nil, fmt.Errorf("live transcripts: %w", err)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("live transcripts: %w", err)
+	}
+	return out, nil
+}
+
 // sessionIDs runs a query selecting one session_id column and returns the ids.
 func sessionIDs(conn *sql.DB, query string, args ...any) ([]string, error) {
 	rows, err := conn.Query(query, args...)

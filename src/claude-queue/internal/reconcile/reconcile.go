@@ -19,10 +19,13 @@
 // safe to run unattended on every picker invocation.
 //
 // The roster holds only the sessions of the config dir the caller's inherited
-// environment points at. It assumes every session in the ledger runs under
-// that same dir: with a different CLAUDE_CONFIG_DIR in the tmux server or the
-// systemd unit, a session living elsewhere is not in the roster and is judged
-// gone.
+// environment points at, while the ledger holds the sessions of every config
+// dir. So the roster can rule only on the rows whose transcript lies under its
+// own config dir (roster.TranscriptInConfigDir): those it does not list are
+// gone. Every other row -- one recorded under another config dir, or one with
+// no transcript path to tell -- is left alone, because this roster is no
+// evidence about it either way; the sweep run from that row's own config dir
+// is the one that can close it.
 package reconcile
 
 import (
@@ -91,7 +94,10 @@ type Result struct {
 }
 
 // Sweep matches the ledger against the live roster and terminates every tracked
-// session the roster does not list, returning what it did.
+// session the roster does not list, returning what it did. Only the rows whose
+// transcript lies under the roster's config dir are judged; a row recorded
+// under another config dir, or with no transcript path, is never closed here
+// (see the package doc).
 //
 // A roster that cannot be read is returned as an error with a zero Result,
 // never as an empty roster: "claude agents failed" is not evidence that
@@ -101,9 +107,10 @@ type Result struct {
 // It then stops every background session whose work is done while its process
 // is still running (db.DoneButRunning) -- what a cascade leaves behind when it
 // marks a running delegate done. Only a session the roster lists is stopped:
-// one the roster does not list has just been closed above.
+// one the roster does not list has either just been closed above or runs
+// under another config dir, where `claude stop` from here cannot reach it.
 func Sweep(conn *sql.DB) (Result, error) {
-	return sweep(conn, liveIDs, Stop)
+	return sweep(conn, liveIDs, roster.TranscriptInConfigDir, Stop)
 }
 
 // Stop stops one background session with `claude stop <short id>`, under the
@@ -121,13 +128,28 @@ func Stop(sessionID string) error {
 	return nil
 }
 
-// sweep is Sweep with the roster read and the stop injected, so the decisions
-// can be tested without a claude binary.
-func sweep(conn *sql.DB, list func() ([]string, error), stop func(sessionID string) error) (Result, error) {
+// judgeable returns the ids of the rows the roster can rule on: those whose
+// transcript path inConfigDir accepts, in the order of rows. An empty path is
+// never judgeable, whatever inConfigDir says: it names no config dir at all.
+func judgeable(rows []db.LiveTranscript, inConfigDir func(path string) bool) []string {
+	var out []string
+	for _, r := range rows {
+		if r.TranscriptPath == "" || !inConfigDir(r.TranscriptPath) {
+			continue
+		}
+		out = append(out, r.SessionID)
+	}
+	return out
+}
+
+// sweep is Sweep with the roster read, the config dir test and the stop
+// injected, so the decisions can be tested without a claude binary or a real
+// config dir.
+func sweep(conn *sql.DB, list func() ([]string, error), inConfigDir func(path string) bool, stop func(sessionID string) error) (Result, error) {
 	// The ledger is read before the roster, so every tracked row predates the
 	// roster snapshot it is judged against. The roster is read once: every
 	// decision below is made against that one snapshot.
-	tracked, err := db.LiveSessions(conn)
+	tracked, err := db.LiveTranscripts(conn)
 	if err != nil {
 		return Result{}, err
 	}
@@ -144,7 +166,7 @@ func sweep(conn *sql.DB, list func() ([]string, error), stop func(sessionID stri
 	}
 
 	var res Result
-	for _, id := range ToClose(tracked, live) {
+	for _, id := range ToClose(judgeable(tracked, inConfigDir), live) {
 		if err := db.TerminateSession(conn, id); err != nil {
 			return res, err
 		}
