@@ -26,8 +26,8 @@ func ConfigDir() (string, error) {
 // the only place a `claude --resume` run under this environment looks for a
 // session's transcript. A transcript recorded under another config dir can
 // exist on disk and still not be found by the resume, which then opens an
-// empty session under the same id. It is false when the config dir cannot be
-// resolved.
+// empty session under the same id. It is false for an empty path and when the
+// config dir cannot be resolved.
 func TranscriptInConfigDir(path string) bool {
 	dir, err := ConfigDir()
 	if err != nil || path == "" {
