@@ -1284,16 +1284,50 @@ if [ "$rc" -eq 0 ] && grep -Fq '報告先 name: name:with:colons' "$log" && ! gr
   echo "ok: --delegator wins over a resolvable ancestor and splits at the last ':'"
 else echo "FAIL: explicit over resolved rc=$rc calls=$(cat "$cqlog") out=$out"; fail=1; fi
 
-for bad in 'no-colon' ':sid-only' 'name:' 'name:bad id' 'name:x;y'; do
-  : >"$cqlog"; log="$tmp/bg-badexplicit"; rm -f "$log"
+bad_n=0
+for bad in 'no-colon' ':sid-only' 'name:' 'name:bad id' 'name:x;y' $'line1\nline2:aaaa' $'tab\there:aaaa'; do
+  bad_n=$((bad_n + 1)); badname="bgbadexplicit$bad_n"
+  : >"$cqlog"; log="$tmp/bg-badexplicit$bad_n"; rm -f "$log"
   err="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
     export PATH="$stubbin:$PATH" CLAUDE_STUB_LOG="$log" CLAUDE_STUB_ROSTER="$emptyroster" CQ_STUB_LOG="$cqlog"
-    "$wt" --delegator "$bad" bgbadexplicit -- "$prompt"; } 2>&1 >/dev/null)"; rc=$?
+    "$wt" --delegator "$bad" "$badname" -- "$prompt"; } 2>&1 >/dev/null)"; rc=$?
   if [ "$rc" -eq 1 ] && grep -q -- '--delegator must be' <<<"$err" && [ ! -e "$log" ] \
-     && [ ! -e "$cwdrepo/.worktrees/bgbadexplicit" ]; then
-    echo "ok: --delegator '$bad' is refused before anything is created"
-  else echo "FAIL: --delegator '$bad' rc=$rc err=$err"; fail=1; fi
+     && [ ! -e "$cwdrepo/.worktrees/$badname" ]; then
+    echo "ok: --delegator '${bad//[[:cntrl:]]/?}' is refused before anything is created"
+  else echo "FAIL: --delegator '${bad//[[:cntrl:]]/?}' rc=$rc err=$err"; fail=1; fi
 done
+
+# A trailing --delegator (no value) is a usage error; add-only mode (no prompt) has
+# nowhere to inject the name, so it is refused rather than silently dropped.
+err="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE; export PATH="$stubbin:$PATH" CLAUDE_STUB_ROSTER="$emptyroster"
+  "$wt" bgnovalue --delegator; } 2>&1 >/dev/null)"; rc=$?
+if [ "$rc" -ne 0 ] && [ ! -e "$cwdrepo/.worktrees/bgnovalue" ]; then
+  echo "ok: --delegator without a value is refused"
+else echo "FAIL: --delegator without value rc=$rc err=$err"; fail=1; fi
+err="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE; export PATH="$stubbin:$PATH" CLAUDE_STUB_ROSTER="$emptyroster"
+  "$wt" --delegator parent-x:aaaa bgaddonlyd; } 2>&1 >/dev/null)"; rc=$?
+if [ "$rc" -eq 1 ] && grep -q -- '--delegator needs a prompt' <<<"$err" && [ ! -e "$cwdrepo/.worktrees/bgaddonlyd" ]; then
+  echo "ok: --delegator in add-only mode is refused"
+else echo "FAIL: --delegator add-only rc=$rc err=$err"; fail=1; fi
+
+# --tmux injects the explicit name but records no link, like a resolved delegator.
+: >"$cqlog"; log="$tmp/tmux-explicit"
+(cd "$cwdrepo" && { unset TMUX TMUX_PANE
+  export PATH="$stubbin:$PATH" TMUX_STUB_LOG="$log" CLAUDE_STUB_ROSTER="$emptyroster" CQ_STUB_LOG="$cqlog"
+  "$wt" --tmux --delegator parent-x:aaaa tmuxexplicit -- "$prompt"; }) >/dev/null 2>&1; rc=$?
+if [ "$rc" -eq 0 ] && grep -Fq '報告先 name: parent-x' "$log" && [ ! -s "$cqlog" ]; then
+  echo "ok: --tmux with --delegator injects the name and records no link"
+else echo "FAIL: --tmux --delegator rc=$rc calls=$(cat "$cqlog")"; fail=1; fi
+
+# The exact argument shape claude-schedule's generated script uses.
+: >"$cqlog"; log="$tmp/bg-fullform"
+out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
+  export PATH="$stubbin:$PATH" CLAUDE_STUB_LOG="$log" CLAUDE_STUB_ROSTER="$emptyroster" CQ_STUB_LOG="$cqlog"
+  "$wt" --model sonnet --delegator parent-x:aaaaaaaa-1111-2222-3333-444444444444 bgfullform -b feat/fullform -- "$prompt"; } 2>&1)"; rc=$?
+if [ "$rc" -eq 0 ] && grep -Fq '報告先 name: parent-x' "$log" \
+   && [ "$(cat "$cqlog")" = "link --parent aaaaaaaa-1111-2222-3333-444444444444 --child abcd1234 --branch feat/fullform" ]; then
+  echo "ok: the full claude-schedule argument shape is accepted, injected and linked"
+else echo "FAIL: full form rc=$rc calls=$(cat "$cqlog") out=$out"; fail=1; fi
 
 # --tmux never links: the interactive claude picks its own id inside the pane,
 # so there is no child id to record at launch.

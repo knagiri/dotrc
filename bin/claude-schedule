@@ -15,11 +15,13 @@ set -euo pipefail
 #                      <name> -b <branch> -- "$prompt"`: a background delegate
 #                      (`claude --bg`) in a worktree, recorded as the child of
 #                      the session that ran this script and told to report to it.
-#                      That session is resolved NOW, the way claude-worktree's
-#                      resolve_delegator does it (this process's ancestors against
-#                      `claude agents --json`), because at fire time the timer
-#                      has no claude ancestor to resolve. If none resolves (run
-#                      from a plain shell, say) --delegate is refused.
+#                      That session is resolved NOW: this process's ancestors are
+#                      matched against `claude agents --json`, the first live,
+#                      named one wins, and its name and session id are fixed into
+#                      the job (at fire time the timer has no claude ancestor to
+#                      resolve). If none resolves (run from a plain shell, say)
+#                      or the lookup itself fails, --delegate is refused, with a
+#                      message that says which.
 #
 # Each registration gets its own files under ~/.local/share/claude-scheduled/:
 # the prompt is copied to <name>.prompt.<random> and <name>.run.<random> is
@@ -31,7 +33,11 @@ set -euo pipefail
 # inherit the caller's shell environment, so a non-default config dir would
 # otherwise be lost). The files are unique per registration, so a call that is
 # refused (for example because the name is already loaded) never touches an
-# earlier registration's files. They are created with umask 077.
+# earlier registration's files. They are created with umask 077. They are NOT
+# removed after the job fires, and nothing in this script cleans them up: the
+# prompt copy may hold sensitive text, so the user removes the pair once the
+# registration is gone (its timer is no longer in `systemctl --user list-timers`
+# and `journalctl --user -u <name>.service` shows the job started).
 #
 # The service is started with KillMode=process in both shapes. Without it, what
 # the job starts can die right after it is spawned, because the launcher starts
@@ -49,18 +55,34 @@ set -euo pipefail
 #     and the interactive session in it down.
 # KillMode=process kills only the main process, which has already exited. That
 # a job survives while the daemon is down has not been reproduced, and a
-# surviving daemon or tmux server may keep running with only the unit's cgroup
-# and the environment handed to it (unverified); see
+# surviving daemon or tmux server keeps running in the unit's cgroup with the
+# environment this script hands the service (PATH, HOME and, when set,
+# CLAUDE_CONFIG_DIR) and nothing else. For a tmux server that environment is the
+# one every later pane inherits, so panes created after a fire that had to start
+# the server get that minimal environment. For the bg daemon the same holds for
+# every later `claude --bg` delegate until the daemon is restarted (that the
+# daemon survives is unverified); see
 # docs/incidents/scheduled-bg-killed-with-unit-cgroup.md.
 #
 # A timer or service already loaded under <name> is refused rather than
 # replaced; the message names its ActiveState. A service left failed after it
 # fired keeps the name loaded until `systemctl --user reset-failed
 # <name>.service`. The timer unloads once it has fired (RemainAfterElapse=no).
+# A daemon or tmux server left in the service's cgroup may also keep the (inactive)
+# service loaded after a fire, which blocks the same name again (unverified): use
+# another --name, and do not `systemctl --user stop <name>.service`, which stops
+# what is left in the cgroup (the daemon, the tmux server and its sessions).
+#
+# Failures at fire time are not reported to anyone. A missing prompt copy, a
+# vanished --cwd or a launcher that exits non-zero leave only a failed
+# <name>.service and its journal: see `systemctl --user --failed`,
+# `systemctl --user status <name>.service` and `journalctl --user -u
+# <name>.service`. A spin-off that never appeared and one that was never started
+# look the same from outside.
 #
 # After systemd-run, `systemctl --user show -p ActiveState,SubState` on
 # <name>.timer must report active; the list-timers output is printed for
-# display. If it does not (or cannot be queried) the registration is not
+# display only. If it does not (or cannot be queried) the registration is not
 # confirmed: the timer may already have fired and unloaded, so check
 # `journalctl --user -u <name>.service` / `systemctl --user status <name>`
 # before registering again, which could start the job twice, and
@@ -72,9 +94,14 @@ set -euo pipefail
 #
 #   --name         [A-Za-z0-9][A-Za-z0-9_-]*; the unit and file names, and under
 #                  --delegate the worktree name too
-#   --at           a single moment: now+<duration> (e.g. now+30min), or an
+#   --at           a single moment: now+<duration> (e.g. now+30min; the
+#                  duration needs a unit, a bare number is refused), or an
 #                  absolute future "YYYY-MM-DD HH:MM[:SS]" (e.g. "2026-12-03 10:00").
-#                  Recurring OnCalendar expressions are refused
+#                  Recurring OnCalendar expressions are refused. An absolute time
+#                  is read in the systemd user manager's timezone (the system
+#                  default); the caller's TZ is ignored for the future check.
+#                  The timer is set to AccuracySec=1s, so it fires within about a
+#                  second of the time
 #   --cwd          directory the launcher runs in; must be inside a git checkout
 #                  (both launchers anchor to its repo)
 #   --prompt-file  file holding the prompt; must not start with '-' (it would
@@ -85,9 +112,17 @@ set -euo pipefail
 #                  refused without it)
 #
 # Exit status: 0 registered and confirmed; 1 bad arguments, a name already in
-# use, no resolvable caller under --delegate, a missing prerequisite or an error
-# before systemd-run; 2 registration not confirmed (see above); 3 systemd-run
-# itself failed (files generated by this call are removed).
+# use, a --delegate whose worktree directory exists or whose branch is checked
+# out elsewhere, no resolvable caller under --delegate, a missing prerequisite or
+# an error before systemd-run; 2 registration not confirmed (see above), which
+# includes a systemd-run that failed while its unit is loaded or cannot be
+# queried (files are kept); 3 systemd-run failed and neither unit exists (files
+# generated by this call are removed).
+#
+# Under --delegate, registration also refuses when <cwd's repo>/.worktrees/<name>
+# already exists or <branch> is checked out in a worktree, because claude-worktree
+# would reuse the directory or fail at fire time with no one watching. Both are
+# checked only now: what exists at fire time may differ.
 
 usage() {
   awk '/^#!/ {next} /^#/ {sub(/^# ?/, ""); print; seen=1; next} seen {exit}' "$0"
@@ -138,7 +173,7 @@ else
   [ -z "$branch" ] || die "--branch is only used with --delegate"
 fi
 [ -d "$cwd" ] || die "--cwd is not a directory: $cwd"
-cwd="$(cd -- "$cwd" >/dev/null && pwd -P)" || die "cannot enter --cwd: $cwd"
+cwd="$(CDPATH='' cd -- "$cwd" >/dev/null && pwd -P)" || die "cannot enter --cwd: $cwd"
 git -C "$cwd" rev-parse --git-dir >/dev/null 2>&1 || die "--cwd is not inside a git checkout: $cwd"
 [ -f "$prompt_file" ] && [ -r "$prompt_file" ] || die "--prompt-file is not a readable file: $prompt_file"
 [ -s "$prompt_file" ] || die "--prompt-file is empty: $prompt_file"
@@ -155,13 +190,19 @@ case "$at" in
   now+*)
     delay="${at#now+}"
     [ -n "$delay" ] || die "--at now+ needs a duration (e.g. now+30min)"
+    # A bare number is seconds to systemd, which is rarely what "now+30" meant.
+    [[ ! "$delay" =~ ^[0-9]+$ ]] || die "--at now+$delay has no unit (systemd reads it as seconds); write e.g. now+${delay}min or now+${delay}s"
+    command -v systemd-analyze >/dev/null 2>&1 || die "systemd-analyze is required"
+    systemd-analyze timespan "$delay" >/dev/null 2>&1 || die "--at now+ needs a systemd duration (e.g. now+30min): $delay"
     when=(--on-active="$delay") ;;
   *)
     # Only a single absolute moment: any other OnCalendar expression ('10:00',
     # daily, ...) repeats, and the timer would keep starting the same prompt.
     [[ "$at" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}\ [0-9]{2}:[0-9]{2}(:[0-9]{2})?$ ]] \
       || die "--at must be now+<duration> or a single \"YYYY-MM-DD HH:MM[:SS]\" (recurring expressions are refused): $at"
-    want="$(date -d "$at" +%s 2>/dev/null)" || die "--at is not a valid date: $at"
+    # OnCalendar is read in the user manager's timezone, not the caller's TZ, so
+    # the check unsets TZ to use the system default.
+    want="$(env -u TZ date -d "$at" +%s 2>/dev/null)" || die "--at is not a valid date: $at"
     [ "$want" -gt "$(date +%s)" ] || die "--at is not in the future: $at"
     when=(--on-calendar="$at") ;;
 esac
@@ -173,36 +214,54 @@ command -v claude >/dev/null 2>&1 || die "the claude CLI is not on PATH"
 command -v systemd-run >/dev/null 2>&1 || die "systemd-run is required"
 command -v systemctl >/dev/null 2>&1 || die "systemctl is required"
 
-# Same lookup as claude-worktree's resolve_delegator: walk this process's
-# ancestors until one is a live, named session in `claude agents --json`. Name
-# and sessionId come from the same entry. Unlike there, failing to resolve is an
-# error: a delegate scheduled without a parent would report to no one.
-caller="" caller_sid=""
+# Walks this process's ancestors until one is a live, named session in
+# `claude agents --json`. Name and sessionId come from the same entry. Failing to
+# resolve is an error here, since a delegate scheduled without a parent would
+# report to no one. Returns non-zero with a message in resolve_err that says
+# which step failed: the lookup itself, parsing it, finding no ancestor in it, or
+# an entry without a session id.
+caller="" caller_sid="" resolve_err=""
 resolve_caller() {
-  command -v jq >/dev/null 2>&1 || return 0
-  local agents p entry
-  agents="$(claude agents --json 2>/dev/null)" || return 0
-  [ -n "$agents" ] || return 0
+  local agents p cur entry
+  agents="$(claude agents --json 2>&1)" || { resolve_err="'claude agents --json' failed: $agents"; return 1; }
+  [ -n "$agents" ] || { resolve_err="'claude agents --json' printed nothing"; return 1; }
   p=$$
   while [ -n "$p" ] && [ "$p" -gt 1 ]; do
     entry="$(printf '%s' "$agents" | jq -r --arg pid "$p" \
       '[.[] | select(.pid == ($pid | tonumber)) | select((.name // "") != "")]
-       | first // empty | .name, (.sessionId // "")' 2>/dev/null)" || return 0
+       | first // empty | .name, (.sessionId // "")' 2>&1)" \
+      || { resolve_err="could not parse the output of 'claude agents --json' with jq: $entry"; return 1; }
     if [ -n "$entry" ]; then
       caller="${entry%%$'\n'*}"
       if [ "$entry" != "$caller" ]; then caller_sid="${entry#*$'\n'}"; fi
+      [ -n "$caller_sid" ] || { resolve_err="the session $caller found in 'claude agents --json' has no sessionId"; return 1; }
       return 0
     fi
-    p="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')" || return 0
+    cur="$p"
+    p="$(ps -o ppid= -p "$cur" 2>/dev/null | tr -d ' ')" \
+      || { resolve_err="could not read the parent of pid $cur while looking for the calling session"; return 1; }
   done
+  resolve_err="no ancestor of this process is a named session in 'claude agents --json' (run from a plain shell?); a scheduled delegate would have no one to report to. Schedule a spin-off instead (omit --delegate)"
+  return 1
 }
 if [ "$delegate" = 1 ]; then
   command -v jq >/dev/null 2>&1 || die "--delegate needs jq to resolve the calling session"
-  resolve_caller
-  [ -n "$caller" ] && [ -n "$caller_sid" ] \
-    || die "--delegate: no calling claude session found in 'claude agents --json' (run from a plain shell?); a scheduled delegate would have no one to report to. Schedule a spin-off instead (omit --delegate)"
+  resolve_caller || die "--delegate: $resolve_err"
   # claude-worktree splits <name>:<sid> at the LAST ':', so the id must not hold one.
   [[ "$caller_sid" =~ ^[A-Za-z0-9-]+$ ]] || die "--delegate: unexpected session id for $caller: $caller_sid"
+  # claude-worktree reuses an existing .worktrees/<name> (even one on another
+  # branch) and fails when <branch> is checked out elsewhere; at fire time nobody
+  # would see either, so both are refused now.
+  main_top="$(dirname "$(git -C "$cwd" rev-parse --path-format=absolute --git-common-dir)")"
+  [ ! -e "$main_top/.worktrees/$name" ] \
+    || die "--delegate: $main_top/.worktrees/$name already exists; claude-worktree would reuse it. Use another --name"
+  if worktrees="$(git -C "$cwd" worktree list --porcelain)"; then
+    if grep -qxF "branch refs/heads/$branch" <<<"$worktrees"; then
+      die "--delegate: branch $branch is already checked out in a worktree; claude-worktree would fail at fire time. Use another --branch"
+    fi
+  else
+    die "--delegate: could not list worktrees to check $branch"
+  fi
 fi
 
 for unit in "$name.timer" "$name.service"; do
@@ -210,7 +269,7 @@ for unit in "$name.timer" "$name.service"; do
     || die "could not query $unit"
   if [ "$state" != "not-found" ]; then
     active="$(systemctl --user show -p ActiveState --value -- "$unit" 2>/dev/null)" || active="unknown"
-    die "$unit is already loaded (LoadState=$state, ActiveState=$active); not replacing it. If it is failed, run: systemctl --user reset-failed $unit -- or use another --name"
+    die "$unit is already loaded (LoadState=$state, ActiveState=$active); not replacing it. If it is failed, run: systemctl --user reset-failed $unit -- or use another --name. A name can stay loaded after it fired if a daemon or tmux server is left in the service's cgroup: use another --name then, and do not stop the service (that stops what is left in the cgroup)"
   fi
 done
 
@@ -237,30 +296,44 @@ chmod 700 "$script"
 env_args=(--setenv=PATH="$PATH" --setenv=HOME="$HOME")
 [ -z "${CLAUDE_CONFIG_DIR:-}" ] || env_args+=(--setenv=CLAUDE_CONFIG_DIR="$CLAUDE_CONFIG_DIR")
 
+unconfirmed() {
+  echo "claude-schedule: $*" >&2
+  echo "claude-schedule: registration of $name is not confirmed. It may have fired already: check 'journalctl --user -u $name.service' and 'systemctl --user status $name' before registering again (a second registration can start the job twice); 'systemctl --user stop $name.timer' if it is not wanted." >&2
+  exit 2
+}
+
 run_rc=0
 systemd-run --user \
   --unit="$name" \
   --description="$name ($launcher_name)" \
   "${when[@]}" \
   --timer-property=RemainAfterElapse=no \
+  --timer-property=AccuracySec=1s \
   -p KillMode=process \
   --working-directory="$cwd" \
   "${env_args[@]}" \
   "$script" || run_rc=$?
 if [ "$run_rc" -ne 0 ]; then
-  echo "claude-schedule: systemd-run failed (exit $run_rc) for $name; nothing was registered and the files generated by this call were removed" >&2
-  exit 3
+  # A non-zero exit does not prove nothing was created (a bus timeout can follow
+  # a successful creation). Delete the generated files only when neither unit is
+  # loaded; otherwise the timer may fire and needs them.
+  gone=1
+  for unit in "$name.timer" "$name.service"; do
+    st="$(systemctl --user show -p LoadState --value -- "$unit" 2>/dev/null)" || st="unknown"
+    [ "$st" = "not-found" ] || gone=0
+  done
+  if [ "$gone" = 1 ]; then
+    echo "claude-schedule: systemd-run failed (exit $run_rc) for $name; nothing was registered and the files generated by this call were removed" >&2
+    exit 3
+  fi
+  keep=1
+  unconfirmed "systemd-run failed (exit $run_rc) for $name, but $name.timer or $name.service is loaded or could not be queried, so it may be registered; the files generated by this call were kept"
 fi
 keep=1
 
 [ "$delegate" = 0 ] || echo "claude-schedule: $name will be a delegate of $caller ($caller_sid), on branch $branch"
 systemctl --user list-timers -- "$name.timer" || true
 
-unconfirmed() {
-  echo "claude-schedule: $*" >&2
-  echo "claude-schedule: registration of $name is not confirmed. It may have fired already: check 'journalctl --user -u $name.service' and 'systemctl --user status $name' before registering again (a second registration can start the job twice); 'systemctl --user stop $name.timer' if it is not wanted." >&2
-  exit 2
-}
 shown="$(systemctl --user show -p ActiveState,SubState -- "$name.timer")" \
   || unconfirmed "could not query $name.timer; it may or may not be registered"
 grep -qx 'ActiveState=active' <<<"$shown" \

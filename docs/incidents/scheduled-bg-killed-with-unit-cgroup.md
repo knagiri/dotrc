@@ -50,7 +50,17 @@ daemon が既に動いていたので、daemon 停止中に `KillMode=process` �
 ## 既知の限界
 
 `KillMode=process` で job が生き残ると、daemon（spinoff なら tmux server）も unit の cgroup と
-引き継いだ env だけの環境で常駐し続けうる（未検証）。daemon 停止中の発火を再現していないので、残り方も確かめていない。
+service に渡した env（PATH / HOME / CLAUDE_CONFIG_DIR）だけの環境で常駐し続けうる。
+
+- tmux server の env の継承は既知である。`claude-spinoff` のコメントが、`new-session` で起きた server の
+  global env は起動側の env になり、以後の全 pane が継承すると記録している。発火時に server が止まって
+  いれば、以後の pane は service の最小 env を継承する
+- bg daemon も同様に、以後の全 `claude --bg` 委譲先がその env を継ぐ。`claude-worktree` のコメントが
+  「delegate の env は daemon を起こした呼び出しの env」と記録している。daemon を再起動するまで続く。
+  daemon 停止中の発火を再現していないので、daemon が実際に残るかは未検証
+- 残ったプロセスが service の cgroup にいる間、systemd は inactive の service を GC しないので、
+  service が load されたまま同名の再登録が塞がりうる（未検証）。`systemctl --user stop <name>.service`
+  は cgroup に残った daemon / tmux server ごと止めうるので、別の `--name` を使う
 
 ## 直し方
 

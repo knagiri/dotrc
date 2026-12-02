@@ -104,9 +104,11 @@ set -euo pipefail
 #                  caller from this process's ancestors (split at the last ':').
 #                  The prompt gets the same `## 委譲元` block and a bg launch
 #                  records the same `claude-queue link --parent <session-id>`.
-#                  For launches with no claude ancestor that still belong to a
-#                  session, e.g. one fired later by a timer it set up. Both parts
-#                  must be non-empty and the id must match [A-Za-z0-9-]+.
+#                  Both parts must be non-empty, the name must hold no control
+#                  character, and the id must match [A-Za-z0-9-]+. It needs a
+#                  prompt (add-only mode has nothing to inject it into). With
+#                  --tmux the name is injected but no link is recorded, as with
+#                  a resolved delegator.
 #   --seed <path>  copy <path> from cwd's checkout into the same relative path in
 #                  the new worktree (repeatable). For files the delegated session
 #                  needs but which the branch does not carry (gitignored specs,
@@ -170,8 +172,9 @@ while [ $# -gt 0 ]; do
       shift; [ $# -gt 0 ] || usage 1
       explicit_delegator="$1"; shift
       if [[ "$explicit_delegator" != *:* ]] || [ -z "${explicit_delegator%:*}" ] \
+         || [[ "${explicit_delegator%:*}" =~ [[:cntrl:]] ]] \
          || [[ ! "${explicit_delegator##*:}" =~ ^[A-Za-z0-9-]+$ ]]; then
-        echo "claude-worktree: --delegator must be <name>:<session-id> (got: $explicit_delegator)" >&2
+        echo "claude-worktree: --delegator must be <name>:<session-id>, a name without control characters (got: $explicit_delegator)" >&2
         exit 1
       fi ;;
     --seed) shift; [ $# -gt 0 ] || usage 1; seeds+=("$1"); shift ;;
@@ -191,6 +194,10 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -n "$name" ] || usage 1
+if [ -n "$explicit_delegator" ] && [ -z "$prompt" ]; then
+  echo "claude-worktree: --delegator needs a prompt (-- <prompt...>); add-only mode has nowhere to use it" >&2
+  exit 1
+fi
 # Reject tmux-unsafe characters in the worktree name: `.` and `:` are target
 # delimiters in `tmux -t` (session:window.pane) and would break gts switching.
 if [[ ! "$name" =~ ^[A-Za-z0-9_-]+$ ]]; then
