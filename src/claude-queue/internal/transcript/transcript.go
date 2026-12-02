@@ -11,6 +11,7 @@ package transcript
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -133,8 +134,10 @@ func (x *Index) build() {
 // project dir holds it. Several is Ambiguous and none is Missing, with Path
 // left at recorded for both.
 //
-// Only "not there" counts as missing. Any other failure is Unknown, so a read
-// error is never taken for absence. Two paths to the same file (a symlinked
+// Only "not there" counts as missing, and only after every place was searched.
+// Any other failure, and a lookup that could not search at all (an id that is
+// not a plain file name, an empty config dir), is Unknown, so neither a read
+// error nor a skipped search is taken for absence. Two paths to the same file (a symlinked
 // project dir) count as one match.
 func (x *Index) Resolve(recorded, sessionID string) Lookup {
 	res := Lookup{Path: recorded, Status: Missing}
@@ -147,6 +150,8 @@ func (x *Index) Resolve(recorded, sessionID string) Lookup {
 	}
 	name := sessionID + ".jsonl"
 	if sessionID == "" || filepath.Base(name) != name {
+		// Nothing was searched, so absence was not established.
+		res.Status, res.Err = Unknown, fmt.Errorf("session id %q cannot name a transcript file", sessionID)
 		return res
 	}
 	if x.cfgErr != nil {
@@ -154,6 +159,7 @@ func (x *Index) Resolve(recorded, sessionID string) Lookup {
 		return res
 	}
 	if x.configDir == "" {
+		res.Status, res.Err = Unknown, errors.New("config dir is empty")
 		return res
 	}
 	x.build()

@@ -83,8 +83,8 @@ func GoneOpen(conn *sql.DB) ([]GoneSession, error) {
 // MarkGoneDone marks sessionID done as of now, if it is still gone and open,
 // and reports whether it did. Unlike MarkDone it does not cascade: the
 // session's delegates keep their own state. The gone check is part of the
-// write, so a session resumed after its caller looked (every hook event
-// clears terminated_at) is left open.
+// write, so a session resumed after its caller looked (any hook event
+// other than SessionEnd clears terminated_at) is left open.
 func MarkGoneDone(conn *sql.DB, sessionID string, now int64) (bool, error) {
 	res, err := conn.Exec(
 		"UPDATE sessions SET done_at = ? WHERE session_id = ? AND done_at IS NULL AND terminated_at IS NOT NULL",

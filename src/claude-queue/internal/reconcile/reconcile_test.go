@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/knagiri/dotrc/src/claude-queue/internal/db"
 	"github.com/knagiri/dotrc/src/claude-queue/internal/roster"
@@ -133,6 +134,9 @@ func TestSessionIDs(t *testing.T) {
 // pass must tell apart.
 func sweepFixture(t *testing.T) *sql.DB {
 	t.Helper()
+	// The sweep also looks for transcripts, under the config dir: keep it off
+	// the real one.
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
 	conn, err := db.Open(filepath.Join(t.TempDir(), "s.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -227,6 +231,7 @@ func TestSweep_StopFailureIsReported(t *testing.T) {
 // The roster costs a subprocess, so it is read only when something is tracked
 // (and then exactly once).
 func TestSweep_ReadsTheRosterOnlyWhenSomethingIsTracked(t *testing.T) {
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
 	conn, err := db.Open(filepath.Join(t.TempDir(), "empty.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -257,6 +262,8 @@ const (
 	idAmbig   = "cccccccc-0000-0000-0000-000000000000" // gone, transcript in two project dirs
 	idMoved   = "dddddddd-0000-0000-0000-000000000000" // gone, recorded path wrong, found elsewhere
 	idWorking = "eeeeeeee-0000-0000-0000-000000000000" // running, no transcript
+	idForeign = "ffffffff-0000-0000-0000-000000000000" // gone, recorded under another config dir
+	idNoPath  = "99999999-0000-0000-0000-000000000000" // gone, no recorded path
 )
 
 // transcriptFixture is a ledger of gone and running sessions over a config
@@ -295,6 +302,8 @@ func transcriptFixture(t *testing.T) (*sql.DB, string) {
 		{idAmbig, nowhere(idAmbig), true},
 		{idMoved, nowhere(idMoved), true},
 		{idWorking, nowhere(idWorking), false},
+		{idForeign, filepath.Join(t.TempDir(), "projects", "-repo", idForeign+".jsonl"), true},
+		{idNoPath, "", true},
 	} {
 		var term any
 		if s.gone {
@@ -334,13 +343,24 @@ func doneIDs(t *testing.T, conn *sql.DB) []string {
 
 // Only a gone session whose transcript is established missing is marked done.
 // An ambiguous one and one found under another project dir stay open, a
-// running one stays open whatever its transcript says, and the done does not
-// cascade to the session's delegate. The memo is left as it was.
+// running one stays open whatever its transcript says, one recorded outside
+// this config dir or with no path is not judged, and the done does not cascade
+// to the session's delegate. The memo is left as it was. done_at is the time of
+// the sweep.
 func TestSweep_DonesGoneSessionsWithoutTranscript(t *testing.T) {
 	conn, _ := transcriptFixture(t)
+	before := time.Now().Unix()
 	res, err := sweep(conn, func() ([]string, error) { return []string{idWorking}, nil }, func(string) error { return nil })
+	after := time.Now().Unix()
 	if err != nil {
 		t.Fatal(err)
+	}
+	var doneAt int64
+	if err := conn.QueryRow("SELECT done_at FROM sessions WHERE session_id = ?", idMissing).Scan(&doneAt); err != nil {
+		t.Fatal(err)
+	}
+	if doneAt < before || doneAt > after {
+		t.Errorf("done_at = %d, want the sweep's time in [%d, %d]", doneAt, before, after)
 	}
 	if res.NoTranscript != 1 || res.Closed != 0 {
 		t.Errorf("result = %+v, want NoTranscript 1, Closed 0", res)
@@ -359,9 +379,11 @@ func TestSweep_DonesGoneSessionsWithoutTranscript(t *testing.T) {
 	}
 }
 
-// The step reads no roster, so it runs when nothing is tracked, and a session
-// closed in the same sweep is judged in it.
-func TestSweep_DonesWithoutTranscriptWhenNothingIsTracked(t *testing.T) {
+// The step reads no roster, so it runs when nothing is tracked and when the
+// roster cannot be read. It judges only the sessions already gone when the sweep
+// started: one closed by the same sweep is left for the next, since the roster
+// can miss a live session and a done is not undone by its next hook event.
+func TestSweep_DonesWithoutTranscriptBeforeTheRoster(t *testing.T) {
 	conn, _ := transcriptFixture(t)
 	for _, q := range []string{"DELETE FROM events WHERE session_id = ?", "DELETE FROM sessions WHERE session_id = ?"} {
 		if _, err := conn.Exec(q, idWorking); err != nil {
@@ -371,18 +393,73 @@ func TestSweep_DonesWithoutTranscriptWhenNothingIsTracked(t *testing.T) {
 	list := func() ([]string, error) { return nil, errors.New("must not be read") }
 	res, err := sweep(conn, list, func(string) error { return nil })
 	if err != nil || res.NoTranscript != 1 {
-		t.Errorf("res=%+v err=%v; want one marked, no roster read", res, err)
+		t.Errorf("nothing tracked: res=%+v err=%v; want one marked, no roster read", res, err)
 	}
 
+	// An unreadable roster is still an error, and the step has run.
 	conn, _ = transcriptFixture(t)
-	res, err = sweep(conn, func() ([]string, error) { return nil, nil }, func(string) error { return nil })
+	res, err = sweep(conn, func() ([]string, error) { return nil, errors.New("roster down") }, func(string) error { return nil })
+	if err == nil || res.NoTranscript != 1 || res.Closed != 0 {
+		t.Errorf("roster down: res=%+v err=%v; want the error, one marked, none closed", res, err)
+	}
+
+	// A session this sweep closes is not marked in it; the next sweep does.
+	conn, _ = transcriptFixture(t)
+	empty := func() ([]string, error) { return nil, nil }
+	res, err = sweep(conn, empty, func(string) error { return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Closed != 1 || res.NoTranscript != 2 {
-		t.Errorf("result = %+v, want the running session closed and then marked with the other", res)
+	if res.Closed != 1 || res.NoTranscript != 1 {
+		t.Errorf("result = %+v, want the running session closed and only the already-gone one marked", res)
+	}
+	if got, want := doneIDs(t, conn), []string{idMissing}; !reflect.DeepEqual(got, want) {
+		t.Errorf("done = %v, want %v", got, want)
+	}
+	res, err = sweep(conn, empty, func(string) error { return nil })
+	if err != nil || res.NoTranscript != 1 {
+		t.Errorf("next sweep: res=%+v err=%v; want the closed one marked now", res, err)
 	}
 	if got, want := doneIDs(t, conn), []string{idMissing, idWorking}; !reflect.DeepEqual(got, want) {
 		t.Errorf("done = %v, want %v", got, want)
+	}
+}
+
+// A lookup that failed is not absence: the row stays open.
+func TestSweep_UnknownLookupIsNotDone(t *testing.T) {
+	conn, cfg := transcriptFixture(t)
+	projects := filepath.Join(cfg, "projects")
+	if err := os.Chmod(projects, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(projects, 0o755) })
+	if _, err := os.ReadDir(projects); err == nil {
+		t.Skip("projects dir stays readable (running as root?)")
+	}
+	res, err := sweep(conn, func() ([]string, error) { return []string{idWorking}, nil }, func(string) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.NoTranscript != 0 {
+		t.Errorf("NoTranscript = %d, want 0 for an unreadable projects dir", res.NoTranscript)
+	}
+	if got := doneIDs(t, conn); len(got) != 0 {
+		t.Errorf("done = %v, want none", got)
+	}
+}
+
+// A failure of the transcript step is its own error: the closes the same sweep
+// made are still reported, and the sweep itself does not fail.
+func TestSweep_TranscriptStepFailureKeepsTheOtherCounts(t *testing.T) {
+	conn, _ := transcriptFixture(t)
+	if _, err := conn.Exec("CREATE TRIGGER no_done BEFORE UPDATE OF done_at ON sessions BEGIN SELECT RAISE(ABORT, 'boom'); END"); err != nil {
+		t.Fatal(err)
+	}
+	res, err := sweep(conn, func() ([]string, error) { return nil, nil }, func(string) error { return nil })
+	if err != nil {
+		t.Fatalf("sweep error = %v, want the step's failure kept out of it", err)
+	}
+	if res.NoTranscriptErr == nil || res.Closed != 1 {
+		t.Errorf("result = %+v, want NoTranscriptErr set and the close reported", res)
 	}
 }

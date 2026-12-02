@@ -1365,3 +1365,40 @@ func TestDeliver_ResolvesMovedTranscript(t *testing.T) {
 		t.Fatalf("ambiguous transcript: err = %v, ran %q; want a skip", err, w.ran)
 	}
 }
+
+// A lookup that failed is not an absence, and not a transcript either: the
+// delivery skips with the reason and resumes nothing.
+func TestDeliver_SkipsOnUnknownTranscript(t *testing.T) {
+	w := &world{}
+	d := w.deps()
+	d.Transcript = func(recorded, _ string) transcript.Lookup {
+		return transcript.Lookup{Path: recorded, Status: transcript.Unknown, Err: errors.New("permission denied")}
+	}
+	var skip *hibernate.SkipError
+	if err := Deliver(pin(t), "m", d); !errors.As(err, &skip) || !strings.Contains(skip.Reason, "lookup failed") {
+		t.Fatalf("err = %v, want a skip for the failed lookup", err)
+	}
+	if len(w.ran) != 0 {
+		t.Errorf("ran %q after a failed lookup, want nothing", w.ran)
+	}
+}
+
+// The config dir is judged on the path the lookup resolved to, not the one the
+// ledger recorded: a recorded path outside the config dir whose transcript is
+// found under it resumes.
+func TestDeliver_JudgesTheResolvedPathAgainstTheConfigDir(t *testing.T) {
+	w := &world{}
+	p := pin(t)
+	resolved := filepath.Join(t.TempDir(), "projects", "-repo", sid+".jsonl")
+	d := w.deps()
+	d.Transcript = func(string, string) transcript.Lookup {
+		return transcript.Lookup{Path: resolved, Status: transcript.Found}
+	}
+	d.InConfigDir = func(path string) bool { return path == resolved }
+	if err := Deliver(p, "m", d); err != nil {
+		t.Fatalf("err = %v, want the resolved path judged and the delivery to go ahead", err)
+	}
+	if len(w.ran) != 1 {
+		t.Errorf("ran %q, want one launch", w.ran)
+	}
+}

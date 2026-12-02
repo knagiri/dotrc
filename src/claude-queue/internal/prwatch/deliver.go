@@ -147,6 +147,9 @@ func Deliver(p db.PRWatch, msg string, deps Deps) error {
 	case transcript.Unknown:
 		return &hibernate.SkipError{Reason: fmt.Sprintf("cannot resume: transcript lookup failed: %v", l.Err)}
 	default:
+		if p.TranscriptPath == "" {
+			return &hibernate.SkipError{Reason: "cannot resume: no transcript recorded and none found under the config dir"}
+		}
 		return &hibernate.SkipError{Reason: fmt.Sprintf("cannot resume: transcript %q is not on disk", p.TranscriptPath)}
 	}
 	if !deps.InConfigDir(p.TranscriptPath) {

@@ -12,13 +12,13 @@ pin も運ばない。閉じてから 7 日で GC が session の記録ごと消
 文脈と、それが解けたときの再開が人手に依存している。常駐する claude プロセスは 1 本あたり
 300〜450MB を使い、数十本で十数 GB になる。
 
-この設計は session の状態を 2 軸に分け、作業の終わりを利用者の明示的な操作だけに限る。そのうえで
+この設計は session の状態を 2 軸に分け、作業の終わりを利用者の明示的な操作に限る（再開する手段の無い `gone` の整理だけは例外。[transcript の無い `gone`](#transcript-の無い-gone)）。そのうえで
 メモ・pin・休眠・PR 監視による自動再開を載せる。
 
 ## 目標
 
 - 再起動後も、open な session・pin・メモ・親子関係が一覧にそのまま残り、選べば resume できる
-- 作業の完了は利用者（または委譲元）が明示的に決める。自動判定しない
+- 作業の完了は利用者（または委譲元）が明示的に決める。自動判定しない（再開する手段の無い `gone` の整理だけは例外。[transcript の無い `gone`](#transcript-の無い-gone)）
 - どの session にも短いメモを残せ、picker で曖昧検索できる
 - pin は進められない待ちの印で、コメントを持ち、明示的に付け外しする
 - PR の監視は pin と独立し、PR の状態変化を検知して監視している session を自動で起こす
@@ -77,10 +77,17 @@ picker の `ctrl-x` の誤操作を戻すための経路で、hook event は `do
 reconcile は、`gone` かつ `open` の session のうち transcript が見つからないと確定したもの（記録された
 path にも `<config dir>/projects/*/<id>.jsonl` にも無い）を `done` にする。プロセスも会話も残っていないので
 switch も resume もできず、`open` のままでは GC にも乗らずに台帳へ残り続けるため。`done` にすれば done 一覧・
-reopen・GC の経路に乗る。transcript を書く前に終わった session（hook は `SessionEnd` だけでも行を作る）や、
+GC の経路に乗る。transcript を書く前に終わった session（hook は `SessionEnd` だけでも行を作る）や、
 Claude Code の transcript 自動削除（`cleanupPeriodDays`）より古い session がこれに当たる。
 
-- 状態は新設しない。done にした後は他の `done` と同じに扱う
+- 状態は新設しない。done にした後は他の `done` と同じに扱う。ただし transcript が見つからないまま reopen
+  しても、reopen は `done_at` だけを消すので、次の reconcile で再び `done` になる
+- 判定するのは、記録された transcript の path がこの config dir（`<config dir>/projects`）の下を指す行だけ。
+  台帳は config dir ごとに分かれず 1 つで、探索はこの config dir しか見ないので、config dir の外を指す行や
+  path の無い行は別の config dir に transcript があるかもしれず、触らない
+- `claude agents` の一覧を読む前に走り、sweep の開始時点で既に `gone` だった行だけを判定する。同じ sweep で
+  一覧に居ないとして閉じた session は、次の sweep で判定する。一覧は別の config dir の session を載せず、
+  生きた session を `gone` と誤ることがある。`gone` は次の hook で `running` に戻れるが `done` は戻らないため
 - 複数の project dir に同じ transcript がある、または探索が「無い」以外の理由で失敗した行は触らない。
   transcript が在りうるため
 - `running` の行は transcript が無くても触らない。プロセスに到達できるため
@@ -226,7 +233,7 @@ background の委譲元も、daemon は最後の client が切れて数秒で終
 ## 一覧と GC
 
 - picker の既定一覧は `open` な session。`gone` は 💤 で区別し、選べば resume する。transcript が
-  解決しても見つからない `gone` は reconcile が `done` にする。reconcile が失敗・skip した回も一覧には出さない（委譲先の祖先としては出る）。`done` は出さず、
+  解決しても見つからない `gone` は reconcile が `done` にする。reconcile が走らなかった・失敗した回も一覧には出さない（委譲先の祖先としては出る）。`done` は出さず、
   `ctrl-r` で切り替える done 一覧（GC 前の `done` を done にした時刻の新しい順）にだけ出る
 - 並び順は state で段を分けず、最後のアクティビティ（`ended` 以外の最新 event の時刻）の新しい順。
   休眠・再起動の `SessionEnd` はこの時刻を動かさないので、休眠した session は止まる前の位置に留まる

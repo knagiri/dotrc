@@ -559,6 +559,14 @@ func Run(args []string) {
 // -- an unreadable roster is no reason to refuse to display the queue.
 func reconcileSweep(conn *sql.DB) {
 	res, err := reconcile.Sweep(conn)
+	// The transcript step runs before the roster is read, so its outcome is
+	// reported even when the roster could not be.
+	if res.NoTranscriptErr != nil {
+		fmt.Fprintln(os.Stderr, "reconcile: marking sessions with no transcript done failed:", res.NoTranscriptErr)
+	}
+	if res.NoTranscript > 0 {
+		fmt.Fprintf(os.Stderr, "done %d session(s) with no transcript\n", res.NoTranscript)
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "reconcile skipped:", err)
 		return
@@ -571,9 +579,6 @@ func reconcileSweep(conn *sql.DB) {
 	}
 	if res.Stopped > 0 {
 		fmt.Fprintf(os.Stderr, "stopped %d done background session(s)\n", res.Stopped)
-	}
-	if res.NoTranscript > 0 {
-		fmt.Fprintf(os.Stderr, "done %d session(s) with no transcript\n", res.NoTranscript)
 	}
 }
 
@@ -823,7 +828,10 @@ func listing(conn *sql.DB, f pickerFlags, asciiMode bool, nowSec int64) (string,
 // unpickable reports a row the open list leaves out: a gone session whose
 // transcript is transcript.Missing. These are the rows reconcile.Sweep marks
 // done (see its doneWithoutTranscript for why, and which rows it leaves), so
-// this only covers a sweep that was skipped or failed before the listing.
+// this only covers a listing whose sweep did not run or failed (--list, the
+// Tab reload, skips it on purpose). A row whose lookup was ambiguous or failed
+// is kept, as it is by the sweep: a transcript may exist, and only a lookup
+// that established absence may hide a row.
 //
 // It acts through forestOpts.Keep, so such a row is still listed when a kept
 // delegate needs it as an ancestor.

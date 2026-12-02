@@ -83,7 +83,8 @@ func TestResolve_Symlinks(t *testing.T) {
 }
 
 // The guards: a session id that is not a plain file name, an empty id and an
-// empty config dir all leave the recorded path unchanged.
+// empty config dir leave the recorded path unchanged and are unknown, not
+// missing: nothing was searched, so absence was not established.
 func TestResolve_Guards(t *testing.T) {
 	cfg := t.TempDir()
 	touch(t, filepath.Join(cfg, "projects", "-a", "x.jsonl"))
@@ -98,8 +99,8 @@ func TestResolve_Guards(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			rec := "/nowhere/rec.jsonl"
 			got := (&Index{configDir: c.dir}).Resolve(rec, c.id)
-			if got.Path != rec || got.Status != Missing {
-				t.Errorf("resolve = %+v, want the recorded path, missing", got)
+			if got.Path != rec || got.Status != Unknown || got.Err == nil {
+				t.Errorf("resolve = %+v, want the recorded path, unknown with an error", got)
 			}
 		})
 	}
