@@ -22,7 +22,10 @@ reconcile が閉じる対象を、transcript の path が一覧の config dir �
 行と、transcript の path が無い行は、一覧に居なくても閉じない。その一覧ではどちらとも判定できないため
 である。別 config dir の行は、その config dir の環境から走った reconcile が閉じる。path の無い行は
 reconcile では閉じず、`SessionEnd`・`ForcedEnd`・休眠でだけ閉じる（hook の upsert は COALESCE で path を
-保持するので、影響は古い行に限られる）。
+保持するので、影響は `transcript_path` を記録する前の版の hook で作られ、その後一度も path 付きの hook を
+受けていない行に限られる）。休眠が対象にするのは一覧に idle として載る生きた session だけなので、その行の
+プロセスが `SessionEnd` を出さずに死ぬと（SIGKILL 等）、同じ pane で `ForcedEnd` が起きない限り running の
+まま残る。
 
 前提をコメントで書くのではなく判定の側に入れたのは、どの環境から reconcile が走るか（picker・定期実行・
 手動）を呼び出し側で揃え続けることはできないためである。PR 監視が生きている session を resume した件は

@@ -24,10 +24,11 @@
 // environment points at, while the ledger holds the sessions of every config
 // dir. So the roster can rule only on the rows whose transcript lies under its
 // own config dir (roster.TranscriptInConfigDir): those it does not list are
-// gone. Every other row -- one recorded under another config dir, or one with
-// no transcript path to tell -- is left alone, because this roster is no
-// evidence about it either way; the sweep run from that row's own config dir
-// is the one that can close it.
+// gone. A row recorded under another config dir is left alone, because this
+// roster is no evidence about it either way; the sweep run from that config
+// dir is the one that can close it. A row with no transcript path names no
+// config dir, so no sweep closes it: it ends through SessionEnd, ForcedEnd or
+// hibernation instead.
 package reconcile
 
 import (
@@ -117,9 +118,10 @@ type Result struct {
 // The transcript step comes first and reads no roster, so it runs when the
 // roster cannot be read or nothing is tracked. It judges only the sessions that
 // were already gone when the sweep started: one this sweep closes below is not
-// marked done in the same sweep, because that close rests on one roster snapshot
-// and is undone by the session's next hook event, while a done is not. Its
-// failure is Result.NoTranscriptErr, not an error.
+// marked done in the same sweep. A close can be undone (the session's next hook
+// event makes it running again) and a done cannot, so a close that rests on the
+// roster is not promoted to done by the same sweep. Its failure is
+// Result.NoTranscriptErr, not an error.
 //
 // A roster that cannot be read is returned as an error, never as an empty
 // roster: "claude agents failed" is not evidence that anything died, and
@@ -129,10 +131,10 @@ type Result struct {
 //
 // It then stops every background session whose work is done while its process
 // is still running (db.DoneButRunning) -- what a cascade leaves behind when it
-// marks a running delegate done. Only a session the roster lists is stopped:
-// one the roster does not list has either just been closed above, runs under
-// another config dir (where `claude stop` from here cannot reach it), or has no
-// transcript path (so it was not closed above and is not stopped either).
+// marks a running delegate done. Only a session the roster lists is stopped. A
+// row it does not list is either one just closed above, or one this roster
+// cannot rule on and so left open (a row of another config dir, which `claude
+// stop` from here cannot reach, or a row with no transcript path).
 func Sweep(conn *sql.DB) (Result, error) {
 	return sweep(conn, liveIDs, Stop)
 }

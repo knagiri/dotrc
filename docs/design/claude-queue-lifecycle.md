@@ -89,8 +89,8 @@ Claude Code の transcript 自動削除（`cleanupPeriodDays`）より古い ses
   台帳は config dir ごとに分かれず 1 つで、探索はこの config dir しか見ないので、config dir の外を指す行や
   path の無い行は別の config dir に transcript があるかもしれず、触らない
 - `claude agents` の一覧を読む前に走り、sweep の開始時点で既に `gone` だった行だけを判定する。同じ sweep で
-  一覧に居ないとして閉じた session は、次の sweep で判定する。その close は一覧の 1 回の読み取りだけに
-  基づく判定で、`gone` は次の hook で `running` に戻れるが `done` は戻らないため
+  一覧に居ないとして閉じた session は、次の sweep で判定する。close は次の hook で `running` に戻せるが
+  `done` は戻せないので、一覧に基づく close を同じ sweep で `done` に昇格させない
 - 複数の project dir に同じ transcript がある、または探索が「無い」以外の理由で失敗した行は触らない。
   transcript が在りうるため
 - `running` の行は transcript が無くても触らない。プロセスに到達できるため
@@ -107,7 +107,10 @@ Claude Code の transcript 自動削除（`cleanupPeriodDays`）より古い ses
   配下にある行だけにする。別の config dir の行と transcript の path が無い行は、一覧に居なくても閉じない。
   別の config dir の行を閉じるのは、その config dir の環境から走った reconcile である。path の無い行は
   reconcile では閉じず、`SessionEnd`・`ForcedEnd`・休眠でだけ閉じる（hook の upsert は COALESCE で
-  path を保持するので、path の無い行は hook が一度も path を届けられなかった古い行に限られる）
+  path を保持するので、path の無い行は、`transcript_path` を記録する前の版の hook で作られ、その後一度も
+  path 付きの hook を受けていない行に限られる）。休眠が対象にするのは一覧に idle として載る生きた
+  session だけなので、path の無い行のプロセスが `SessionEnd` を出さずに死ぬと（SIGKILL 等）、同じ pane で
+  `ForcedEnd` が起きない限り `running` のまま残る
 - 休眠
 - 既存の `ForcedEnd` 経路（同 pane の新 session、picker の switch 失敗）のうち、`/clear` 以外
 

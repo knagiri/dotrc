@@ -339,19 +339,6 @@ func scanRows(rows *sql.Rows) ([]Row, error) {
 	return out, rows.Err()
 }
 
-// LiveSessions returns the ids of the sessions the ledger still considers
-// running, i.e. every row that never got a terminated_at. Ordered oldest first
-// so a reconcile pass reports in a stable order.
-func LiveSessions(conn *sql.DB) ([]string, error) {
-	ids, err := sessionIDs(conn,
-		"SELECT session_id FROM sessions WHERE terminated_at IS NULL ORDER BY started_at, session_id",
-	)
-	if err != nil {
-		return nil, fmt.Errorf("live sessions: %w", err)
-	}
-	return ids, nil
-}
-
 // LiveTranscript is a running row of the ledger with the last non-empty
 // transcript path recorded for it ("" when none was ever recorded).
 type LiveTranscript struct {
