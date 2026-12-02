@@ -86,13 +86,32 @@ func switchClientArgs(client, target string) []string {
 // DisplayMessage shows msg in the status line of client ("" is tmux's
 // current client). Best-effort: it is only ever a notice.
 func DisplayMessage(client, msg string) {
+	_ = exec.Command("tmux", displayMessageArgs(client, msg, 0)...).Run()
+}
+
+// displayMessageArgs is the display-message argv. delayMs > 0 holds the
+// message that long instead of the display-time option (750ms by default);
+// 0 leaves display-time in charge.
+func displayMessageArgs(client, msg string, delayMs int) []string {
 	args := []string{"display-message"}
 	if client != "" {
 		args = append(args, "-c", client)
 	}
+	if delayMs > 0 {
+		args = append(args, "-d", strconv.Itoa(delayMs))
+	}
 	// tmux expands formats in the message, so a '#' in msg is doubled to keep
 	// it literal.
-	_ = exec.Command("tmux", append(args, strings.ReplaceAll(msg, "#", "##"))...).Run()
+	return append(args, strings.ReplaceAll(msg, "#", "##"))
+}
+
+// messageHoldMs is how long DisplayMessage holds a message: a sentence-long
+// reason needs longer to read than display-time's default gives.
+const messageHoldMs = 5000
+
+// DisplayMessage shows msg on tmux's current client for messageHoldMs.
+func (tmuxImpl) DisplayMessage(msg string) {
+	_ = exec.Command("tmux", displayMessageArgs("", msg, messageHoldMs)...).Run()
 }
 
 // OpenSession puts argv in a window of the tmux session called name, creating

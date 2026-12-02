@@ -655,6 +655,7 @@ type fakeMux struct {
 	panes     map[string]bool // PaneExists
 	find      map[int]string  // FindPane
 	serverPID int             // ServerPID; 0 means "no server"
+	messages  []string        // DisplayMessage, in call order
 }
 
 func (f *fakeMux) PaneID() string             { return "" }
@@ -678,6 +679,7 @@ func (f *fakeMux) FindPane(pid int) (string, bool) {
 }
 func (f *fakeMux) PaneExists(target string) bool { return f.panes[target] }
 func (f *fakeMux) ServerPID() (int, bool)        { return f.serverPID, f.serverPID > 0 }
+func (f *fakeMux) DisplayMessage(msg string)     { f.messages = append(f.messages, msg) }
 
 // The ledger's pane column is not identity-checked: PaneExists only proves
 // *some* pane on this server has that id, not that it belongs to the picked

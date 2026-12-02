@@ -729,3 +729,21 @@ func TestCountLines(t *testing.T) {
 		})
 	}
 }
+
+// The message is held for the given delay, addressed to the given client, and
+// a '#' in it stays literal rather than starting a tmux format.
+func TestDisplayMessageArgs(t *testing.T) {
+	for _, c := range []struct {
+		client string
+		delay  int
+		want   []string
+	}{
+		{"", 0, []string{"display-message", "a ##1"}},
+		{"/dev/pts/3", 0, []string{"display-message", "-c", "/dev/pts/3", "a ##1"}},
+		{"", 5000, []string{"display-message", "-d", "5000", "a ##1"}},
+	} {
+		if got := displayMessageArgs(c.client, "a #1", c.delay); !slices.Equal(got, c.want) {
+			t.Errorf("displayMessageArgs(%q, %d) = %q, want %q", c.client, c.delay, got, c.want)
+		}
+	}
+}

@@ -595,7 +595,7 @@ func run(args []string, stdout io.Writer, sweep func(*sql.DB), fzf func(input st
 		sweep(conn)
 	}
 
-	mux := multiplexer.Detect()
+	mux := detectMux()
 
 	// Read the origin pane before anything below can move the client: the
 	// window openers below end with a switch-client of their own, and a pane
@@ -642,17 +642,19 @@ func run(args []string, stdout io.Writer, sweep func(*sql.DB), fzf func(input st
 	if !ok {
 		return
 	}
-	sessionID, transcript := sel.SessionID, sel.Transcript
+	sessionID := sel.SessionID
 
 	// The done list unbinds Enter (modeBind), but a pick can still arrive from
 	// it some other way -- a double-click accepts too. Resuming a done session
 	// would run it with its work still declared finished, out of every list.
 	if isDone(conn, sessionID) {
-		fmt.Fprintf(os.Stderr, "session %s is done: reopen it from the done list (ctrl-r, then ctrl-x) first\n", shortID(sessionID))
+		refuse(mux, fmt.Sprintf("session %s is done: reopen it from the done list (ctrl-r, then ctrl-x) first", shortID(sessionID)))
 		return
 	}
 
-	switch act := DecideAction(describeTarget(mux, sel, roster.List)); act.Kind {
+	target := describeTarget(mux, sel, listRoster)
+	transcript := target.TranscriptPath
+	switch act := DecideAction(target); act.Kind {
 	case "switch":
 		// A failed switch does not terminate the row. Every pane that reaches
 		// here was confirmed present in this server's pane table moments ago
@@ -699,9 +701,25 @@ func run(args []string, stdout io.Writer, sweep func(*sql.DB), fzf func(input st
 		}
 		recordJump(conn, originPane, sessionID)
 	default:
-		fmt.Fprintln(os.Stderr, act.Reason)
+		refuse(mux, act.Reason)
 	}
 }
+
+// refuse reports why a pick did nothing, on stderr and in the multiplexer's
+// message line. stderr alone is not enough: the picker runs in a popup that
+// closes as soon as run returns, taking what was written there with it, so the
+// pick would look like a no-op.
+func refuse(mux multiplexer.Multiplexer, reason string) {
+	fmt.Fprintln(os.Stderr, reason)
+	mux.DisplayMessage("claude-queue: " + reason)
+}
+
+// detectMux and listRoster are the multiplexer and the live roster run uses,
+// package variables so a test can drive run without tmux or a claude binary.
+var (
+	detectMux  = multiplexer.Detect
+	listRoster = roster.List
+)
 
 // listing renders the rows fzf is given, one FormatLine per line, along with
 // the worktree-name cache the pick reuses. ok is false when the listing could
@@ -730,8 +748,14 @@ func listing(conn *sql.DB, f pickerFlags, asciiMode bool, nowSec int64) (string,
 		return "", names, false
 	}
 	filter := db.ListOpts{ShowWorking: f.ShowWorking}
+	transcripts := make(map[string]string, len(rows))
+	for _, r := range rows {
+		transcripts[r.SessionID] = rowTranscriptResolved(r)
+	}
 	opts := forestOpts{
-		Keep:       func(r db.Row) bool { return filter.Includes(r.EffectiveState) },
+		Keep: func(r db.Row) bool {
+			return filter.Includes(r.EffectiveState) && !unpickable(r, transcripts[r.SessionID])
+		},
 		ParentOpen: openSessions(conn),
 		ASCII:      asciiMode,
 		InScope:    inScope,
@@ -749,13 +773,27 @@ func listing(conn *sql.DB, f pickerFlags, asciiMode bool, nowSec int64) (string,
 			prefix = currentMark(asciiMode) + prefix
 		}
 		title := prefixedTitle(prefix, func(cols int) string {
-			return label.DisplayTitle(rowTranscript(l.Row), cols)
+			return label.DisplayTitle(transcripts[l.Row.SessionID], cols)
 		})
 		buf.WriteString(FormatLine(l.Row, title, names.name(rowCwd(l.Row)),
 			refs[shortSessionID(l.Row.SessionID)], l.Row.ParentSessionID.Valid, nowSec, asciiMode))
 		buf.WriteByte('\n')
 	}
 	return buf.String(), names, true
+}
+
+// unpickable reports a row the open list leaves out: a gone session whose
+// transcript is nowhere on disk, even after resolveTranscript. Nothing a pick
+// does reaches it -- there is no process to switch or attach to and no
+// conversation to resume -- so listed it is a row that does nothing when
+// chosen. The typical one is a session that ended before writing a transcript
+// (the hook records a row from SessionEnd alone). A running row is kept
+// whatever its transcript says: its process is still there to reach.
+//
+// It acts through forestOpts.Keep, so such a row is still listed when a kept
+// delegate needs it as an ancestor.
+func unpickable(r db.Row, transcript string) bool {
+	return r.EffectiveState == db.StateGone && !isFile(transcript)
 }
 
 // doneListing is listing for the done list (ctrl-r): the sessions done within
@@ -776,7 +814,7 @@ func doneListing(conn *sql.DB, inScope func(db.Row) bool, names worktreeCache, a
 			continue
 		}
 		title := prefixedTitle("", func(cols int) string {
-			return label.DisplayTitle(rowTranscript(r), cols)
+			return label.DisplayTitle(rowTranscriptResolved(r), cols)
 		})
 		buf.WriteString(FormatLine(r, title, names.name(rowCwd(r)), refs[shortSessionID(r.SessionID)], false, nowSec, asciiMode))
 		buf.WriteByte('\n')
@@ -844,7 +882,8 @@ func isDone(conn *sql.DB, sessionID string) bool {
 
 // describeTarget gathers the state DecideAction routes on: the reachable pane,
 // the live roster's view of the session, and whether the resume preconditions
-// hold on disk.
+// hold on disk. TranscriptPath is the recorded path after sessionTranscript, so
+// a transcript the ledger names wrongly but that is on disk elsewhere is found.
 //
 // The roster is read once here for both the pane lookup and the routing, since
 // each read costs a subprocess. It is read for the single picked row only: the
@@ -854,7 +893,8 @@ func isDone(conn *sql.DB, sessionID string) bool {
 // and sessionproc.WaitGone take their dependency as an argument: so the routing
 // can be asserted without a claude binary in the loop.
 func describeTarget(mux multiplexer.Multiplexer, sel selection, list func() ([]roster.Agent, error)) Target {
-	sessionID, ledgerPane, cwd, transcript := sel.SessionID, sel.Pane, sel.Cwd, sel.Transcript
+	sessionID, ledgerPane, cwd := sel.SessionID, sel.Pane, sel.Cwd
+	transcript := sessionTranscript(sel.Transcript, sessionID)
 	agents, err := list()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "roster lookup skipped:", err)
