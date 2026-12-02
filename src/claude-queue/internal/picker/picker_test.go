@@ -656,6 +656,13 @@ type fakeMux struct {
 	find      map[int]string  // FindPane
 	serverPID int             // ServerPID; 0 means "no server"
 	messages  []string        // DisplayMessage, in call order
+	opened    []openedSession // OpenSession, in call order
+}
+
+// openedSession is one OpenSession call.
+type openedSession struct {
+	name, cwd, window string
+	argv              []string
 }
 
 func (f *fakeMux) PaneID() string             { return "" }
@@ -664,6 +671,7 @@ func (f *fakeMux) RefreshStatus()             {}
 func (f *fakeMux) Switch(target string) error { return nil }
 
 func (f *fakeMux) OpenSession(name, cwd, window, originPane string, a []string) error {
+	f.opened = append(f.opened, openedSession{name, cwd, window, a})
 	return nil
 }
 
@@ -866,6 +874,9 @@ func TestWindowNameFor(t *testing.T) {
 // describeTarget reads the roster once, for the pane lookup and the routing
 // both, and routes a live background session to attach.
 func TestDescribeTarget_ReadsTheRosterOnce(t *testing.T) {
+	// describeTarget looks the transcript up under the config dir; keep the
+	// real home out of it.
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
 	sel := selection{SessionID: testUUID, Cwd: "/w/a", Transcript: "/t/a.jsonl"}
 
 	reads := 0
@@ -886,20 +897,46 @@ func TestDescribeTarget_ReadsTheRosterOnce(t *testing.T) {
 	}
 }
 
-// A transcript recorded outside the config dir the launched claude reads is
-// flagged, and the resume is refused with that reason.
+// A transcript outside the config dir the launched claude reads is flagged, and
+// the resume is refused with that reason. The check runs on the resolved path:
+// a recorded path in another config dir that is not on disk, with exactly one
+// copy under the current one, is resumable; one that exists there is foreign.
 func TestDescribeTarget_TranscriptOutsideConfigDir(t *testing.T) {
-	t.Setenv("CLAUDE_CONFIG_DIR", "/cfg/a")
+	cfg, other := t.TempDir(), t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", cfg)
 	list := func() ([]roster.Agent, error) { return nil, nil }
-	for tr, foreign := range map[string]bool{
-		"/cfg/a/projects/-w/s.jsonl": false,
-		"/cfg/b/projects/-w/s.jsonl": true,
-	} {
-		got := describeTarget(&fakeMux{}, selection{SessionID: testUUID, Cwd: "/w/a", Transcript: tr}, list)
-		if got.TranscriptForeign != foreign {
-			t.Errorf("%s: TranscriptForeign = %v, want %v", tr, got.TranscriptForeign, foreign)
+	name := testUUID + ".jsonl"
+	inOther := filepath.Join(other, "projects", "-w", name)
+
+	t.Run("recorded outside and missing, one copy inside", func(t *testing.T) {
+		inside := filepath.Join(cfg, "projects", "-w", name)
+		touch(t, inside)
+		got := describeTarget(&fakeMux{}, selection{SessionID: testUUID, Cwd: cfg, Transcript: inOther}, list)
+		if got.TranscriptPath != inside || got.TranscriptForeign {
+			t.Fatalf("target = %+v, want the copy under the current config dir, not foreign", got)
 		}
-	}
+		if act := DecideAction(got); act.Kind != "resume" {
+			t.Errorf("action = %+v, want resume", act)
+		}
+		if err := os.Remove(inside); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("recorded outside and on disk", func(t *testing.T) {
+		touch(t, inOther)
+		got := describeTarget(&fakeMux{}, selection{SessionID: testUUID, Cwd: cfg, Transcript: inOther}, list)
+		if !got.TranscriptForeign || got.TranscriptPath != inOther {
+			t.Errorf("target = %+v, want the recorded path flagged foreign", got)
+		}
+	})
+	t.Run("recorded inside", func(t *testing.T) {
+		inside := filepath.Join(cfg, "projects", "-w", name)
+		touch(t, inside)
+		got := describeTarget(&fakeMux{}, selection{SessionID: testUUID, Cwd: cfg, Transcript: inside}, list)
+		if got.TranscriptForeign {
+			t.Errorf("TranscriptForeign = true for a path under the config dir")
+		}
+	})
 	tg := Target{SessionID: testUUID, RosterOK: true, Cwd: "/w", CwdExists: true, TranscriptPath: "/cfg/b/projects/s.jsonl", TranscriptExists: true, TranscriptForeign: true}
 	if act := DecideAction(tg); act.Kind != "none" || !strings.Contains(act.Reason, "outside the current config dir") {
 		t.Errorf("action = %+v, want none with the config dir reason", act)

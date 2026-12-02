@@ -209,7 +209,7 @@ background の委譲元も、daemon は最後の client が切れて数秒で終
 ## 一覧と GC
 
 - picker の既定一覧は `open` な session。`gone` は 💤 で区別し、選べば resume する。transcript が
-  どこにも無い `gone` は resume できず選んでも何も起きないので出さない（委譲先の祖先としては出る）。`done` は出さず、
+  解決しても見つからない `gone` は switch・attach・resume のどれも取れないので出さない（委譲先の祖先としては出る）。`done` は出さず、
   `ctrl-r` で切り替える done 一覧（GC 前の `done` を done にした時刻の新しい順）にだけ出る
 - 並び順は state で段を分けず、最後のアクティビティ（`ended` 以外の最新 event の時刻）の新しい順。
   休眠・再起動の `SessionEnd` はこの時刻を動かさないので、休眠した session は止まる前の位置に留まる
