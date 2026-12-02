@@ -415,31 +415,82 @@ func TestDeliver_GoneButListedStopRefusedNotResumed(t *testing.T) {
 	for name, w := range map[string]*world{
 		"not idle":  {latest: "working", agents: agents},
 		"on screen": {latest: "idle_done", visible: true, agents: agents},
+		// The ledger writes gone with an ended event, so this is the usual
+		// state of a gone session that is still listed.
+		"ended": {latest: "ended", agents: agents},
 	} {
 		err := Deliver(pin(t), "m", w.deps())
 		if !hibernate.IsSkip(err) {
 			t.Errorf("%s: err = %v, want a skip", name, err)
 		}
-		if n := len(w.ran) + len(w.ended) + len(w.stopped); n != 0 {
+		if n := len(w.ran) + len(w.ended) + len(w.stopped) + len(w.killed); n != 0 {
 			t.Errorf("%s: acted anyway: ran %q ended %v stopped %v", name, w.ran, w.ended, w.stopped)
 		}
 	}
 }
 
-// A gone session whose listing cannot be read may still be running, so it is
-// not resumed (that would fork it) and nothing is launched.
-func TestDeliver_GoneListingUnreadableSkipped(t *testing.T) {
-	for _, kind := range []string{db.KindInteractive, db.KindBackground} {
-		w := &world{listErr: errors.New("claude agents: boom")}
-		p := pin(t)
-		p.Kind = kind
-		err := Deliver(p, "m", w.deps())
-		if !hibernate.IsSkip(err) || !strings.Contains(err.Error(), "listing") {
-			t.Errorf("%s: err = %v", kind, err)
+// A session whose listing cannot be read may still be running, so it is not
+// resumed (that would fork it) and nothing is launched, whichever the ledger
+// says.
+func TestDeliver_ListingUnreadableSkipped(t *testing.T) {
+	for _, gone := range []bool{true, false} {
+		for _, kind := range []string{db.KindInteractive, db.KindBackground} {
+			w := &world{listErr: errors.New("claude agents: boom")}
+			p := pin(t)
+			p.Kind = kind
+			p.Gone = gone
+			err := Deliver(p, "m", w.deps())
+			if !hibernate.IsSkip(err) || !strings.Contains(err.Error(), "listing") {
+				t.Errorf("gone=%v %s: err = %v", gone, kind, err)
+			}
+			if n := len(w.ran) + len(w.ended) + len(w.stopped) + len(w.killed); n != 0 {
+				t.Errorf("gone=%v %s: acted anyway: ran %q ended %v stopped %v", gone, kind, w.ran, w.ended, w.stopped)
+			}
 		}
-		if n := len(w.ran) + len(w.ended) + len(w.stopped); n != 0 {
-			t.Errorf("%s: acted anyway: ran %q ended %v stopped %v", kind, w.ran, w.ended, w.stopped)
+	}
+}
+
+// A session the ledger has as running but the listing does not have exactly
+// once is not resumed: it cannot be told apart from a live one.
+func TestDeliver_RunningNotListedOnceSkipped(t *testing.T) {
+	other := roster.Agent{SessionID: "otheraaa-3333", PID: stray, Kind: roster.KindBackground, Status: roster.StatusIdle}
+	mine := roster.Agent{SessionID: sid, PID: stray, Kind: roster.KindBackground, Status: roster.StatusIdle}
+	for name, c := range map[string]struct {
+		gone    bool
+		agents  []roster.Agent
+		contain string
+	}{
+		"running, absent":    {false, []roster.Agent{other}, "listed 0 times"},
+		"gone, listed twice": {true, []roster.Agent{mine, mine}, "listed 2 times"},
+	} {
+		for _, kind := range []string{db.KindInteractive, db.KindBackground} {
+			w := &world{latest: "idle_done", agents: c.agents}
+			p := pin(t)
+			p.Kind = kind
+			p.Gone = c.gone
+			err := Deliver(p, "m", w.deps())
+			if !hibernate.IsSkip(err) || !strings.Contains(err.Error(), c.contain) {
+				t.Errorf("%s/%s: err = %v, want a skip with %q", name, kind, err, c.contain)
+			}
+			if n := len(w.ran) + len(w.ended) + len(w.stopped) + len(w.killed); n != 0 {
+				t.Errorf("%s/%s: acted anyway: ran %q ended %v stopped %v killed %v", name, kind, w.ran, w.ended, w.stopped, w.killed)
+			}
 		}
+	}
+}
+
+// A listed session whose listing kind is background is skipped before it is
+// stopped when there is no claude daemon to resume it into.
+func TestDeliver_GoneListedBackgroundNoDaemonSkippedBeforeStop(t *testing.T) {
+	w := &world{latest: "idle_done", noDaemon: true, agents: []roster.Agent{{SessionID: sid, PID: stray, Kind: roster.KindBackground, Status: roster.StatusIdle}}}
+	p := pin(t)
+	p.Kind = db.KindInteractive
+	err := Deliver(p, "m", w.deps())
+	if !hibernate.IsSkip(err) || !strings.Contains(err.Error(), "no claude daemon") {
+		t.Fatalf("err = %v", err)
+	}
+	if n := len(w.ran) + len(w.ended) + len(w.stopped) + len(w.killed); n != 0 {
+		t.Errorf("acted anyway: ran %q ended %v stopped %v killed %v", w.ran, w.ended, w.stopped, w.killed)
 	}
 }
 

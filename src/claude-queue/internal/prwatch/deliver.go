@@ -104,16 +104,24 @@ func RealDeps(hd hibernate.Deps, runningDelegates func() (map[string]int, error)
 //   - its window is on screen in an attached client: the person is there, and
 //     the PR will still say the same thing when they leave.
 //
-// Whether the session is running is read from the `claude agents` listing
-// (Hibernate.List), not from p.Gone. The ledger's gone is not evidence that no
-// process is left: a running session can be recorded as gone, and resuming a
-// session that is still running makes claude fork it into a new session id
-// that the delivery never reaches, so the PR watch would deliver again and
-// fork again. So a watch whose session is listed is stopped first even when
-// the ledger has it as gone, and when the listing cannot be read nothing is
-// launched. Only a session the listing lacks is resumed directly; for one
-// that is listed, the listing's kind decides between a tmux window and
-// `claude --bg`.
+// The session counts as running when either the ledger or the `claude agents`
+// listing says so. The ledger's gone is not evidence that no process is left:
+// a running session can be recorded as gone, and resuming a session that is
+// still running makes claude fork it into a new session id that the delivery
+// never reaches, so the PR watch would deliver again and fork again. So a
+// session the listing has goes through the stop even when the ledger has it
+// as gone, and when the listing cannot be read nothing is launched. Only a
+// session the ledger has as gone and the listing lacks is resumed directly;
+// for one that is listed, the listing's kind decides between a tmux window and
+// `claude --bg`. A session the ledger has as running but the listing does not
+// have exactly once is skipped by candidate, not resumed.
+//
+// The stop conditions are the same for a gone-but-listed session as for a
+// running one. The ledger writes gone by inserting an ended event (and
+// SessionEnd), so the latest event of such a session is normally "ended", not
+// idle_done: it is skipped as not idle and not resumed (which would fork it)
+// until a later hook event, such as idle_done, brings the ledger back from gone
+// and it goes through the ordinary running path.
 //
 // The transcript must also be under the config dir the launched claude reads
 // (a resume elsewhere opens an empty session under the same id). The cwd and
@@ -158,9 +166,9 @@ func Deliver(p db.PRWatch, msg string, deps Deps) error {
 	if err != nil {
 		return &hibernate.SkipError{Reason: fmt.Sprintf("cannot read the listing: %v", err)}
 	}
-	// A watch whose session the ledger has as running goes through the stop
-	// even when the listing lacks it (candidate skips it then), and so does one
-	// the ledger has as gone but the listing still has.
+	// A session the ledger has as running, or that the listing has, takes the
+	// candidate-then-stop path. Candidate skips it, and nothing is stopped,
+	// unless the listing has it exactly once.
 	running := !p.Gone || listed(agents, p.SessionID)
 	background := p.Kind == db.KindBackground
 	var c hibernate.Candidate
@@ -238,8 +246,8 @@ func listed(agents []roster.Agent, sessionID string) bool {
 }
 
 // candidate is the hibernate.Candidate that stops the running session p: its
-// process from agents (the `claude agents` listing), and its latest idle_done event,
-// which hibernation re-checks before it stops anything.
+// process from agents (the `claude agents` listing), and its latest idle_done
+// event, which hibernation re-checks before it stops anything.
 func candidate(p db.PRWatch, agents []roster.Agent, hd hibernate.Deps) (hibernate.Candidate, error) {
 	var found []roster.Agent
 	for _, a := range agents {
