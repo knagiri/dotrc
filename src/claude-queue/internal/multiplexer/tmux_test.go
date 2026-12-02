@@ -1,6 +1,8 @@
 package multiplexer
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -727,5 +729,47 @@ func TestCountLines(t *testing.T) {
 				t.Errorf("countLines(%q) = %d, want %d", tt.out, got, tt.want)
 			}
 		})
+	}
+}
+
+// The message is held for the given delay, addressed to the given client, and
+// a '#' in it stays literal rather than starting a tmux format.
+func TestDisplayMessageArgs(t *testing.T) {
+	for _, c := range []struct {
+		client string
+		delay  int
+		want   []string
+	}{
+		{"", 0, []string{"display-message", "a ##1"}},
+		{"/dev/pts/3", 0, []string{"display-message", "-c", "/dev/pts/3", "a ##1"}},
+		{"", 5000, []string{"display-message", "-d", "5000", "a ##1"}},
+	} {
+		if got := displayMessageArgs(c.client, "a #1", c.delay); !slices.Equal(got, c.want) {
+			t.Errorf("displayMessageArgs(%q, %d) = %q, want %q", c.client, c.delay, got, c.want)
+		}
+	}
+}
+
+// DisplayMessage holds the message for messageHoldMs (-d 5000) and passes the
+// text after the options, with '#' doubled.
+func TestTmuxDisplayMessageHoldsFiveSeconds(t *testing.T) {
+	dir := t.TempDir()
+	out := filepath.Join(dir, "args")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$FAKE_TMUX_OUT\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FAKE_TMUX_OUT", out)
+
+	tmuxImpl{}.DisplayMessage("claude-queue: not #1")
+
+	raw, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatalf("fake tmux was not run: %v", err)
+	}
+	want := []string{"display-message", "-d", "5000", "claude-queue: not ##1"}
+	if got := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n"); !slices.Equal(got, want) {
+		t.Errorf("tmux argv = %q, want %q", got, want)
 	}
 }

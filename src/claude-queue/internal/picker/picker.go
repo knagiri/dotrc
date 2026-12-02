@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -268,7 +269,9 @@ func rowCwd(row db.Row) string {
 }
 
 // rowTranscript unwraps transcript_path the same way; "" means the ledger never
-// recorded one, which the resume path treats as "nothing to resume".
+// recorded one. It is the recorded path only: the lookup in transcript.go
+// resolves "" (and a path that is not on disk) to the transcript found under
+// the config dir, if there is one.
 func rowTranscript(row db.Row) string {
 	if row.TranscriptPath.Valid {
 		return row.TranscriptPath.String
@@ -302,7 +305,7 @@ type Target struct {
 	SessionID      string // full UUID as the ledger holds it
 	Pane           string // pane confirmed reachable on this server, or ""
 	Cwd            string
-	TranscriptPath string
+	TranscriptPath string // after resolveTranscript: the recorded path or the one found
 
 	// RosterOK distinguishes "the roster says this session is not running"
 	// from "the roster could not be read", which is the same distinction
@@ -327,10 +330,17 @@ type Target struct {
 	DuplicatePIDs []int
 
 	TranscriptExists bool
-	// TranscriptForeign: the recorded transcript is outside the config dir the
+	// TranscriptForeign: the resolved transcript is outside the config dir the
 	// launched claude reads, so a resume would not find it.
 	TranscriptForeign bool
 	CwdExists         bool
+
+	// TranscriptCandidates lists every match when the transcript was found in
+	// several project dirs (TranscriptPath is then the recorded path, which is
+	// not on disk). TranscriptLookupErr is a lookup failure that is not
+	// "not there"; the transcript may exist.
+	TranscriptCandidates []string
+	TranscriptLookupErr  error
 }
 
 // Action is what selecting a picker row should do.
@@ -416,10 +426,14 @@ func DecideAction(t Target) Action {
 // recorded a path is only half the check.
 func resumeBlocked(t Target) string {
 	switch {
+	case len(t.TranscriptCandidates) > 1:
+		return "cannot resume: transcript found in several project dirs: " + projectDirNames(t.TranscriptCandidates)
+	case t.TranscriptLookupErr != nil:
+		return "cannot resume: transcript lookup failed: " + t.TranscriptLookupErr.Error()
 	case t.TranscriptPath == "":
-		return "cannot resume: the ledger recorded no transcript path for this session"
+		return "cannot resume: the ledger recorded no transcript path for this session and none was found under the config dir"
 	case !t.TranscriptExists:
-		return "cannot resume: transcript " + t.TranscriptPath + " is not on disk (the session ended before writing one)"
+		return "cannot resume: transcript " + t.TranscriptPath + " is not on disk (the session may have ended before writing one)"
 	case t.TranscriptForeign:
 		return "cannot resume: transcript " + t.TranscriptPath + " is outside the current config dir"
 	case t.Cwd == "":
@@ -428,6 +442,15 @@ func resumeBlocked(t Target) string {
 		return "cannot resume: working directory " + t.Cwd + " no longer exists (its worktree was reaped)"
 	}
 	return ""
+}
+
+// projectDirNames lists the project dir each transcript path sits in.
+func projectDirNames(paths []string) string {
+	names := make([]string, len(paths))
+	for i, p := range paths {
+		names[i] = filepath.Base(filepath.Dir(p))
+	}
+	return strings.Join(names, ", ")
 }
 
 // windowNameFor names the window a pick opens after what the session is
@@ -595,7 +618,7 @@ func run(args []string, stdout io.Writer, sweep func(*sql.DB), fzf func(input st
 		sweep(conn)
 	}
 
-	mux := multiplexer.Detect()
+	mux := detectMux()
 
 	// Read the origin pane before anything below can move the client: the
 	// window openers below end with a switch-client of their own, and a pane
@@ -642,17 +665,19 @@ func run(args []string, stdout io.Writer, sweep func(*sql.DB), fzf func(input st
 	if !ok {
 		return
 	}
-	sessionID, transcript := sel.SessionID, sel.Transcript
+	sessionID := sel.SessionID
 
 	// The done list unbinds Enter (modeBind), but a pick can still arrive from
 	// it some other way -- a double-click accepts too. Resuming a done session
 	// would run it with its work still declared finished, out of every list.
 	if isDone(conn, sessionID) {
-		fmt.Fprintf(os.Stderr, "session %s is done: reopen it from the done list (ctrl-r, then ctrl-x) first\n", shortID(sessionID))
+		refuse(mux, fmt.Sprintf("session %s is done: reopen it from the done list (ctrl-r, then ctrl-x) first", shortID(sessionID)))
 		return
 	}
 
-	switch act := DecideAction(describeTarget(mux, sel, roster.List)); act.Kind {
+	target := describeTarget(mux, sel, listRoster)
+	transcript := target.TranscriptPath
+	switch act := DecideAction(target); act.Kind {
 	case "switch":
 		// A failed switch does not terminate the row. Every pane that reaches
 		// here was confirmed present in this server's pane table moments ago
@@ -661,7 +686,7 @@ func run(args []string, stdout io.Writer, sweep func(*sql.DB), fzf func(input st
 		// the session died. Closing rows is reconcile.Sweep's job, and it
 		// decides from the authoritative roster instead of from a guess.
 		if err := mux.Switch(act.Pane); err != nil {
-			fmt.Fprintf(os.Stderr, "switch to %s failed: %v\n", act.Pane, err)
+			refuse(mux, fmt.Sprintf("switch to %s failed: %v", act.Pane, err))
 			return
 		}
 		recordJump(conn, originPane, sessionID)
@@ -677,7 +702,7 @@ func run(args []string, stdout io.Writer, sweep func(*sql.DB), fzf func(input st
 		// and the manual command still works.
 		argv := []string{"claude", "attach", act.Short}
 		if err := mux.OpenSession(names.name(act.Cwd), act.Cwd, windowNameFor(transcript, sessionID, "attach"), originPane, argv); err != nil {
-			fmt.Fprintf(os.Stderr, "open session failed: %v\nrun: %s\n", err, strings.Join(argv, " "))
+			refuse(mux, fmt.Sprintf("open session failed: %v; run: %s", err, strings.Join(argv, " ")))
 			return
 		}
 		recordJump(conn, originPane, sessionID)
@@ -688,20 +713,36 @@ func run(args []string, stdout io.Writer, sweep func(*sql.DB), fzf func(input st
 		// form is what `claude attach` takes, not this.
 		if act.KillPID != 0 {
 			if err := sessionproc.End(act.KillPID, act.Resume); err != nil {
-				fmt.Fprintf(os.Stderr, "not resuming: %v\n", err)
+				refuse(mux, fmt.Sprintf("not resuming: %v", err))
 				return
 			}
 		}
 		argv := []string{"claude", "--resume", act.Resume}
 		if err := mux.OpenSession(names.name(act.Cwd), act.Cwd, windowNameFor(transcript, sessionID, "resume"), originPane, argv); err != nil {
-			fmt.Fprintf(os.Stderr, "open session failed: %v\nrun: cd %s && %s\n", err, act.Cwd, strings.Join(argv, " "))
+			refuse(mux, fmt.Sprintf("open session failed: %v; run: cd %s && %s", err, act.Cwd, strings.Join(argv, " ")))
 			return
 		}
 		recordJump(conn, originPane, sessionID)
 	default:
-		fmt.Fprintln(os.Stderr, act.Reason)
+		refuse(mux, act.Reason)
 	}
 }
+
+// refuse reports why a pick did nothing (a refused action or a failed one), on
+// stderr and in the multiplexer's message line. stderr alone is not enough: the picker runs in a popup that
+// closes as soon as run returns, taking what was written there with it, so the
+// pick would look like a no-op.
+func refuse(mux multiplexer.Multiplexer, reason string) {
+	fmt.Fprintln(os.Stderr, reason)
+	mux.DisplayMessage("claude-queue: " + reason)
+}
+
+// detectMux and listRoster are the multiplexer and the live roster run uses,
+// package variables so a test can drive run without tmux or a claude binary.
+var (
+	detectMux  = multiplexer.Detect
+	listRoster = roster.List
+)
 
 // listing renders the rows fzf is given, one FormatLine per line, along with
 // the worktree-name cache the pick reuses. ok is false when the listing could
@@ -730,8 +771,25 @@ func listing(conn *sql.DB, f pickerFlags, asciiMode bool, nowSec int64) (string,
 		return "", names, false
 	}
 	filter := db.ListOpts{ShowWorking: f.ShowWorking}
+	// One index for the whole listing: the projects/ scan runs at most once,
+	// however many rows have a recorded transcript that is not on disk.
+	idx := newTranscriptIndex()
+	lookups := make(map[string]transcriptLookup, len(rows))
+	var lookupErr error
+	for _, r := range rows {
+		l := idx.resolveRow(r)
+		lookups[r.SessionID] = l
+		if l.Err != nil && lookupErr == nil {
+			lookupErr = l.Err
+		}
+	}
+	if lookupErr != nil {
+		reportLookupError(lookupErr)
+	}
 	opts := forestOpts{
-		Keep:       func(r db.Row) bool { return filter.Includes(r.EffectiveState) },
+		Keep: func(r db.Row) bool {
+			return filter.Includes(r.EffectiveState) && !unpickable(r, lookups[r.SessionID])
+		},
 		ParentOpen: openSessions(conn),
 		ASCII:      asciiMode,
 		InScope:    inScope,
@@ -749,13 +807,29 @@ func listing(conn *sql.DB, f pickerFlags, asciiMode bool, nowSec int64) (string,
 			prefix = currentMark(asciiMode) + prefix
 		}
 		title := prefixedTitle(prefix, func(cols int) string {
-			return label.DisplayTitle(rowTranscript(l.Row), cols)
+			return label.DisplayTitle(lookups[l.Row.SessionID].Path, cols)
 		})
 		buf.WriteString(FormatLine(l.Row, title, names.name(rowCwd(l.Row)),
 			refs[shortSessionID(l.Row.SessionID)], l.Row.ParentSessionID.Valid, nowSec, asciiMode))
 		buf.WriteByte('\n')
 	}
 	return buf.String(), names, true
+}
+
+// unpickable reports a row the open list leaves out: a gone session whose
+// transcript was not found, even after resolution. Switch, attach and resume
+// are all impossible for it -- there is no process to switch or attach to and
+// no conversation to resume -- so it is not listed. The typical one is a
+// session that ended before writing a transcript (the hook records a row from
+// SessionEnd alone). A running row is kept whatever its transcript says: its
+// process is still there to reach. A row whose transcript lookup was ambiguous
+// or failed is kept too: a transcript may exist, and only a lookup that
+// established absence may hide a row.
+//
+// It acts through forestOpts.Keep, so such a row is still listed when a kept
+// delegate needs it as an ancestor.
+func unpickable(r db.Row, l transcriptLookup) bool {
+	return r.EffectiveState == db.StateGone && l.Status == transcriptMissing
 }
 
 // doneListing is listing for the done list (ctrl-r): the sessions done within
@@ -770,13 +844,14 @@ func doneListing(conn *sql.DB, inScope func(db.Row) bool, names worktreeCache, a
 		return "", names, false
 	}
 	refs := treeRefs(conn)
+	idx := newTranscriptIndex()
 	var buf bytes.Buffer
 	for _, r := range rows {
 		if inScope != nil && !inScope(r) {
 			continue
 		}
 		title := prefixedTitle("", func(cols int) string {
-			return label.DisplayTitle(rowTranscript(r), cols)
+			return label.DisplayTitle(idx.resolveRow(r).Path, cols)
 		})
 		buf.WriteString(FormatLine(r, title, names.name(rowCwd(r)), refs[shortSessionID(r.SessionID)], false, nowSec, asciiMode))
 		buf.WriteByte('\n')
@@ -844,7 +919,8 @@ func isDone(conn *sql.DB, sessionID string) bool {
 
 // describeTarget gathers the state DecideAction routes on: the reachable pane,
 // the live roster's view of the session, and whether the resume preconditions
-// hold on disk.
+// hold on disk. TranscriptPath is the recorded path after resolveTranscript, so
+// a transcript the ledger names wrongly but that is on disk elsewhere is found.
 //
 // The roster is read once here for both the pane lookup and the routing, since
 // each read costs a subprocess. It is read for the single picked row only: the
@@ -854,7 +930,12 @@ func isDone(conn *sql.DB, sessionID string) bool {
 // and sessionproc.WaitGone take their dependency as an argument: so the routing
 // can be asserted without a claude binary in the loop.
 func describeTarget(mux multiplexer.Multiplexer, sel selection, list func() ([]roster.Agent, error)) Target {
-	sessionID, ledgerPane, cwd, transcript := sel.SessionID, sel.Pane, sel.Cwd, sel.Transcript
+	sessionID, ledgerPane, cwd := sel.SessionID, sel.Pane, sel.Cwd
+	lookup := resolveTranscript(sel.Transcript, sessionID)
+	transcript := lookup.Path
+	if lookup.Err != nil {
+		reportLookupError(lookup.Err)
+	}
 	agents, err := list()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "roster lookup skipped:", err)
@@ -868,9 +949,12 @@ func describeTarget(mux multiplexer.Multiplexer, sel selection, list func() ([]r
 		TranscriptPath: transcript,
 		RosterOK:       err == nil,
 
-		TranscriptExists:  isFile(transcript),
+		TranscriptExists:  lookup.Status == transcriptFound,
 		TranscriptForeign: transcript != "" && !roster.TranscriptInConfigDir(transcript),
 		CwdExists:         isDir(cwd),
+
+		TranscriptCandidates: lookup.Candidates,
+		TranscriptLookupErr:  lookup.Err,
 	}
 	matches := sessionproc.AgentsFor(agents, sessionID)
 	t.RosterMatches = len(matches)

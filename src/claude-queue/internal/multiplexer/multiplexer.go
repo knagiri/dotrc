@@ -63,6 +63,10 @@ type Multiplexer interface {
 	// caller can tell a pane of this server from a pane of another one.
 	// Reports false when there is no server to ask.
 	ServerPID() (int, bool)
+	// DisplayMessage shows msg to the user in the multiplexer's own message
+	// line, where it outlives the process that wrote it. Best-effort, and a
+	// no-op where there is no such line.
+	DisplayMessage(msg string)
 }
 
 // Detect selects an implementation based on environment variables.
@@ -114,3 +118,5 @@ func (noopImpl) PaneExists(target string) bool { return false }
 // it to decide whether a session's pane lives elsewhere; without a server of our
 // own there is nothing to compare against.
 func (noopImpl) ServerPID() (int, bool) { return 0, false }
+
+func (noopImpl) DisplayMessage(msg string) {}
