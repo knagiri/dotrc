@@ -209,7 +209,11 @@ func Deliver(p db.PRWatch, msg string, deps Deps) error {
 		background = c.Kind == roster.KindBackground
 	}
 	if err := hostUp(p, background, deps); err != nil {
-		return goneListed(p, err)
+		// Only a session the listing has disagrees with the ledger's gone.
+		if running {
+			return goneListed(p, err)
+		}
+		return err
 	}
 	if running {
 		if err := hibernate.Hibernate(c, deps.Hibernate); err != nil {

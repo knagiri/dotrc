@@ -1039,6 +1039,10 @@ func TestDeliver_NoHostSkipped(t *testing.T) {
 		if !hibernate.IsSkip(err) || !strings.Contains(err.Error(), tc.inMsg) {
 			t.Errorf("%s: err = %v", tc.name, err)
 		}
+		// A gone session the listing lacks is not "gone but listed".
+		if tc.gone && err != nil && strings.Contains(err.Error(), "the ledger has it as gone") {
+			t.Errorf("%s: names a listing that does not have it: %v", tc.name, err)
+		}
 		if n := len(tc.w.ran) + len(tc.w.ended) + len(tc.w.stopped); n != 0 {
 			t.Errorf("%s: acted anyway: ran %q ended %v stopped %v", tc.name, tc.w.ran, tc.w.ended, tc.w.stopped)
 		}
