@@ -38,12 +38,17 @@ spawn から 0.5 秒後に signal で落ちている。
 daemon が既に動いていたので、daemon 停止中に `KillMode=process` で job が生き残ることは再現して
 いない。
 
+## 既知の限界
+
+`KillMode=process` で job が生き残ると、daemon も unit の cgroup と引き継いだ env だけの環境で
+常駐し続けうる（未検証）。daemon 停止中の発火を再現していないので、残り方も確かめていない。
+
 ## 直し方
 
 - unit に `KillMode=process` を付ける。main process（既に終了している）だけが kill 対象になり、
   cgroup に残る daemon と job は生き残る
 - 仕込みを agent がその都度組み立てず、`bin/claude-schedule-bg` に固定する（`KillMode=process`、
-  `RemainAfterElapse=no`、PATH / HOME の引き継ぎ、claude の絶対パス解決、同名 unit の拒否、
+  `RemainAfterElapse=no`、PATH / HOME / CLAUDE_CONFIG_DIR の引き継ぎ、claude の絶対パス解決、同名 unit の拒否、
   登録の確認）
 
 ## 反映先
