@@ -2,7 +2,7 @@
 
 ## 目的
 
-claude-queue の台帳は、session の「プロセスが生きているか」と「作業が終わったか」を
+claude-queue の queue DB は、session の「プロセスが生きているか」と「作業が終わったか」を
 `sessions.terminated_at` の 1 本で表している。ホスト再起動・`/clear`・background の自然消滅は
 プロセスが消えただけで作業は終わっていないが、いずれも `terminated_at` が立ち、一覧から外れる。
 pin（`waiting_event_id`）は最新 event に紐づくので終了 event で外れ、resumable 一覧は親子関係も
@@ -56,7 +56,7 @@ session は kind（`interactive` / `background`）を持ち、状態は独立し
 | interactive | `SessionEnd` の `reason: prompt_input_exit`（Ctrl-C / `/exit`） |
 | interactive | picker からの完了操作 |
 | interactive | `/clear`（古い session id が `done` になる。利用者は別作業を新しい session で始める運用なので、`/clear` は完了とみなす） |
-| background | `claude-stop-bg` で閉じたとき。`claude stop` 由来の `SessionEnd` は `reason: other` で再起動時の SIGTERM と区別できないので、`claude-stop-bg` が台帳へ完了を書き、`claude agents` の一覧に居れば続けて stop する（休眠で既に `gone` の子にも効くよう、一覧に居ないことを拒否理由にしない）。interactive（kind 不明を含む）は一覧に居ても居なくても拒否し、done を書かない |
+| background | `claude-stop-bg` で閉じたとき。`claude stop` 由来の `SessionEnd` は `reason: other` で再起動時の SIGTERM と区別できないので、`claude-stop-bg` が queue DB へ完了を書き、`claude agents` の一覧に居れば続けて stop する（休眠で既に `gone` の子にも効くよう、一覧に居ないことを拒否理由にしない）。interactive（kind 不明を含む）は一覧に居ても居なくても拒否し、done を書かない |
 | 非対話（`claude -p` 等） | プロセス終了時に常に `done`。一回きりの実行で、再開する WIP ではない |
 | 両方 | 親が `done` になったとき（cascade。下記） |
 | 両方 | `gone` で transcript が見つからないとき（reconcile。下記） |
@@ -76,7 +76,7 @@ picker の `ctrl-x` の誤操作を戻すための経路で、hook event は `do
 
 reconcile は、`gone` かつ `open` の session のうち transcript が見つからないと確定したもの（記録された
 path にも `<config dir>/projects/*/<id>.jsonl` にも無い）を `done` にする。プロセスも会話も残っていないので
-switch も resume もできず、`open` のままでは GC にも乗らずに台帳へ残り続けるため。`done` にすれば done 一覧・
+switch も resume もできず、`open` のままでは GC にも乗らずに queue DB へ残り続けるため。`done` にすれば done 一覧・
 GC の経路に乗る。transcript を書く前に終わった session（hook は `SessionEnd` だけでも行を作る）や、
 Claude Code の transcript 自動削除（`cleanupPeriodDays`）より古い session がこれに当たる。
 
@@ -86,7 +86,7 @@ Claude Code の transcript 自動削除（`cleanupPeriodDays`）より古い ses
   自体が無いのは、個々の session の不在ではなく環境の異常（移動・未マウント・復元途中）で、`done` は
   永続する判定のため、全 `gone` を一括で `done` にしかねない
 - 判定するのは、記録された transcript の path がこの config dir（`<config dir>/projects`）の下を指す行だけ。
-  台帳は config dir ごとに分かれず 1 つで、探索はこの config dir しか見ないので、config dir の外を指す行や
+  queue DB は config dir ごとに分かれず 1 つで、探索はこの config dir しか見ないので、config dir の外を指す行や
   path の無い行は別の config dir に transcript があるかもしれず、触らない
 - `claude agents` の一覧を読む前に走り、sweep の開始時点で既に `gone` だった行だけを判定する。同じ sweep で
   一覧に居ないとして閉じた session は、次の sweep で判定する。close は次の hook で `running` に戻せるが
@@ -103,7 +103,7 @@ Claude Code の transcript 自動削除（`cleanupPeriodDays`）より古い ses
 - `SessionEnd` の `reason` が `prompt_input_exit` 以外（ホスト停止の SIGTERM 等）
 - `claude agents` の一覧に居ない（reconcile。background の約 60 分後の自然消滅を含む）。一覧は
   reconcile を走らせた環境の config dir（`$CLAUDE_CONFIG_DIR`、無ければ `~/.claude`）の session しか
-  載せない一方、台帳は config dir を問わず 1 つなので、判定するのは transcript が `<config dir>/projects`
+  載せない一方、queue DB は config dir を問わず 1 つなので、判定するのは transcript が `<config dir>/projects`
   配下にある行だけにする。別の config dir の行と transcript の path が無い行は、一覧に居なくても閉じない。
   別の config dir の行を閉じるのは、その config dir の環境から走った reconcile である。path の無い行は
   reconcile では閉じず、`SessionEnd`・`ForcedEnd`・休眠でだけ閉じる（hook の upsert は COALESCE で
@@ -157,7 +157,7 @@ picker の stderr、watch の journal）に出る。
 
 - 対象: 最新 state が `idle_done` で、そこから閾値以上経っている session。interactive・background の両方
 - 除外: `working` / `awaiting_approval`、最後の assistant ターンに `SendMessage` がある session
-  （返信待ち）。ただし親が `done`、または台帳に居ない孤児は返信が来ないので除外しない。完了報告も
+  （返信待ち）。ただし親が `done`、または queue DB に居ない孤児は返信が来ないので除外しない。完了報告も
   `SendMessage` なので、閉じ忘れた委譲先は親が `done` になるまで休眠しない
 - 除外: `running` かつ `open` な子を持つ session。子の報告の受け手が居なくなるため
 - interactive は claude プロセスを終了し、その tmux pane も閉じる（window の最後の pane なら window
@@ -197,7 +197,7 @@ review で修正が要るとき、委譲元は閉じた委譲先を再開せず�
 `systemd-user` の timer が数分おきに監視コマンドを 1 回起動し（常駐はしない）、open な session の
 監視について GitHub の PR を確認する。監視は既読位置（cursor）を持ち、それより新しい活動があれば
 その session を起こして指示を渡す。cursor を進めるのは、起こした session がその指示を受け取ったと
-台帳で確かめてからである（後述）。bot の review も人の review も同じく起こす対象で、
+queue DB で確かめてからである（後述）。bot の review も人の review も同じく起こす対象で、
 監視は merge / close まで残る。PR が閉じるまで「活動 → 委譲元が対応 → 休眠 → 次の活動」のループを
 回すためである。bot の review はコメントが連続して付くので、最後の活動から 1 tick 経ってから
 まとめて 1 回配送する。
@@ -221,19 +221,19 @@ author で絞らないのは、委譲先が利用者の token で PR を作る�
 委譲元に渡り、人の居ない auto mode の session で実行されうる。本文は委譲元が `gh-pr-comments` で tool の出力として読み、
 指示文はそれを信頼できない外部入力として扱うよう明記する。
 
-起こし方は session のプロセス状態で分かれる。台帳の `gone` はプロセスが無い証拠にならず（生きている session が `gone` と
+起こし方は session のプロセス状態で分かれる。queue DB の `gone` はプロセスが無い証拠にならず（生きている session が `gone` と
 記録されることがある）、生きている session を resume すると claude は乗っ取らずに別 id の session へ fork し、配信は
-元の session に届かない。そのため台帳か `claude agents` の一覧のどちらかが running と言えば下表の `running` として扱い、
-一覧を読めなければ配送せず次の tick に回す。`gone` の 2 行は台帳が `gone` かつ一覧に載っていない session に当たり、
-interactive / background の別は台帳の kind で決まる（載っている session は一覧の kind）。running として扱う session が一覧に
-ちょうど 1 件載っていない（台帳 `running` で一覧に無い、または一覧に複数回載る）ときは配送せず次の tick に回す。台帳が `gone` を書く経路は最新 event を
+元の session に届かない。そのため queue DB か `claude agents` の一覧のどちらかが running と言えば下表の `running` として扱い、
+一覧を読めなければ配送せず次の tick に回す。`gone` の 2 行は queue DB が `gone` かつ一覧に載っていない session に当たり、
+interactive / background の別は queue DB の kind で決まる（載っている session は一覧の kind）。running として扱う session が一覧に
+ちょうど 1 件載っていない（queue DB `running` で一覧に無い、または一覧に複数回載る）ときは配送せず次の tick に回す。queue DB が `gone` を書く経路は最新 event を
 `ended` にするので、`gone` かつ一覧に載っている session は通常 `idle_done` でなく、次に `idle_done` へ戻るまで配送しない
-（resume しないので fork も起きない）。台帳の `gone` を戻すのは session 自身の hook event（`SessionEnd` 以外。hook の upsert が
+（resume しないので fork も起きない）。queue DB の `gone` を戻すのは session 自身の hook event（`SessionEnd` 以外。hook の upsert が
 `terminated_at` を消す）と、reconcile の戻し（上記「`gone` から戻す」）である。`ForcedEnd` で `gone` になった行のうち、transcript が reconcile の config dir 配下にあり、
 一覧に載り、`open` で、`ForcedEnd` 以外の event を持つ行は次の reconcile が戻す。その行は、同じ tick（watch.Pass は reconcile の後に PR 監視を
 走らせる）を含むその後で running の経路で配送される。`SessionEnd` で `gone` になった行は
 reconcile も戻さないので、session 自身の hook event まで配送されない。この skip は失敗に数えないので
-`MaxFailures` にも届かず、pr-watch の `skipped` ログ以外には表に出ない（理由文は台帳が `gone` で一覧に載っていることを前置する）。
+`MaxFailures` にも届かず、pr-watch の `skipped` ログ以外には表に出ない（理由文は queue DB が `gone` で一覧に載っていることを前置する）。
 
 | 状態 | 配送 |
 |---|---|
@@ -257,7 +257,7 @@ reconcile も戻さないので、session 自身の hook event まで配送さ�
 
 起動コマンドが成功しても、window の中の `claude --resume` が失敗していれば指示は届いていない。そこで配送時は
 cursor を進めず、配送した時刻と、成功したら cursor をどこまで進めるかを監視に記録する。次の pass で、その session の
-配送時刻以降の `UserPromptSubmit` が台帳にあれば成功とみなして cursor を進め（merge / close なら監視を外し）、
+配送時刻以降の `UserPromptSubmit` が queue DB にあれば成功とみなして cursor を進め（merge / close なら監視を外し）、
 記録を消す。2 tick 経っても無ければ失敗とみなして記録だけを消し、cursor は進んでいないので次の pass で再配送する。
 resume が恒常的に失敗すると約 9 分ごとに window が増え続けるので、失敗が 3 回続いたら配送を止め、監視のコメントの
 先頭に印を付けて picker で目に入るようにする。止めた配送より新しい活動か merge / close が来るか、監視が付け直されたら再開する。ただし merge / close の配送そのもので止まった監視は、PR が closed のままなら reopen か付け直しまで止まったままである。付け直しは `claude-queue follow` で、pin の着脱は停止に影響しない。再開や配送成功のあとも、note を書き換えない限り、コメント先頭の印は残る。
@@ -310,7 +310,7 @@ PR 監視を pin の属性として持つ旧形式の session（`pin_pr` を持�
 
 ## 実装者に任せること
 
-- 台帳のスキーマ（作業軸・kind・メモ・pin の持ち方）と、既存の `terminated_at` / `ForcedEnd` の扱い
+- queue DB のスキーマ（作業軸・kind・メモ・pin の持ち方）と、既存の `terminated_at` / `ForcedEnd` の扱い
 - 休眠の閾値（既定値は 2 時間を想定。設定で変えられること）と、監視 timer の間隔
 - agent が CLI で自分の session id を解決する方法
 - picker のキー割り当て（メモ編集・pin・完了）

@@ -1003,7 +1003,7 @@ func TestRevivedSummary(t *testing.T) {
 		t.Errorf("empty = %q, want empty", got)
 	}
 	got := Result{Revived: []string{"abcdef01-2345", "xyz"}}.RevivedSummary()
-	if want := "revived 2 session(s) the roster lists: abcdef01 xyz"; got != want {
+	if want := "revived 2 session(s) the `claude agents` listing has: abcdef01 xyz"; got != want {
 		t.Errorf("summary = %q, want %q", got, want)
 	}
 }

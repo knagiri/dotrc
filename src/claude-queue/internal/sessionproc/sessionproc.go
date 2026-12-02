@@ -85,7 +85,7 @@ func End(pid int, sessionID string) error {
 		return fmt.Errorf("SIGTERM to pid %d: %w", pid, err)
 	}
 	if !WaitGone(sessionID, roster.List, func() { time.Sleep(pollInterval) }, pollAttempts) {
-		return fmt.Errorf("session %s is still in the roster after SIGTERM to pid %d", short(sessionID), pid)
+		return fmt.Errorf("session %s is still in the `claude agents` listing after SIGTERM to pid %d", short(sessionID), pid)
 	}
 	return nil
 }

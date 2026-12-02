@@ -149,13 +149,13 @@ func (r Result) RevivedShort() []string {
 	return out
 }
 
-// RevivedSummary returns "revived N session(s) the roster lists: <short ids>",
+// RevivedSummary returns "revived N session(s) the `claude agents` listing has: <short ids>",
 // or "" when nothing was revived.
 func (r Result) RevivedSummary() string {
 	if len(r.Revived) == 0 {
 		return ""
 	}
-	return fmt.Sprintf("revived %d session(s) the roster lists: %s", len(r.Revived), strings.Join(r.RevivedShort(), " "))
+	return fmt.Sprintf("revived %d session(s) the `claude agents` listing has: %s", len(r.Revived), strings.Join(r.RevivedShort(), " "))
 }
 
 // shortID is the 8-char prefix of a session id.
@@ -427,5 +427,5 @@ func Run(args []string) {
 	if s := res.RevivedSummary(); s != "" {
 		fmt.Fprintln(os.Stderr, "reconcile:", s)
 	}
-	fmt.Fprintf(os.Stderr, "reconcile: closed %d session(s) missing from the roster, stopped %d done background session(s)\n", res.Closed, res.Stopped)
+	fmt.Fprintf(os.Stderr, "reconcile: closed %d session(s) missing from the `claude agents` listing, stopped %d done background session(s)\n", res.Closed, res.Stopped)
 }

@@ -167,8 +167,8 @@ tmux-safe である必要がある。tmux のターゲット指定は
 
 session 名は上のとおり `<repo>_<name>` の合成のままだが、**window 名は中身で決める**。
 Claude Code は transcript jsonl に LLM 生成のタイトル（`{"type":"ai-title",...}`）を書いており、
-これが「その session が何をしているか」を知る唯一の安価な情報源になる。`claude agents --json` の
-roster 名は使わない — interactive では cwd basename + 2 桁 hex にしかならず session id 以上の
+これが「その session が何をしているか」を知る唯一の安価な情報源になる。`claude agents --json` が返す
+名前は使わない — interactive では cwd basename + 2 桁 hex にしかならず session id 以上の
 情報が無いうえ、実測 0.54s で hook から毎回叩けない。
 
 最終形は `<ai-title を 16 桁に切ったもの>-<session id 8 桁>`。id 接尾辞を残すのは、同じ話題の
@@ -208,7 +208,7 @@ hook 側は **pane が window 唯一の pane のときだけ**改名する（spl
 prompt` とは別状態）で次の入力を待ち続ける。放置すると完遂から約 60 分で一覧から消え、③は reconcile で
 その session を gone にする（作業は open のまま）。プロセスが消えたことは作業が終わった根拠に
 ならないので、作業を done にするのは明示的な操作だけである。委譲先の場合、その操作が
-`claude-stop-bg`（done を台帳に書いてから stop する）になる。素の `claude stop` は reason `other` で
+`claude-stop-bg`（done を queue DB に書いてから stop する）になる。素の `claude stop` は reason `other` で
 終わり gone になるだけで、作業は open のまま一覧に残る。したがって委譲元は、完了報告を受けたら質問へ
 返信したかに関わらず `claude-stop-bg <short-id>` で閉じる（`delegate-to-worktree` 手順 6）。
 
@@ -232,7 +232,7 @@ running の state（`terminated_at IS NULL`）だけで絞るので background �
 なく、既に置き換わった tmux server の pane を指し続けることがある — pane id は tmux server 単位の
 カウンタで、新しい server は `%0` から振り直すため、列の値が現行 server に実在するというだけでは
 同一 session の pane だと確認したことにならない。到達順の詳細（pane → background の attach →
-interactive の resume → roster に無い session の直接 resume → transcript/cwd の実在確認）は
+interactive の resume → `claude agents` の一覧に無い session の直接 resume → transcript/cwd の実在確認）は
 README.md「picker の到達手段」節に一本化してあるので、そちらを参照する。
 
 interactive session を resume の前に終わらせてよいかは、**判定不能を orphan 扱いしない安全側の
@@ -286,10 +286,10 @@ flag レベルの詳細（`-d` の要否が経路で逆になる理由、`-t` �
 プロセスが消えた session（gone）も、作業が open な間は `queue` view に残る
 （`docs/design/claude-queue-lifecycle.md`）。status-right は running の state だけを数え、gone を数えない。
 
-gone の session で `tmux_pane` を運ばないのは、ledger がこの列を終了時にクリアしないためである。
+gone の session で `tmux_pane` を運ばないのは、queue DB がこの列を終了時にクリアしないためである。
 pane id は tmux server 単位のカウンタで新しい server は `%0` から振り直すので、終了したプロセスの
-pane id は再起動後の server では無関係な live pane に衝突する。picker は roster が読めないときだけ
-ledger の pane を信用する（roster が読めないことは session の死の証拠にならないから）が、
+pane id は再起動後の server では無関係な live pane に衝突する。picker は `claude agents` の一覧が読めないときだけ
+queue DB の pane を信用する（一覧が読めないことは session の死の証拠にならないから）が、
 `terminated_at` が立った session にはその前提が成り立たない — 死んでいる証拠を別に持っているので、
 信用すると会話の復元ではなく他人の pane への switch になる。
 

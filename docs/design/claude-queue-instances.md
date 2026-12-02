@@ -2,7 +2,7 @@
 
 ## 目的
 
-claude-queue の台帳は session の状態を作業の軸（`done_at`）とプロセスの軸（`terminated_at`）に
+claude-queue の queue DB は session の状態を作業の軸（`done_at`）とプロセスの軸（`terminated_at`）に
 分けている（[claude-queue-lifecycle.md](claude-queue-lifecycle.md)「状態モデル」）。ところがプロセスの
 軸は session ごとに 1 つの値で、`sessions.tmux_pane` と `terminated_at` を 1 個ずつしか持たない。
 同じ session id を握る claude プロセスは実際には 0〜N 個ありうるので、2 個目が現れるとこの表現が破れる。
@@ -20,7 +20,7 @@ claude-queue の台帳は session の状態を作業の軸（`done_at`）とプ�
 症状 1 は恒久的に残る。症状 2・3 は、新しいプロセスが次の hook event を出すまで続く食い違いである
 （`upsertSession` は全 event で `terminated_at` を消し、`tmux_pane` を上書きする）。ただし idle の
 まま event を出さない間はずっと続く。3 つとも「プロセスを session ごとに 1 つの値で持つ」1 点から生じる。この設計はプロセスの軸を
-instance の集合として台帳に持たせ、gone・done・pane をそこから導く。
+instance の集合として queue DB に持たせ、gone・done・pane をそこから導く。
 
 ## instance 表
 
@@ -72,7 +72,7 @@ instance 単位で突き合わせ、一覧に対応するプロセスが居な�
 instance 単位でも同じで、interactive の pane が引けない（tmux server に届かない）場合も読めない側に
 倒す。仮の key の instance は key では突き合わせられないので、session id が一覧にあるかだけで
 判定する（tmux 外の interactive や background で、生きているのに閉じる／閉じられない、を避ける）。休眠・`claude-stop-bg` がプロセスを止めた結果も、`SessionEnd` か reconcile で該当 instance が
-閉じることで台帳に入る。
+閉じることで queue DB に入る。
 
 ## 重複の可視化
 
@@ -81,7 +81,7 @@ instance 単位でも同じで、interactive の pane が引けない（tmux ser
 
 picker の resume には既に重複チェックがある（`internal/picker/picker.go` の `DecideAction`。
 `claude agents` の一覧に同じ session id が 2 件以上あれば、どのプロセスを止めるか決められないので
-何もしない）。これも同じ instance 表を参照させ、「重複している」の判定を台帳の 1 箇所にまとめる。
+何もしない）。これも同じ instance 表を参照させ、「重複している」の判定を queue DB の 1 箇所にまとめる。
 picker は起動時に reconcile を回すので、resume の判定時点で表は一覧と揃っている。止める対象の pid は
 従来どおり `claude agents` の一覧から取る。
 

@@ -226,9 +226,9 @@ func TestDoneConfirmScript_DefaultNo(t *testing.T) {
 
 // A failed done shows why instead of vanishing under the redraw.
 func TestDoneConfirmScript_ShowsFailure(t *testing.T) {
-	self, _ := stubSelf(t, 1, "done: no session in the ledger starts with x")
+	self, _ := stubSelf(t, 1, "done: no session in the queue DB starts with x")
 	out := runDoneScript(t, self, "y")
-	if !strings.Contains(out, "no session in the ledger starts with x") {
+	if !strings.Contains(out, "no session in the queue DB starts with x") {
 		t.Errorf("failure not shown: %q", out)
 	}
 }

@@ -23,8 +23,8 @@ done になる。閉じ忘れた委譲先は最後のターンが完了報告の
 `session_links(child_short, parent_session_id, created_at, repo, branch, pr)` に 1 委譲 1 行で持つ。書くのは
 `claude-worktree` の bg 経路だけで、`claude --bg` が返った直後に `claude-queue link --parent <uuid>
 --child <short> [--repo <owner/repo>] --branch <name>` を呼ぶ（旧版の claude-queue が `--repo` / `--branch` を拒否したら、
-`--parent` / `--child` だけでもう 1 回呼ぶ）。親は `resolve_delegator()` が名前を取るのと同じ roster entry の
-`sessionId`。link の失敗や `claude-queue` の不在は警告に留め、起動は成功のまま続ける（session は
+`--parent` / `--child` だけでもう 1 回呼ぶ）。親は `resolve_delegator()` が `claude agents` の一覧から名前を取るのと
+同じ entry の `sessionId`。link の失敗や `claude-queue` の不在は警告に留め、起動は成功のまま続ける（session は
 もう走っているので、失うのは link だけにする）。
 
 link には委譲先の `repo`（worktree の origin が GitHub なら `owner/repo`）と `branch` も載せ、
@@ -33,7 +33,7 @@ tree を引くためで、`claude-worktree` 自身は gh を呼ばない（token
 解決は watch が tick ごとに再試行する）。re-link は repo と branch が両方変わらないときだけ `pr` を保つ。
 
 子を full UUID ではなく 8 桁の short id で持つのは、`claude-worktree` がそれしか得られないため
-である。`--bg` は `--session-id` を無視し、banner に出るのは short id だけで、roster から full id を
+である。`--bg` は `--session-id` を無視し、banner に出るのは short id だけで、`claude agents` の一覧から full id を
 引こうにも `claude --bg` が返った時点で登録済みとは限らない。読む側は
 `substr(session_id, 1, 8)` で join する。同じ理由で `sessions` への FK も張らない。link を書く時点で
 子の SessionStart hook がまだ走っていないことがあり、親の行も GC で先に消えうる。
@@ -76,7 +76,7 @@ PR を作った委譲先は done になって一覧に居ないことが多い�
 NULL は「記録が無い」だけで、親が居ないことを意味しない。この 3 つを混同すると、backfill していない
 既存 session がすべて孤児に見える。
 
-判定は ledger の作業軸（`done_at IS NULL`）で行い、プロセスの生死は見ない。親が gone なだけなら
+判定は queue DB の作業軸（`done_at IS NULL`）で行い、プロセスの生死は見ない。親が gone なだけなら
 resume すれば委譲の関係ごと戻るので、孤児にしない（[claude-queue-lifecycle.md](claude-queue-lifecycle.md)）。
 gone はプロセスの軸の値で、その導出は [claude-queue-instances.md](claude-queue-instances.md)。
 読み出しに失敗したときは親を open とみなし、孤児の印を出さない側に倒す。
@@ -92,10 +92,10 @@ link の循環は `claude-worktree` からは生じないが、テーブルは�
 transcript の読み取り・parse を省く。`idle_done` からの経過時間の閾値と、`claude agents` の一覧で
 idle であることの検査は孤児でも変えない。
 
-ここでの孤児は、link が在り、かつ親の作業が done、または親が台帳に居ない session である。picker の
+ここでの孤児は、link が在り、かつ親の作業が done、または親が queue DB に居ない session である。picker の
 孤児判定と同じく作業軸で決め、親のプロセスが gone なだけなら孤児にしない（resume すれば返信できる）。
 
-`/clear` は session を終わらせ、別の session id で新しい session を始める。台帳は `/clear` された
+`/clear` は session を終わらせ、別の session id で新しい session を始める。queue DB は `/clear` された
 旧 session を done にし、cascade で子も done にする（running の background 子は reconcile が止める）。
 新しい session は委譲の文脈を引き継がないので、子の閉じ手はもう居ない。compact は session id を
 変えないので、長く動く委譲元が compact を挟んでも link は切れない。

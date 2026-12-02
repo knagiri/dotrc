@@ -416,7 +416,7 @@ func TestDeliver_GoneButListedStoppedThenResumed(t *testing.T) {
 // in a turn; or its window is on screen), nothing is resumed, and the skip
 // says that the ledger has it as gone while the listing has it.
 func TestDeliver_GoneButListedStopRefusedNotResumed(t *testing.T) {
-	const want = "the ledger has it as gone but the `claude agents` listing has it"
+	const want = "the queue DB has it as gone but the `claude agents` listing has it"
 	for _, kind := range []string{roster.KindInteractive, roster.KindBackground} {
 		agents := []roster.Agent{{SessionID: sid, PID: stray, Kind: kind, Status: roster.StatusIdle}}
 		cases := map[string]*world{
@@ -1040,7 +1040,7 @@ func TestDeliver_NoHostSkipped(t *testing.T) {
 			t.Errorf("%s: err = %v", tc.name, err)
 		}
 		// A gone session the listing lacks is not "gone but listed".
-		if tc.gone && err != nil && strings.Contains(err.Error(), "the ledger has it as gone") {
+		if tc.gone && err != nil && strings.Contains(err.Error(), "the queue DB has it as gone") {
 			t.Errorf("%s: names a listing that does not have it: %v", tc.name, err)
 		}
 		if n := len(tc.w.ran) + len(tc.w.ended) + len(tc.w.stopped); n != 0 {
@@ -1129,7 +1129,7 @@ func TestPass_GoneButListedSkippedUntilIdle(t *testing.T) {
 		t.Errorf("a record of a delivery that never happened: at=%v upTo=%v", at, upTo)
 	}
 	s := out.String()
-	if !strings.Contains(s, "pr-watch: skipped pinnedaa") || !strings.Contains(s, "the ledger has it as gone") || strings.Contains(s, "failed pinnedaa") {
+	if !strings.Contains(s, "pr-watch: skipped pinnedaa") || !strings.Contains(s, "the queue DB has it as gone") || strings.Contains(s, "failed pinnedaa") {
 		t.Errorf("skip not reported as a skip:\n%s", s)
 	}
 	if failures, _, _ := failState(t, conn, sid); failures.Int64 != 0 {

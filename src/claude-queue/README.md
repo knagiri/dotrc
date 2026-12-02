@@ -5,6 +5,12 @@ tmux popup + fzf picker で該当 pane にジャンプするための Go CLI。
 
 **Status:** v0.1 MVP。subagent 追跡 / dismiss / preview は v0.3 予定。
 
+この doc の「`claude agents` の一覧」（`claude agents --json` が返す実行中 session の一覧）は、
+コードの package 名・識別子（bin/ の shell スクリプトの変数名を含む）では roster と呼ぶ。
+「queue DB」（既定は `~/.claude/session-queue.db`、`CLAUDE_QUEUE_DB` で上書きできる）は ledger と呼ぶ。
+Go のコメントと bin/ の shell スクリプトの実装内コメントには旧称（roster / ledger）が残っていて、
+`claude agents` の一覧・queue DB という言い方と混在している。
+
 ## Dependencies
 
 - Go 1.22+（ビルド時）
@@ -110,7 +116,7 @@ transcript を掴む。tab を含む Bash コマンド（`awk -F'<tab>'`）は�
 これは机上の話ではない。
 
 popup を開いた pane で動いている session の row には、2 列目の先頭（罫線より前）に `▶ `
-（`CLAUDE_QUEUE_ASCII=1` では `> `）が付く。判定は ledger の `tmux_pane` が popup を開いた時点の
+（`CLAUDE_QUEUE_ASCII=1` では `> `）が付く。判定は queue DB の `tmux_pane` が popup を開いた時点の
 pane と一致するかだけで、background session や `claude attach` で入った pane には付かない。
 state アイコンは置き換えないので、現在の session の state も 1 列目で読める。pane は
 interactive 起動時に 1 度だけ取り、Tab の再描画（`--list`）へは `--current-pane` で渡す。
@@ -150,7 +156,7 @@ done の session には pin もメモも書けない（一覧に出ないので�
 
 ### session の状態（作業とプロセスの 2 軸）
 
-台帳は session ごとに、作業（`done_at`。NULL が open）とプロセス（`terminated_at`。NULL が
+queue DB は session ごとに、作業（`done_at`。NULL が open）とプロセス（`terminated_at`。NULL が
 running、非 NULL が gone）を別々に持つ。picker の既定一覧は open な session で、gone は 💤
 （`[~]`）・summary `gone (was <直前の state>)` で並ぶ。選べば上の到達手段で resume する。
 done は一覧に出ない。解決（後述）しても transcript が見つからない gone（transcript を書く前に
@@ -207,7 +213,7 @@ reopen は委譲先に波及しない。cascade で一緒に done になった�
 要るものは個別に reopen する。もう一度 done にすると GC の起点はその時刻になる。GC 済みの
 session は戻せない。CLI では `claude-queue reopen <session-id-or-prefix>`。
 
-gone の session は `tmux_pane` を運ばない（view が NULL にする）。ledger はこの列を終了時に
+gone の session は `tmux_pane` を運ばない（view が NULL にする）。queue DB はこの列を終了時に
 クリアせず持ち回るため、gone の pane は必ず「終わったプロセスの pane」であり、pane id は server
 単位のカウンタで新しい server は `%0` から振り直すので、再起動後は無関係な live pane に衝突する。
 transcript / cwd の実在は選んだ時点で確かめ、欠けていれば理由を出す（後述の到達手段 5）。
@@ -227,14 +233,14 @@ dir を理由に出す。探索中の「無い」以外のエラー（権限等�
 
 選択された session への到達手段を次の順で決める。
 
-1. **到達できる pane があれば `tmux switch-client`**。roster に該当 session があれば
+1. **到達できる pane があれば `tmux switch-client`**。`claude agents` の一覧に該当 session があれば
    `claude agents --json` の pid からプロセス祖先を辿って pane を解決する（identity 込みの
-   確認）。ただしこの祖先辿りは interactive な roster entry にだけ適用する。background agent は
+   確認）。ただしこの祖先辿りは interactive な entry にだけ適用する。background agent は
    ホスト共有の `claude daemon run` が fork するため、daemon が pane の中から起きていると配下の
    全 background が無関係なその pane に解決されてしまう。よって background は pane を解決せず、
-   必ず手順 2 の `claude attach` に落とす。ledger の `tmux_pane` を最後の手段として見るのは
-   **roster を読めなかったときだけ**
-   （roster は読めたが該当 session が無い場合は含まない — それはプロセス終了の証拠なので
+   必ず手順 2 の `claude attach` に落とす。queue DB の `tmux_pane` を最後の手段として見るのは
+   **`claude agents` の一覧を読めなかったときだけ**
+   （`claude agents` の一覧は読めたが該当 session が無い場合は含まない — それはプロセス終了の証拠なので
    使わない）。pane id は server 単位のカウンタで新しい server は `%0` から振り直すため、
    実在するだけでは同一 session の pane だと確認したことにならない。switch が失敗しても row は
    terminate しない — 直前に確認したのは pane の実在（かつ可能なら identity）であって、失敗は
@@ -252,13 +258,13 @@ dir を理由に出す。探索中の「無い」以外のエラー（権限等�
    socket 単位なので、自分が switch-client できない server でも socket を持っていれば別端末から
    `tmux -L other attach` で使用中でありうる — 判断材料はプロセスの生死ではなく socket の所有者。
    `TMUX` が無い（tmux 外で起動）・`/proc` が読めない・socket を問い合わせられない等、確定できない
-   ときは何もせず理由を出す。確定したときは SIGTERM を送り roster から消えるまで最大 10 秒待つ。
+   ときは何もせず理由を出す。確定したときは SIGTERM を送り `claude agents` の一覧から消えるまで最大 10 秒待つ。
    消えなければ resume せず報告して終わる（SIGKILL へは上げない）。
 
    socket が置き換わる前から attach していた client は既存の接続で動き続けるが、その socket は
    もう別 server のものなので列挙する手段が無い。この残余リスクを取るのは、取らなければ会話が
    恒久的に到達不能になるため
-4. **roster に居ない session はそのまま `claude --resume`**。止めるプロセスが無い
+4. **`claude agents` の一覧に居ない session はそのまま `claude --resume`**。止めるプロセスが無い
 5. **resume は transcript と cwd が実在するときだけ行う**。存在しない uuid を `--resume` に
    渡してもエラーにならず、その id で空の新規 session が立ってしまう。短命 session は jsonl を
    書かないので `transcript_path` があってもファイルが無いことがあり、reap 済み worktree の
@@ -334,7 +340,7 @@ session は休眠にも reconcile にも当たらず ⚙️ のまま残る（`q
 作業は done にせず gone として一覧に残るので、選べば resume できる。止める条件はすべて満たすこと:
 最新 state が `idle_done` でそこから閾値以上経っている、`claude agents` の一覧で
 `status` が `idle`、transcript の最後の assistant ターンに `SendMessage` が無い（委譲元が done または
-台帳に居ない孤児はこの検査を省く）、running かつ open な委譲先を持たない。pin は妨げない。完了報告も
+queue DB に居ない孤児はこの検査を省く）、running かつ open な委譲先を持たない。pin は妨げない。完了報告も
 `SendMessage` なので、閉じ忘れた委譲先は委譲元が done になるまで休眠しない。
 
 - interactive: pane の window が attach 中の client で表示中なら止めない。pane が見つからなければ
@@ -353,7 +359,7 @@ review / comment の種別・時刻・author が bot か（`__typename`）を読
   連続コメントを 1 回で渡すため
 - merge / close は待たずに配送する
 - 配送しても既読位置は進めず、配送時刻と進め先（`delivered_at` / `delivered_upto`）を記録する。次の pass で
-  その session の配送時刻以降の `UserPromptSubmit` が台帳にあれば、既読位置を進めて（merge / close なら監視を外して）記録を消す。
+  その session の配送時刻以降の `UserPromptSubmit` が queue DB にあれば、既読位置を進めて（merge / close なら監視を外して）記録を消す。
   6 分（timer の 2 tick）経っても無ければ window の中の resume が失敗したとみなして記録を消し、次の pass で再配送する。
   記録は起動の前に書き、書けなければ起動しない（記録の無い起動は次の pass がまた起動し、確認待ちの失敗としても数えられないため）。
   起動自体の失敗・skip は記録を消し、次の pass で再試行する。消すのにも失敗した記録は、後の pass が通常の配送と同じく確認する。記録の時刻以降にその session の `UserPromptSubmit` があれば、起動していなくても配送済みとして確定する（届いていない活動を既読にしうる）。無ければ 6 分後に確認できない配送として失敗 1 回に数える
@@ -366,9 +372,9 @@ review / comment の種別・時刻・author が bot か（`__typename`）を読
 SSH agent 等が消えた env になるので作らない）
 `claude --resume <id> "<指示文>"` の window を detached で開き（client は動かさない。同名の window があっても `-S` は付けず、常に新しい window を作る。`-S` と `-d` の併用は同名 window があると何もせず成功を返すため）、background は
 `claude --bg --resume <id> "<指示文>"`。running な session には入力欄へ
-打ち込まず、休眠と同じ手順で止めてから resume する。running かどうかは台帳か `claude agents` の一覧のどちらかが
-running と言えば running とする（台帳が gone でも一覧に載っていれば running 扱いで、止める条件は同じ。gone の行は最新 event が
-ended なのが普通で、その場合は次に idle_done へ戻るまで配送しない。resume しないので fork も起きない。台帳の gone は session 自身の
+打ち込まず、休眠と同じ手順で止めてから resume する。running かどうかは queue DB か `claude agents` の一覧のどちらかが
+running と言えば running とする（queue DB が gone でも一覧に載っていれば running 扱いで、止める条件は同じ。gone の行は最新 event が
+ended なのが普通で、その場合は次に idle_done へ戻るまで配送しない。resume しないので fork も起きない。queue DB の gone は session 自身の
 hook event（SessionEnd 以外）のほか、ForcedEnd で gone になった行のうち、open で、transcript が reconcile の config dir 配下にあり、一覧に載り、ForcedEnd 以外の event を持つ行は次の reconcile が戻すので、同じ pass を含むその後で running として配送される（`docs/design/claude-queue-lifecycle.md`「`gone` から戻す」）。
 SessionEnd で gone になった行は session 自身の hook event まで配送されない。この skip は失敗に数えず
 MaxFailures にも届かないので、pr-watch の skipped ログ以外には表に出ない）。次のときは配送せず次の pass に回す:
@@ -385,7 +391,7 @@ claude daemon が居ない（background。`${CLAUDE_CONFIG_DIR:-~/.claude}/daemo
 `session_links` の repo と branch があり PR 番号が未解決の link について、(repo, branch) ごとに 1 pass 1 回
 `gh pr list --repo <repo> --head <branch> --state all --json number,createdAt` を叩き、見つかった番号を書く。
 gh は PR 監視と同じ経路で、委譲元の cwd から呼ぶ（委譲先の worktree は reap 済みでありうるため）。対象は
-委譲元が open な link だけ（台帳に居ない委譲元の link も対象外。INNER JOIN で落ちる）。PR 作成から picker に番号が出るまで最大で timer の 1 tick 遅れる。
+委譲元が open な link だけ（queue DB に居ない委譲元の link も対象外。INNER JOIN で落ちる）。PR 作成から picker に番号が出るまで最大で timer の 1 tick 遅れる。
 
 採るのは、同じ委譲元・repo・branch の link のうち最古の `created_at` 以降に作られた PR のうち最新。下限が
 防ぐのは、別の委譲元が使った過去の PR を拾うこと。同じ委譲元が merge 済みの branch 名を使い回して
@@ -453,7 +459,7 @@ bind-key C-l run-shell "claude-queue nav forward --client '#{client_name}' --pan
   位置だけを動かす
 - 移るのは今ある pane へ `switch-client` できるときだけで、attach / resume で window を開く
   ことはしない。pane は session の記録と `claude agents` の一覧から picker と同じ規則で引き
-  直し、引けない session（台帳から消えた（GC 済み）・終了済み・pane が無い・今いる pane そのもの）は飛ばして同じ向きに
+  直し、引けない session（queue DB から消えた（GC 済み）・終了済み・pane が無い・今いる pane そのもの）は飛ばして同じ向きに
   次を探す
 
 `#{client_name}` / `#{pane_id}` を渡すのは、run-shell から呼ぶ `tmux` が押したキーの client とは

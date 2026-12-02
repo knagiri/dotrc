@@ -158,23 +158,23 @@ func Candidates(conn *sql.DB, now int64, idle time.Duration, list func() ([]rost
 		}
 		agents, err := read()
 		if err != nil {
-			skip(id, "roster unreadable: %v", err)
+			skip(id, "the `claude agents` listing is unreadable: %v", err)
 			continue
 		}
 		a, n := agentFor(agents, id)
 		switch {
 		case n == 0:
 			// reconcile closes these; nothing is running to stop.
-			skip(id, "not in the roster")
+			skip(id, "not in the `claude agents` listing")
 			continue
 		case n > 1:
 			// Which pid to stop would be a guess, and reconcile does not
 			// close it: the session is running.
-			skip(id, "listed %d times in the roster", n)
+			skip(id, "listed %d times in the `claude agents` listing", n)
 			continue
 		}
 		if a.Status != roster.StatusIdle {
-			skip(id, "roster status is %q, not idle", a.Status)
+			skip(id, "status in the `claude agents` listing is %q, not idle", a.Status)
 			continue
 		}
 		if a.Kind != roster.KindInteractive && a.Kind != roster.KindBackground {
