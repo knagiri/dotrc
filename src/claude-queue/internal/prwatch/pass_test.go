@@ -14,6 +14,7 @@ import (
 	"github.com/knagiri/dotrc/src/claude-queue/internal/db"
 	"github.com/knagiri/dotrc/src/claude-queue/internal/hibernate"
 	"github.com/knagiri/dotrc/src/claude-queue/internal/roster"
+	"github.com/knagiri/dotrc/src/claude-queue/internal/transcript"
 )
 
 const (
@@ -81,7 +82,7 @@ func (w *world) deps() Deps {
 			},
 		},
 		RunningDelegates: func() (map[string]int, error) { return map[string]int{sid: w.children}, nil },
-		IsFile:           func(p string) bool { _, err := os.Stat(p); return err == nil },
+		Transcript:       transcript.Resolve,
 		InConfigDir:      func(string) bool { return !w.foreign },
 		IsDir:            func(p string) bool { fi, err := os.Stat(p); return err == nil && fi.IsDir() },
 		SessionName:      func(string) string { return "example-repo_feature" },
@@ -1312,4 +1313,55 @@ func TestPass_OneDeliveryPerSession(t *testing.T) {
 			t.Errorf("resumed %v, ran %q\n%s", got, w.ran, &out)
 		}
 	})
+}
+
+// The ledger can name a transcript that is not on disk (a session resumed from
+// a subdirectory is reported under that subdirectory's project dir). The one
+// <config dir>/projects/*/<id>.jsonl is used instead, and the delivery goes
+// ahead. Several of them, or none, skip.
+func TestDeliver_ResolvesMovedTranscript(t *testing.T) {
+	cfg := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", cfg)
+	put := func(rel string) {
+		p := filepath.Join(cfg, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	moved := func() db.PRWatch {
+		p := pin(t)
+		p.TranscriptPath = filepath.Join(cfg, "projects", "-repo-sub", sid+".jsonl")
+		return p
+	}
+
+	// None anywhere.
+	w := &world{}
+	var skip *hibernate.SkipError
+	if err := Deliver(moved(), "m", w.deps()); !errors.As(err, &skip) || !strings.Contains(skip.Reason, "not on disk") || len(w.ran) != 0 {
+		t.Fatalf("no transcript: err = %v, ran %q; want a skip", err, w.ran)
+	}
+
+	put("projects/-repo/" + sid + ".jsonl")
+	w = &world{}
+	var window []string
+	d := w.deps()
+	d.WindowName = func(tr, _ string) string { window = append(window, tr); return "w" }
+	if err := Deliver(moved(), "m", d); err != nil {
+		t.Fatalf("moved transcript: %v", err)
+	}
+	if len(w.ran) != 1 {
+		t.Fatalf("moved transcript: ran %q, want one launch", w.ran)
+	}
+	if want := []string{filepath.Join(cfg, "projects", "-repo", sid+".jsonl")}; !slices.Equal(window, want) {
+		t.Errorf("window named from %q, want %q", window, want)
+	}
+
+	put("projects/-other/" + sid + ".jsonl")
+	w = &world{}
+	if err := Deliver(moved(), "m", w.deps()); !errors.As(err, &skip) || !strings.Contains(skip.Reason, "several project dirs") || len(w.ran) != 0 {
+		t.Fatalf("ambiguous transcript: err = %v, ran %q; want a skip", err, w.ran)
+	}
 }

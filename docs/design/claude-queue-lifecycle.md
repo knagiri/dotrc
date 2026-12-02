@@ -40,7 +40,7 @@ session は kind（`interactive` / `background`）を持ち、状態は独立し
 
 | 軸 | 値 | 誰が決めるか |
 |---|---|---|
-| 作業 | `open` → `done`（reopen でだけ戻る） | 利用者・委譲元の明示的な操作だけ |
+| 作業 | `open` → `done`（reopen でだけ戻る） | 利用者・委譲元の明示的な操作と、再開する手段の無い `gone` の整理（下記） |
 | プロセス | `running` ↔ `gone` | 観測（hook・`claude agents` の一覧）と休眠 |
 
 既存の hook 由来の state（`working` / `awaiting_approval` / `idle_done`）は `running` の中の細分として
@@ -59,6 +59,7 @@ session は kind（`interactive` / `background`）を持ち、状態は独立し
 | background | `claude-stop-bg` で閉じたとき。`claude stop` 由来の `SessionEnd` は `reason: other` で再起動時の SIGTERM と区別できないので、`claude-stop-bg` が台帳へ完了を書き、`claude agents` の一覧に居れば続けて stop する（休眠で既に `gone` の子にも効くよう、一覧に居ないことを拒否理由にしない）。interactive（kind 不明を含む）は一覧に居ても居なくても拒否し、done を書かない |
 | 非対話（`claude -p` 等） | プロセス終了時に常に `done`。一回きりの実行で、再開する WIP ではない |
 | 両方 | 親が `done` になったとき（cascade。下記） |
+| 両方 | `gone` で transcript が見つからないとき（reconcile。下記） |
 
 ### `done` からの取り消し（reopen）
 
@@ -70,6 +71,22 @@ picker の `ctrl-x` の誤操作を戻すための経路で、hook event は `do
   利用者が個別に決める
 - 戻せるのは GC 前（`done` から 7 日以内）の session だけ。GC 済みの記録は復元しない
 - もう一度 `done` にすると、GC の起点はその時刻になる
+
+### transcript の無い `gone`
+
+reconcile は、`gone` かつ `open` の session のうち transcript が見つからないと確定したもの（記録された
+path にも `<config dir>/projects/*/<id>.jsonl` にも無い）を `done` にする。プロセスも会話も残っていないので
+switch も resume もできず、`open` のままでは GC にも乗らずに台帳へ残り続けるため。`done` にすれば done 一覧・
+reopen・GC の経路に乗る。transcript を書く前に終わった session（hook は `SessionEnd` だけでも行を作る）や、
+Claude Code の transcript 自動削除（`cleanupPeriodDays`）より古い session がこれに当たる。
+
+- 状態は新設しない。done にした後は他の `done` と同じに扱う
+- 複数の project dir に同じ transcript がある、または探索が「無い」以外の理由で失敗した行は触らない。
+  transcript が在りうるため
+- `running` の行は transcript が無くても触らない。プロセスに到達できるため
+- その session だけを `done` にし、委譲先へ cascade しない。親の作業が終わったことを示す操作ではないので、
+  `open` の子は `open` のまま残り、picker では親が `done` の子として孤児の印が付く
+- メモ等の利用者が書く列は触らない
 
 ### `gone` への遷移（作業は `open` のまま）
 
@@ -209,13 +226,14 @@ background の委譲元も、daemon は最後の client が切れて数秒で終
 ## 一覧と GC
 
 - picker の既定一覧は `open` な session。`gone` は 💤 で区別し、選べば resume する。transcript が
-  解決しても見つからない `gone` は switch・attach・resume のどれも取れないので出さない（委譲先の祖先としては出る）。`done` は出さず、
+  解決しても見つからない `gone` は reconcile が `done` にする。reconcile が失敗・skip した回も一覧には出さない（委譲先の祖先としては出る）。`done` は出さず、
   `ctrl-r` で切り替える done 一覧（GC 前の `done` を done にした時刻の新しい順）にだけ出る
 - 並び順は state で段を分けず、最後のアクティビティ（`ended` 以外の最新 event の時刻）の新しい順。
   休眠・再起動の `SessionEnd` はこの時刻を動かさないので、休眠した session は止まる前の位置に留まる
 - 現在の `--show-resumable` の役割（終了済みから resume 候補を拾い直す）は、`open / gone` が既定一覧に
   載ることで吸収される
 - GC は `done` になってから 7 日経った session だけを削除する。`gone` は期間に関わらず消さない
+  （transcript の無い `gone` は上記のとおり `done` になってから GC に乗る）
 
 ## 移行
 

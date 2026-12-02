@@ -3,6 +3,7 @@ package reconcile
 import (
 	"database/sql"
 	"errors"
+	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -245,5 +246,143 @@ func TestSweep_ReadsTheRosterOnlyWhenSomethingIsTracked(t *testing.T) {
 	}
 	if reads != 1 {
 		t.Errorf("tracked sessions: roster read %d times, want once", reads)
+	}
+}
+
+// Ids shaped like real ones: delegates are linked by their 8-char prefix, and
+// the transcript is looked up as <id>.jsonl.
+const (
+	idMissing = "aaaaaaaa-0000-0000-0000-000000000000" // gone, no transcript anywhere
+	idChild   = "bbbbbbbb-0000-0000-0000-000000000000" // its delegate, gone, transcript on disk
+	idAmbig   = "cccccccc-0000-0000-0000-000000000000" // gone, transcript in two project dirs
+	idMoved   = "dddddddd-0000-0000-0000-000000000000" // gone, recorded path wrong, found elsewhere
+	idWorking = "eeeeeeee-0000-0000-0000-000000000000" // running, no transcript
+)
+
+// transcriptFixture is a ledger of gone and running sessions over a config
+// dir of its own, which the sweep's transcript lookup reads.
+func transcriptFixture(t *testing.T) (*sql.DB, string) {
+	t.Helper()
+	cfg := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", cfg)
+	touch := func(rel string) string {
+		p := filepath.Join(cfg, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	child := touch("projects/-repo/" + idChild + ".jsonl")
+	touch("projects/-a/" + idAmbig + ".jsonl")
+	touch("projects/-b/" + idAmbig + ".jsonl")
+	touch("projects/-repo/" + idMoved + ".jsonl")
+	nowhere := func(id string) string { return filepath.Join(cfg, "projects", "-repo-sub", id+".jsonl") }
+
+	conn, err := db.Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	for _, s := range []struct {
+		id, transcript string
+		gone           bool
+	}{
+		{idMissing, nowhere(idMissing), true},
+		{idChild, child, true},
+		{idAmbig, nowhere(idAmbig), true},
+		{idMoved, nowhere(idMoved), true},
+		{idWorking, nowhere(idWorking), false},
+	} {
+		var term any
+		if s.gone {
+			term = 1
+		}
+		if _, err := conn.Exec("INSERT INTO sessions(session_id, transcript_path, kind, terminated_at, memo) VALUES (?, ?, 'interactive', ?, 'note')",
+			s.id, s.transcript, term); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Exec("INSERT INTO events(session_id, event_type, state) VALUES (?, 'Stop', 'idle_done')", s.id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.LinkSession(conn, idChild[:8], idMissing, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	return conn, cfg
+}
+
+func doneIDs(t *testing.T, conn *sql.DB) []string {
+	t.Helper()
+	rows, err := conn.Query("SELECT session_id FROM sessions WHERE done_at IS NOT NULL ORDER BY session_id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, id)
+	}
+	return out
+}
+
+// Only a gone session whose transcript is established missing is marked done.
+// An ambiguous one and one found under another project dir stay open, a
+// running one stays open whatever its transcript says, and the done does not
+// cascade to the session's delegate. The memo is left as it was.
+func TestSweep_DonesGoneSessionsWithoutTranscript(t *testing.T) {
+	conn, _ := transcriptFixture(t)
+	res, err := sweep(conn, func() ([]string, error) { return []string{idWorking}, nil }, func(string) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.NoTranscript != 1 || res.Closed != 0 {
+		t.Errorf("result = %+v, want NoTranscript 1, Closed 0", res)
+	}
+	if got, want := doneIDs(t, conn), []string{idMissing}; !reflect.DeepEqual(got, want) {
+		t.Errorf("done = %v, want %v", got, want)
+	}
+	var memo sql.NullString
+	if err := conn.QueryRow("SELECT memo FROM sessions WHERE session_id = ?", idMissing).Scan(&memo); err != nil || memo.String != "note" {
+		t.Errorf("memo = %v (%v), want it kept", memo, err)
+	}
+
+	// A second sweep finds nothing more to do.
+	if res, err := sweep(conn, func() ([]string, error) { return []string{idWorking}, nil }, func(string) error { return nil }); err != nil || res.NoTranscript != 0 {
+		t.Errorf("second sweep: %+v, %v; want nothing marked", res, err)
+	}
+}
+
+// The step reads no roster, so it runs when nothing is tracked, and a session
+// closed in the same sweep is judged in it.
+func TestSweep_DonesWithoutTranscriptWhenNothingIsTracked(t *testing.T) {
+	conn, _ := transcriptFixture(t)
+	for _, q := range []string{"DELETE FROM events WHERE session_id = ?", "DELETE FROM sessions WHERE session_id = ?"} {
+		if _, err := conn.Exec(q, idWorking); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list := func() ([]string, error) { return nil, errors.New("must not be read") }
+	res, err := sweep(conn, list, func(string) error { return nil })
+	if err != nil || res.NoTranscript != 1 {
+		t.Errorf("res=%+v err=%v; want one marked, no roster read", res, err)
+	}
+
+	conn, _ = transcriptFixture(t)
+	res, err = sweep(conn, func() ([]string, error) { return nil, nil }, func(string) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Closed != 1 || res.NoTranscript != 2 {
+		t.Errorf("result = %+v, want the running session closed and then marked with the other", res)
+	}
+	if got, want := doneIDs(t, conn), []string{idMissing, idWorking}; !reflect.DeepEqual(got, want) {
+		t.Errorf("done = %v, want %v", got, want)
 	}
 }

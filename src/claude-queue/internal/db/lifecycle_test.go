@@ -330,3 +330,33 @@ func TestReopen(t *testing.T) {
 		t.Errorf("done_at = %v after Reopen, want NULL", at)
 	}
 }
+
+// MarkGoneDone marks only the session itself, and only while it is gone and
+// open: a session resumed since its caller looked (terminated_at cleared) is
+// left open.
+func TestMarkGoneDone(t *testing.T) {
+	conn := openTest(t)
+	for _, id := range []string{idParent, idChild} {
+		insertSession(t, conn, id, "")
+	}
+	_ = LinkSession(conn, "bbbbbbbb", idParent, "", "")
+
+	if ok, err := MarkGoneDone(conn, idParent, 1000); err != nil || ok {
+		t.Fatalf("running session: ok=%v err=%v, want left open", ok, err)
+	}
+	if _, err := conn.Exec("UPDATE sessions SET terminated_at = 1"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := MarkGoneDone(conn, idParent, 1000); err != nil || !ok {
+		t.Fatalf("gone session: ok=%v err=%v, want marked", ok, err)
+	}
+	if at := doneAt(t, conn, idParent); at.Int64 != 1000 {
+		t.Errorf("done_at = %v, want 1000", at)
+	}
+	if doneAt(t, conn, idChild).Valid {
+		t.Error("the done cascaded to the delegate")
+	}
+	if ok, err := MarkGoneDone(conn, idParent, 2000); err != nil || ok || doneAt(t, conn, idParent).Int64 != 1000 {
+		t.Errorf("already done: ok=%v err=%v, want untouched", ok, err)
+	}
+}

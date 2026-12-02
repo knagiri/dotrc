@@ -154,8 +154,9 @@ done の session には pin もメモも書けない（一覧に出ないので�
 running、非 NULL が gone）を別々に持つ。picker の既定一覧は open な session で、gone は 💤
 （`[~]`）・summary `gone (was <直前の state>)` で並ぶ。選べば上の到達手段で resume する。
 done は一覧に出ない。解決（後述）しても transcript が見つからない gone（transcript を書く前に
-終わった session。hook は `SessionEnd` だけでも行を作る）は、switch も attach も resume も
-できないので一覧に出さない。ただし一覧に残る委譲先の祖先としては出る。複数の project dir に
+終わった session。hook は `SessionEnd` だけでも行を作る。transcript が自動削除された古い session も）は、
+switch も resume もできないので reconcile が done にする（下記）。reconcile が失敗した回も一覧には
+出さない。ただし一覧に残る委譲先の祖先としては出る。複数の project dir に
 同じ transcript がある行と、探索が「無い」以外の理由で失敗した行（読めない dir 等）は、
 transcript が在りうるので落とさず、失敗は stderr に 1 行出す。
 
@@ -174,6 +175,8 @@ done にするのは次だけで、idle の長さ・`claude agents` の一覧に
 - print mode（`claude -p`）の session の終了
 - `claude-queue done`（picker の `ctrl-x`、`bin/claude-stop-bg`）
 - 親が done になったときの子孫（`session_links` を辿る cascade）
+- reconcile（picker の起動時・`claude-queue watch`）が、解決しても transcript が見つからない gone を見つけたとき。
+  その session だけを done にし、委譲先へは cascade しない
 
 done は後続の hook event（resume 等）では戻らず、明示的な reopen（次節）でだけ
 open に戻る。gone は同じ session id の hook が届いた時点で running に戻る。kind（`interactive` / `background` / `print`）は hook の環境変数
@@ -207,8 +210,8 @@ transcript / cwd の実在は選んだ時点で確かめ、欠けていれば理
 
 `sessions.transcript_path` は最新の hook 入力の値で、実ファイルとずれることがある。repo root で
 始めた session を subdirectory から `claude --resume` すると、Claude Code は subdirectory 側の
-project dir の path を報告するが、ファイルは元の project dir に残る。picker は DB を書き換えず、
-読み出し側で解決する。記録された path が実在すればそれを使い、無ければ
+project dir の path を報告するが、ファイルは元の project dir に残る。picker・reconcile・PR 監視は
+DB を書き換えず、読み出し側で同じ解決を使う。記録された path が実在すればそれを使い、無ければ
 `<config dir>/projects/*/<session id>.jsonl` を探して 1 件だけ見つかればそれを使う（symlink された
 project dir も辿り、同じファイルへの複数経路は 1 件と数える）。0 件なら「見つからない」、複数件なら
 「複数ある」で、どちらも記録された path のままにする。「複数ある」は resume せず、該当する project

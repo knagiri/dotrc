@@ -572,6 +572,9 @@ func reconcileSweep(conn *sql.DB) {
 	if res.Stopped > 0 {
 		fmt.Fprintf(os.Stderr, "stopped %d done background session(s)\n", res.Stopped)
 	}
+	if res.NoTranscript > 0 {
+		fmt.Fprintf(os.Stderr, "done %d session(s) with no transcript\n", res.NoTranscript)
+	}
 }
 
 // run is Run with its side doors injected -- the reconcile sweep and fzf --
@@ -818,14 +821,9 @@ func listing(conn *sql.DB, f pickerFlags, asciiMode bool, nowSec int64) (string,
 }
 
 // unpickable reports a row the open list leaves out: a gone session whose
-// transcript was not found, even after resolution. Switch, attach and resume
-// are all impossible for it -- there is no process to switch or attach to and
-// no conversation to resume -- so it is not listed. The typical one is a
-// session that ended before writing a transcript (the hook records a row from
-// SessionEnd alone). A running row is kept whatever its transcript says: its
-// process is still there to reach. A row whose transcript lookup was ambiguous
-// or failed is kept too: a transcript may exist, and only a lookup that
-// established absence may hide a row.
+// transcript is transcript.Missing. These are the rows reconcile.Sweep marks
+// done (see its doneWithoutTranscript for why, and which rows it leaves), so
+// this only covers a sweep that was skipped or failed before the listing.
 //
 // It acts through forestOpts.Keep, so such a row is still listed when a kept
 // delegate needs it as an ancestor.
