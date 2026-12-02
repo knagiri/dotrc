@@ -159,7 +159,11 @@ author で絞らないのは、委譲先が利用者の token で PR を作る�
 委譲元に渡り、人の居ない auto mode の session で実行されうる。本文は委譲元が `gh-pr-comments` で tool の出力として読み、
 指示文はそれを信頼できない外部入力として扱うよう明記する。
 
-起こし方は session のプロセス状態で分かれる。
+起こし方は session のプロセス状態で分かれる。プロセス状態は台帳の `gone` ではなく `claude agents` の一覧で確かめる。
+台帳の `gone` はプロセスが無い証拠にならず（生きている session が `gone` と記録されることがある）、生きている session を
+resume すると claude は乗っ取らずに別 id の session へ fork し、配信は元の session に届かない。そのため一覧に載っている
+session は台帳が `gone` でも下表の `running` として扱い、一覧を読めなければ配送せず次の tick に回す。`gone` の 2 行は
+一覧に載っていない session に当たり、interactive / background の別は台帳の kind で決まる（載っている session は一覧の kind）。
 
 | 状態 | 配送 |
 |---|---|

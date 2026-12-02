@@ -359,8 +359,9 @@ review / comment の種別・時刻・author が bot か（`__typename`）を読
 SSH agent 等が消えた env になるので作らない）
 `claude --resume <id> "<指示文>"` の window を detached で開き（client は動かさない。同名の window があっても `-S` は付けず、常に新しい window を作る。`-S` と `-d` の併用は同名 window があると何もせず成功を返すため）、background は
 `claude --bg --resume <id> "<指示文>"`。running な session には入力欄へ
-打ち込まず、休眠と同じ手順で止めてから resume する。次のときは配送せず次の pass に回す: running かつ open な委譲先がいる、
-running で `idle_done` にいない、window が表示中、cwd か transcript が無い、tmux server が居ない（interactive）、
+打ち込まず、休眠と同じ手順で止めてから resume する。running かどうかは台帳の gone ではなく `claude agents` の一覧で
+判定する（台帳が gone でも一覧に載っていれば止めてから resume する。生きている session を resume すると別 id へ fork するため）。次のときは配送せず次の pass に回す: running かつ open な委譲先がいる、
+`claude agents` の一覧を読めない、running で `idle_done` にいない、window が表示中、cwd か transcript が無い、tmux server が居ない（interactive）、
 claude daemon が居ない（background。`${CLAUDE_CONFIG_DIR:-~/.claude}/daemon.lock` の pid と `/proc/<pid>/stat` の起動時刻で判定する）。
 この pass で起こした session は同じ pass の休眠で止めない。
 
