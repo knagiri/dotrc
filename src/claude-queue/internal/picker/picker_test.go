@@ -657,6 +657,8 @@ type fakeMux struct {
 	serverPID int             // ServerPID; 0 means "no server"
 	messages  []string        // DisplayMessage, in call order
 	opened    []openedSession // OpenSession, in call order
+	switchErr error           // returned by Switch
+	openErr   error           // returned by OpenSession
 }
 
 // openedSession is one OpenSession call.
@@ -668,11 +670,11 @@ type openedSession struct {
 func (f *fakeMux) PaneID() string             { return "" }
 func (f *fakeMux) CurrentPane() string        { return "" }
 func (f *fakeMux) RefreshStatus()             {}
-func (f *fakeMux) Switch(target string) error { return nil }
+func (f *fakeMux) Switch(target string) error { return f.switchErr }
 
 func (f *fakeMux) OpenSession(name, cwd, window, originPane string, a []string) error {
 	f.opened = append(f.opened, openedSession{name, cwd, window, a})
-	return nil
+	return f.openErr
 }
 
 // The window-naming methods are equally unused here: picker.Run drives them,

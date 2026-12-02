@@ -728,8 +728,8 @@ func run(args []string, stdout io.Writer, sweep func(*sql.DB), fzf func(input st
 	}
 }
 
-// refuse reports why a pick did nothing (a refused action or a failed one), on stderr and in the multiplexer's
-// message line. stderr alone is not enough: the picker runs in a popup that
+// refuse reports why a pick did nothing (a refused action or a failed one), on
+// stderr and in the multiplexer's message line. stderr alone is not enough: the picker runs in a popup that
 // closes as soon as run returns, taking what was written there with it, so the
 // pick would look like a no-op.
 func refuse(mux multiplexer.Multiplexer, reason string) {
@@ -819,11 +819,12 @@ func listing(conn *sql.DB, f pickerFlags, asciiMode bool, nowSec int64) (string,
 // unpickable reports a row the open list leaves out: a gone session whose
 // transcript was not found, even after resolution. Switch, attach and resume
 // are all impossible for it -- there is no process to switch or attach to and
-// no conversation to resume -- so it is not listed. The typical one is a session that ended before writing a transcript
-// (the hook records a row from SessionEnd alone). A running row is kept
-// whatever its transcript says: its process is still there to reach. A row
-// whose transcript lookup was ambiguous or failed is kept too: a transcript may
-// exist, and only a lookup that established absence may hide a row.
+// no conversation to resume -- so it is not listed. The typical one is a
+// session that ended before writing a transcript (the hook records a row from
+// SessionEnd alone). A running row is kept whatever its transcript says: its
+// process is still there to reach. A row whose transcript lookup was ambiguous
+// or failed is kept too: a transcript may exist, and only a lookup that
+// established absence may hide a row.
 //
 // It acts through forestOpts.Keep, so such a row is still listed when a kept
 // delegate needs it as an ancestor.

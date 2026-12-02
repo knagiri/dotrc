@@ -363,6 +363,41 @@ func TestRun_ResumeUsesResolvedTranscript(t *testing.T) {
 	}
 }
 
+// A pick whose action fails says why in the message line: a failed switch and
+// a failed session open both go through refuse, not stderr alone.
+func TestRun_FailedActionIsDisplayed(t *testing.T) {
+	t.Run("switch fails", func(t *testing.T) {
+		seedDB(t, "INSERT INTO sessions(session_id) VALUES ('open-1')",
+			"INSERT INTO events(session_id, event_type, state) VALUES ('open-1', 'Stop', 'idle_done')")
+		// An unreadable roster plus a ledger pane the server still has is the
+		// one way describeTarget yields a switch.
+		mux := &fakeMux{panes: map[string]bool{"%9": true}, switchErr: errors.New("no client")}
+		withFakes(t, mux, func() ([]roster.Agent, error) { return nil, errors.New("no roster") })
+		line := FormatLine(db.Row{
+			SessionID: testUUID, EffectiveState: "idle_done",
+			TmuxPane: sql.NullString{String: "%9", Valid: true},
+		}, "", "", "", false, 0, false)
+		run(nil, &bytes.Buffer{}, func(*sql.DB) {}, func(string, []string) (string, error) { return line, nil }, 0)
+		if len(mux.messages) != 1 || !strings.Contains(mux.messages[0], "switch to %9 failed") {
+			t.Errorf("messages = %q, want the switch failure", mux.messages)
+		}
+	})
+	t.Run("open session fails", func(t *testing.T) {
+		seedDB(t, "INSERT INTO sessions(session_id) VALUES ('open-1')",
+			"INSERT INTO events(session_id, event_type, state) VALUES ('open-1', 'Stop', 'idle_done')")
+		touch(t, filepath.Join(os.Getenv("CLAUDE_CONFIG_DIR"), "projects", "-repo", testUUID+".jsonl"))
+		mux := &fakeMux{openErr: errors.New("no server")}
+		line := FormatLine(db.Row{
+			SessionID: testUUID, EffectiveState: db.StateGone,
+			Cwd: sql.NullString{String: t.TempDir(), Valid: true},
+		}, "", "", "", false, 0, false)
+		pickLine(t, mux, line)
+		if len(mux.messages) != 1 || !strings.Contains(mux.messages[0], "open session failed: no server") {
+			t.Errorf("messages = %q, want the open failure", mux.messages)
+		}
+	})
+}
+
 // Picking a listed gone ancestor that has no transcript opens nothing and says
 // why, on stderr and in the message line.
 func TestRun_PickedAncestorWithoutTranscriptIsRefused(t *testing.T) {
