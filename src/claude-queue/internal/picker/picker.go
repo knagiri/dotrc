@@ -23,6 +23,7 @@ import (
 	"github.com/knagiri/dotrc/src/claude-queue/internal/roster"
 	"github.com/knagiri/dotrc/src/claude-queue/internal/sessionproc"
 	"github.com/knagiri/dotrc/src/claude-queue/internal/summary"
+	"github.com/knagiri/dotrc/src/claude-queue/internal/transcript"
 )
 
 // iconMarked keys the icon of a row carrying the manual "waiting" mark
@@ -269,7 +270,7 @@ func rowCwd(row db.Row) string {
 }
 
 // rowTranscript unwraps transcript_path the same way; "" means the ledger never
-// recorded one. It is the recorded path only: the lookup in transcript.go
+// recorded one. It is the recorded path only: the transcript package
 // resolves "" (and a path that is not on disk) to the transcript found under
 // the config dir, if there is one.
 func rowTranscript(row db.Row) string {
@@ -558,8 +559,16 @@ func Run(args []string) {
 // -- an unreadable roster is no reason to refuse to display the queue.
 func reconcileSweep(conn *sql.DB) {
 	res, err := reconcile.Sweep(conn)
+	// The transcript step runs before the roster is read, so its outcome is
+	// reported even when the roster could not be.
+	if res.NoTranscriptErr != nil {
+		fmt.Fprintln(os.Stderr, "reconcile: marking sessions with no transcript done failed:", res.NoTranscriptErr)
+	}
+	if res.NoTranscript > 0 {
+		fmt.Fprintf(os.Stderr, "done %d session(s) with no transcript\n", res.NoTranscript)
+	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "reconcile skipped:", err)
+		fmt.Fprintln(os.Stderr, "reconcile close/stop skipped:", err)
 		return
 	}
 	for _, e := range res.StopErrors {
@@ -773,11 +782,11 @@ func listing(conn *sql.DB, f pickerFlags, asciiMode bool, nowSec int64) (string,
 	filter := db.ListOpts{ShowWorking: f.ShowWorking}
 	// One index for the whole listing: the projects/ scan runs at most once,
 	// however many rows have a recorded transcript that is not on disk.
-	idx := newTranscriptIndex()
-	lookups := make(map[string]transcriptLookup, len(rows))
+	idx := transcript.NewIndex()
+	lookups := make(map[string]transcript.Lookup, len(rows))
 	var lookupErr error
 	for _, r := range rows {
-		l := idx.resolveRow(r)
+		l := resolveRow(idx, r)
 		lookups[r.SessionID] = l
 		if l.Err != nil && lookupErr == nil {
 			lookupErr = l.Err
@@ -817,19 +826,18 @@ func listing(conn *sql.DB, f pickerFlags, asciiMode bool, nowSec int64) (string,
 }
 
 // unpickable reports a row the open list leaves out: a gone session whose
-// transcript was not found, even after resolution. Switch, attach and resume
-// are all impossible for it -- there is no process to switch or attach to and
-// no conversation to resume -- so it is not listed. The typical one is a
-// session that ended before writing a transcript (the hook records a row from
-// SessionEnd alone). A running row is kept whatever its transcript says: its
-// process is still there to reach. A row whose transcript lookup was ambiguous
-// or failed is kept too: a transcript may exist, and only a lookup that
-// established absence may hide a row.
+// transcript is transcript.Missing. These are the rows reconcile.Sweep marks
+// done (see its doneWithoutTranscript for why), plus the rows it does not
+// judge, which stay open but hidden: one recorded under another config dir or
+// with no path, and any row of a listing whose sweep did not run or failed
+// (--list and the Tab reload skip it on purpose). A row whose lookup was
+// ambiguous or failed is kept, as it is by the sweep: a transcript may exist,
+// and only a lookup that established absence may hide a row.
 //
 // It acts through forestOpts.Keep, so such a row is still listed when a kept
 // delegate needs it as an ancestor.
-func unpickable(r db.Row, l transcriptLookup) bool {
-	return r.EffectiveState == db.StateGone && l.Status == transcriptMissing
+func unpickable(r db.Row, l transcript.Lookup) bool {
+	return r.EffectiveState == db.StateGone && l.Status == transcript.Missing
 }
 
 // doneListing is listing for the done list (ctrl-r): the sessions done within
@@ -844,14 +852,14 @@ func doneListing(conn *sql.DB, inScope func(db.Row) bool, names worktreeCache, a
 		return "", names, false
 	}
 	refs := treeRefs(conn)
-	idx := newTranscriptIndex()
+	idx := transcript.NewIndex()
 	var buf bytes.Buffer
 	for _, r := range rows {
 		if inScope != nil && !inScope(r) {
 			continue
 		}
 		title := prefixedTitle("", func(cols int) string {
-			return label.DisplayTitle(idx.resolveRow(r).Path, cols)
+			return label.DisplayTitle(resolveRow(idx, r).Path, cols)
 		})
 		buf.WriteString(FormatLine(r, title, names.name(rowCwd(r)), refs[shortSessionID(r.SessionID)], false, nowSec, asciiMode))
 		buf.WriteByte('\n')
@@ -931,8 +939,8 @@ func isDone(conn *sql.DB, sessionID string) bool {
 // can be asserted without a claude binary in the loop.
 func describeTarget(mux multiplexer.Multiplexer, sel selection, list func() ([]roster.Agent, error)) Target {
 	sessionID, ledgerPane, cwd := sel.SessionID, sel.Pane, sel.Cwd
-	lookup := resolveTranscript(sel.Transcript, sessionID)
-	transcript := lookup.Path
+	lookup := transcript.Resolve(sel.Transcript, sessionID)
+	tpath := lookup.Path
 	if lookup.Err != nil {
 		reportLookupError(lookup.Err)
 	}
@@ -946,11 +954,11 @@ func describeTarget(mux multiplexer.Multiplexer, sel selection, list func() ([]r
 		SessionID:      sessionID,
 		Pane:           pane,
 		Cwd:            cwd,
-		TranscriptPath: transcript,
+		TranscriptPath: tpath,
 		RosterOK:       err == nil,
 
-		TranscriptExists:  lookup.Status == transcriptFound,
-		TranscriptForeign: transcript != "" && !roster.TranscriptInConfigDir(transcript),
+		TranscriptExists:  lookup.Status == transcript.Found,
+		TranscriptForeign: tpath != "" && !roster.TranscriptInConfigDir(tpath),
 		CwdExists:         isDir(cwd),
 
 		TranscriptCandidates: lookup.Candidates,
