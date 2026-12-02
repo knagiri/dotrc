@@ -34,7 +34,12 @@ trap 'sandbox_cleanup; rm -rf "$tmp"' EXIT
 # if the name no longer exists.
 # - repo-baseline: used only with a human present; keep the Skill invocation
 #   prompt as a checkpoint before it proposes GitHub-settings changes.
-excluded_skills="repo-baseline"
+# - schedule-session: it arranges for a session to start later, which is only
+#   asked for by a human who is present. Keep the Skill invocation prompt as a
+#   checkpoint before anything is scheduled (an allowed skill would start the
+#   flow without it). The wrapper claude-schedule is not allowlisted either, so
+#   the call itself is a second prompt; allowing the skill would not remove that.
+excluded_skills="repo-baseline schedule-session"
 
 # Prints the allowed-tools entries of a SKILL.md frontmatter, one per line.
 # Accepts the inline form (`a, b c`, optionally `[a, b]`) and the YAML block

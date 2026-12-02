@@ -1258,6 +1258,77 @@ if [ "$rc" -eq 0 ] && [ ! -s "$cqlog" ]; then
   echo "ok: a nameless roster entry is not recorded as a parent"
 else echo "FAIL: link for nameless entry rc=$rc calls=$(cat "$cqlog")"; fail=1; fi
 
+# --- explicit --delegator -------------------------------------------------------
+# A launch with no claude ancestor (a timer firing) can still name its delegator:
+# --delegator <name>:<sid> gets the same injection and link as a resolved one.
+: >"$cqlog"
+log="$tmp/bg-explicit"
+out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
+  export PATH="$stubbin:$PATH" CLAUDE_STUB_LOG="$log" CLAUDE_STUB_ROSTER="$emptyroster" \
+         CQ_STUB_LOG="$cqlog"
+  "$wt" --delegator parent-x:aaaaaaaa-1111-2222-3333-444444444444 bgexplicit -- "$prompt"; } 2>&1)"; rc=$?
+if [ "$rc" -eq 0 ] && grep -Fq '報告先 name: parent-x' "$log" && grep -q 'report-to: parent-x' <<<"$out" \
+   && [ "$(cat "$cqlog")" = "link --parent aaaaaaaa-1111-2222-3333-444444444444 --child abcd1234 --branch bgexplicit" ]; then
+  echo "ok: --delegator without a claude ancestor injects the name and records the link"
+else echo "FAIL: explicit delegator rc=$rc calls=$(cat "$cqlog") out=$out"; fail=1; fi
+
+# It replaces the lookup rather than adding to it: a resolvable ancestor is ignored.
+: >"$cqlog"
+log="$tmp/bg-explicit2"
+out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
+  export PATH="$stubbin:$PATH" CLAUDE_STUB_LOG="$log" CLAUDE_STUB_ROSTER="$namedroster" \
+         CQ_STUB_LOG="$cqlog"
+  "$wt" --delegator 'name:with:colons:bbbbbbbb-1111' bgexplicit2 -- "$prompt"; } 2>&1)"; rc=$?
+if [ "$rc" -eq 0 ] && grep -Fq '報告先 name: name:with:colons' "$log" && ! grep -Fq 'test-delegator' "$log" \
+   && [ "$(cat "$cqlog")" = "link --parent bbbbbbbb-1111 --child abcd1234 --branch bgexplicit2" ]; then
+  echo "ok: --delegator wins over a resolvable ancestor and splits at the last ':'"
+else echo "FAIL: explicit over resolved rc=$rc calls=$(cat "$cqlog") out=$out"; fail=1; fi
+
+bad_n=0
+for bad in 'no-colon' ':sid-only' 'name:' 'name:bad id' 'name:x;y' $'line1\nline2:aaaa' $'tab\there:aaaa'; do
+  bad_n=$((bad_n + 1)); badname="bgbadexplicit$bad_n"
+  : >"$cqlog"; log="$tmp/bg-badexplicit$bad_n"; rm -f "$log"
+  err="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
+    export PATH="$stubbin:$PATH" CLAUDE_STUB_LOG="$log" CLAUDE_STUB_ROSTER="$emptyroster" CQ_STUB_LOG="$cqlog"
+    "$wt" --delegator "$bad" "$badname" -- "$prompt"; } 2>&1 >/dev/null)"; rc=$?
+  if [ "$rc" -eq 1 ] && grep -q -- '--delegator must be' <<<"$err" && [ ! -e "$log" ] \
+     && [ ! -e "$cwdrepo/.worktrees/$badname" ]; then
+    echo "ok: --delegator '${bad//[[:cntrl:]]/?}' is refused before anything is created"
+  else echo "FAIL: --delegator '${bad//[[:cntrl:]]/?}' rc=$rc err=$err"; fail=1; fi
+done
+
+# A trailing --delegator (no value) is a usage error; add-only mode (no prompt) has
+# nowhere to inject the name, so it is refused rather than silently dropped.
+err="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE; export PATH="$stubbin:$PATH" CLAUDE_STUB_ROSTER="$emptyroster"
+  "$wt" bgnovalue --delegator; } 2>&1 >/dev/null)"; rc=$?
+if [ "$rc" -ne 0 ] && [ ! -e "$cwdrepo/.worktrees/bgnovalue" ]; then
+  echo "ok: --delegator without a value is refused"
+else echo "FAIL: --delegator without value rc=$rc err=$err"; fail=1; fi
+err="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE; export PATH="$stubbin:$PATH" CLAUDE_STUB_ROSTER="$emptyroster"
+  "$wt" --delegator parent-x:aaaa bgaddonlyd; } 2>&1 >/dev/null)"; rc=$?
+if [ "$rc" -eq 1 ] && grep -q -- '--delegator needs a prompt' <<<"$err" && [ ! -e "$cwdrepo/.worktrees/bgaddonlyd" ]; then
+  echo "ok: --delegator in add-only mode is refused"
+else echo "FAIL: --delegator add-only rc=$rc err=$err"; fail=1; fi
+
+# --tmux injects the explicit name but records no link, like a resolved delegator.
+: >"$cqlog"; log="$tmp/tmux-explicit"
+(cd "$cwdrepo" && { unset TMUX TMUX_PANE
+  export PATH="$stubbin:$PATH" TMUX_STUB_LOG="$log" CLAUDE_STUB_ROSTER="$emptyroster" CQ_STUB_LOG="$cqlog"
+  "$wt" --tmux --delegator parent-x:aaaa tmuxexplicit -- "$prompt"; }) >/dev/null 2>&1; rc=$?
+if [ "$rc" -eq 0 ] && grep -Fq '報告先 name: parent-x' "$log" && [ ! -s "$cqlog" ]; then
+  echo "ok: --tmux with --delegator injects the name and records no link"
+else echo "FAIL: --tmux --delegator rc=$rc calls=$(cat "$cqlog")"; fail=1; fi
+
+# --model, --delegator, -b and a prompt together are accepted, injected and linked.
+: >"$cqlog"; log="$tmp/bg-fullform"
+out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
+  export PATH="$stubbin:$PATH" CLAUDE_STUB_LOG="$log" CLAUDE_STUB_ROSTER="$emptyroster" CQ_STUB_LOG="$cqlog"
+  "$wt" --model sonnet --delegator parent-x:aaaaaaaa-1111-2222-3333-444444444444 bgfullform -b feat/fullform -- "$prompt"; } 2>&1)"; rc=$?
+if [ "$rc" -eq 0 ] && grep -Fq '報告先 name: parent-x' "$log" \
+   && [ "$(cat "$cqlog")" = "link --parent aaaaaaaa-1111-2222-3333-444444444444 --child abcd1234 --branch feat/fullform" ]; then
+  echo "ok: --model + --delegator + -b + prompt together are accepted, injected and linked"
+else echo "FAIL: full form rc=$rc calls=$(cat "$cqlog") out=$out"; fail=1; fi
+
 # --tmux never links: the interactive claude picks its own id inside the pane,
 # so there is no child id to record at launch.
 : >"$cqlog"
