@@ -369,7 +369,7 @@ SSH agent 等が消えた env になるので作らない）
 打ち込まず、休眠と同じ手順で止めてから resume する。running かどうかは台帳か `claude agents` の一覧のどちらかが
 running と言えば running とする（台帳が gone でも一覧に載っていれば running 扱いで、止める条件は同じ。gone の行は最新 event が
 ended なのが普通で、その場合は次に idle_done へ戻るまで配送しない。resume しないので fork も起きない。台帳の gone は session 自身の
-hook event（SessionEnd 以外）のほか、ForcedEnd で gone になった行なら次の reconcile が戻すので、その後の pass で running として配送される。
+hook event（SessionEnd 以外）のほか、ForcedEnd で gone になった行のうち、transcript が reconcile の config dir 配下にあり、一覧に載り、ForcedEnd 以外の event を持つ行は次の reconcile が戻すので、同じ pass を含むその後で running として配送される（`docs/design/claude-queue-lifecycle.md`「`gone` から戻す」）。
 SessionEnd で gone になった行は session 自身の hook event まで配送されない。この skip は失敗に数えず
 MaxFailures にも届かないので、pr-watch の skipped ログ以外には表に出ない）。次のときは配送せず次の pass に回す:
 running かつ open な委譲先がいる、running として扱うのに一覧にちょうど 1 件載っていない、

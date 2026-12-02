@@ -15,7 +15,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/knagiri/dotrc/src/claude-queue/internal/db"
@@ -98,8 +97,11 @@ func Pass(conn *sql.DB, opts Options, deps Deps, out io.Writer) {
 				fmt.Fprintln(out, "reconcile: stop failed:", e)
 			}
 			fmt.Fprintf(out, "reconcile: closed %d, stopped %d done background session(s)\n", res.Closed, res.Stopped)
-			if len(res.Revived) > 0 {
-				fmt.Fprintf(out, "reconcile: revived %d session(s) the roster lists: %s\n", len(res.Revived), strings.Join(res.RevivedShort(), " "))
+			for _, e := range res.ReviveErrors {
+				fmt.Fprintln(out, "reconcile: revive failed:", e)
+			}
+			if s := res.RevivedSummary(); s != "" {
+				fmt.Fprintln(out, "reconcile:", s)
 			}
 		}
 	}

@@ -102,7 +102,8 @@ func MarkGoneDone(conn *sql.DB, sessionID string, now int64) (bool, error) {
 
 // ForcedGone returns the sessions whose process the ledger has as gone because
 // of a ForcedEnd: terminated_at is set and the latest event is a ForcedEnd.
-// A session that ended through its own SessionEnd is not returned. Done rows
+// Whichever wrote the ForcedEnd (reconcile's close or the hook's sibling end)
+// counts. A session that ended through its own SessionEnd is not returned. Done rows
 // are included: this is about the process axis only. Ordered by session_id.
 func ForcedGone(conn *sql.DB) ([]GoneSession, error) {
 	rows, err := conn.Query(`
@@ -127,7 +128,7 @@ func ForcedGone(conn *sql.DB) ([]GoneSession, error) {
 	return out, rows.Err()
 }
 
-// Revive takes back a ForcedEnd: it deletes the ForcedEnd events after
+// Revive takes back a ForcedEnd, whichever wrote it: it deletes the ForcedEnd events after
 // sessionID's last other event and clears terminated_at, in one transaction,
 // and reports whether it did. The session's latest event is then the one
 // before the ForcedEnd, so its state, prior state and activity time are what

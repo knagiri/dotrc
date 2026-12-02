@@ -886,3 +886,103 @@ func TestForcedGone(t *testing.T) {
 		t.Errorf("ForcedGone = %v, want %v", ids, want)
 	}
 }
+
+// addTracked adds live (not terminated) rows under the fixture's config dir.
+func addTracked(t *testing.T, conn *sql.DB, kind string, done bool, ids ...string) {
+	t.Helper()
+	dir := os.Getenv("CLAUDE_CONFIG_DIR")
+	for _, id := range ids {
+		doneAt := "NULL"
+		if done {
+			doneAt = "unixepoch()"
+		}
+		if _, err := conn.Exec(
+			"INSERT INTO sessions(session_id, transcript_path, kind, done_at) VALUES (?, ?, ?, "+doneAt+")",
+			id, filepath.Join(dir, "projects", "-x", id+".jsonl"), kind); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A close and a revive in one sweep: the tracked row the roster does not list
+// is closed, the ForcedEnd-gone row it lists is revived, and the roster is read
+// once for both.
+func TestSweep_ClosesAndRevivesAgainstOneRosterRead(t *testing.T) {
+	conn := reviveFixture(t)
+	addTracked(t, conn, "interactive", false, "tracked-missing")
+	reads := 0
+	res, err := sweep(conn,
+		func() ([]string, error) { reads++; return []string{"forced-listed"}, nil },
+		func(string) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Closed != 1 || !reflect.DeepEqual(res.Revived, []string{"forced-listed"}) || reads != 1 {
+		t.Errorf("Closed=%d Revived=%v reads=%d; want 1, [forced-listed], 1", res.Closed, res.Revived, reads)
+	}
+}
+
+// A failing revive is recorded and the rest of the sweep stands: the close, the
+// stop and the revives of the other rows are still reported.
+func TestSweep_ReviveFailureKeepsTheRest(t *testing.T) {
+	conn := reviveFixture(t)
+	addTracked(t, conn, "interactive", false, "tracked-missing")
+	addTracked(t, conn, "background", true, "done-bg")
+	if _, err := conn.Exec(`CREATE TRIGGER no_revive BEFORE UPDATE OF terminated_at ON sessions
+		WHEN NEW.terminated_at IS NULL AND NEW.session_id = 'forced-listed'
+		BEGIN SELECT RAISE(ABORT, 'boom'); END`); err != nil {
+		t.Fatal(err)
+	}
+	var stopped []string
+	res, err := sweep(conn,
+		func() ([]string, error) { return append(reviveListed2(), "done-bg"), nil },
+		func(id string) error { stopped = append(stopped, id); return nil })
+	if err != nil {
+		t.Fatalf("a revive failure failed the sweep: %v", err)
+	}
+	if len(res.ReviveErrors) != 1 || !strings.Contains(res.ReviveErrors[0], "boom") {
+		t.Errorf("ReviveErrors = %v, want one mentioning boom", res.ReviveErrors)
+	}
+	if res.Closed != 1 || res.Stopped != 1 || !reflect.DeepEqual(stopped, []string{"done-bg"}) {
+		t.Errorf("Closed=%d Stopped=%d stopped=%v; want 1, 1, [done-bg]", res.Closed, res.Stopped, stopped)
+	}
+	// forced-twice sorts after the failing row and is still revived.
+	if !reflect.DeepEqual(res.Revived, []string{"forced-twice"}) {
+		t.Errorf("Revived = %v, want [forced-twice]", res.Revived)
+	}
+}
+
+func reviveListed2() []string {
+	ids, _ := reviveListed()
+	return ids
+}
+
+// A ForcedEnd-gone row of another config dir is no reason to read the roster.
+func TestSweep_ForeignForcedRowAloneDoesNotReadTheRoster(t *testing.T) {
+	conn := reviveFixture(t)
+	// Keep only the rows another config dir, no path or a SessionEnd explains.
+	keep := "('other-dir', 'empty-path', 'null-path', 'ended-listed')"
+	for _, q := range []string{
+		"DELETE FROM events WHERE session_id NOT IN " + keep,
+		"DELETE FROM sessions WHERE session_id NOT IN " + keep,
+	} {
+		if _, err := conn.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reads := 0
+	res, err := sweep(conn, func() ([]string, error) { reads++; return reviveListed() }, func(string) error { return nil })
+	if err != nil || reads != 0 || len(res.Revived) != 0 {
+		t.Errorf("err=%v reads=%d Revived=%v; want no error, no read, nothing revived", err, reads, res.Revived)
+	}
+}
+
+func TestRevivedSummary(t *testing.T) {
+	if got := (Result{}).RevivedSummary(); got != "" {
+		t.Errorf("empty = %q, want empty", got)
+	}
+	got := Result{Revived: []string{"abcdef01-2345", "xyz"}}.RevivedSummary()
+	if want := "revived 2 session(s) the roster lists: abcdef01 xyz"; got != want {
+		t.Errorf("summary = %q, want %q", got, want)
+	}
+}

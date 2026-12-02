@@ -574,14 +574,17 @@ func reconcileSweep(conn *sql.DB) {
 	for _, e := range res.StopErrors {
 		fmt.Fprintln(os.Stderr, "reconcile: stop failed:", e)
 	}
+	for _, e := range res.ReviveErrors {
+		fmt.Fprintln(os.Stderr, "reconcile: revive failed:", e)
+	}
 	if res.Closed > 0 {
 		fmt.Fprintf(os.Stderr, "reconciled %d ended session(s)\n", res.Closed)
 	}
 	if res.Stopped > 0 {
 		fmt.Fprintf(os.Stderr, "stopped %d done background session(s)\n", res.Stopped)
 	}
-	if len(res.Revived) > 0 {
-		fmt.Fprintf(os.Stderr, "revived %d session(s) the roster lists: %s\n", len(res.Revived), strings.Join(res.RevivedShort(), " "))
+	if s := res.RevivedSummary(); s != "" {
+		fmt.Fprintln(os.Stderr, s)
 	}
 }
 
