@@ -40,7 +40,7 @@ make install
 | `claude-queue hook <event>` | stdin JSON を受け取り SQLite に状態書き込み（Claude Code hook 経由で呼ばれる） |
 | `claude-queue status` | tmux status-right 用のカウンタ文字列を stdout に出力 |
 | `claude-queue picker` | fzf を popup で起動し、選択 session へ到達する（到達手段の決定は後述）。`--show-working` で一覧を広げる。キー操作は「pin とメモ」と「session の状態」の節を参照。`--show-resumable` / `--show-stale` は受け付けるが何もしない（gone は既定で並び、stale は廃止した） |
-| `claude-queue reconcile` | `claude agents --json` に載っていない running の session を gone にし、done なのに running な background session を `claude stop` する（picker 起動時に自動実行される） |
+| `claude-queue reconcile` | `claude agents --json` に載っていない running の session を gone にし、done なのに running な background session を `claude stop` する。それより前に、解決しても transcript が見つからない gone を done にする（picker 起動時に自動実行される） |
 | `claude-queue watch [--idle-minutes N] [--pr-debounce-minutes M] [--dry-run]` | 無人の定期処理を 1 回行う。reconcile、PR 監視（監視中の PR に新しい活動があれば session を起こす。後述）、委譲先の PR 番号の解決（後述）のあと、`idle_done` から N 分（既定 120）以上動いていない session のプロセスを止める（休眠。作業は open のまま gone になる）。`dot/systemd-user/claude-queue-watch.timer` が 3 分おきに起動する。止めたもの・skip とその理由を 1 行ずつ出し、exit は常に 0（DB を開けないときだけ 1）。`--dry-run` は reconcile も PR 監視も PR 番号の解決も停止もせず、休眠の対象を出すだけ（後述）。ただし DB を開くこと自体の書き込み（`queue` view の作り直し（定義が変わったとき）・未適用の移行・WAL への切り替え）は止めないので、実データで試すときは `dot/claude/rules/dotrc-deploy.md` §6 に従い DB のコピーを指す |
 | `claude-queue reset [--force]` | DB (`~/.claude/session-queue.db`) を削除、対話 y/N |
 | `claude-queue link --parent <session-id> --child <short-id> [--repo <owner/repo>] [--branch <name>]` | 委譲の親子関係と、委譲先の repo / branch を記録する（`bin/claude-worktree` の bg 経路が呼ぶ）。picker の木表示、孤児の判定、PR 番号・branch からの検索に使う。設計は `docs/design/claude-queue-session-tree.md` |
@@ -154,8 +154,10 @@ done の session には pin もメモも書けない（一覧に出ないので�
 running、非 NULL が gone）を別々に持つ。picker の既定一覧は open な session で、gone は 💤
 （`[~]`）・summary `gone (was <直前の state>)` で並ぶ。選べば上の到達手段で resume する。
 done は一覧に出ない。解決（後述）しても transcript が見つからない gone（transcript を書く前に
-終わった session。hook は `SessionEnd` だけでも行を作る）は、switch も attach も resume も
-できないので一覧に出さない。ただし一覧に残る委譲先の祖先としては出る。複数の project dir に
+終わった session。hook は `SessionEnd` だけでも行を作る。transcript が自動削除された古い session も）は、
+switch も resume もできないので reconcile が done にする（下記）。reconcile が判定しない行（config dir の外を指す行・path の無い行）は
+done にならず、transcript が見つからなければ open のまま一覧から外れ、GC にも乗らない。reconcile が走らなかった・失敗した回も
+同様に出さない。ただし一覧に残る委譲先の祖先としては出る。複数の project dir に
 同じ transcript がある行と、探索が「無い」以外の理由で失敗した行（読めない dir 等）は、
 transcript が在りうるので落とさず、失敗は stderr に 1 行出す。
 
@@ -174,6 +176,11 @@ done にするのは次だけで、idle の長さ・`claude agents` の一覧に
 - print mode（`claude -p`）の session の終了
 - `claude-queue done`（picker の `ctrl-x`、`bin/claude-stop-bg`）
 - 親が done になったときの子孫（`session_links` を辿る cascade）
+- reconcile（picker の起動時・`claude-queue reconcile`・`claude-queue watch`。watch の `--dry-run` では reconcile しない）が、
+  解決しても transcript が見つからない gone を見つけたとき。その session だけを done にし、委譲先へは cascade しない。
+  `<config dir>/projects` 自体が無いときは見送る（環境の異常で、全 gone を一括 done にしないため）。
+  判定するのは記録された path がこの config dir の下を指す行だけで、config dir の外を指す行と path の無い行は触らない。
+  transcript が見つからないまま reopen しても、次の reconcile で done に戻る
 
 done は後続の hook event（resume 等）では戻らず、明示的な reopen（次節）でだけ
 open に戻る。gone は同じ session id の hook が届いた時点で running に戻る。kind（`interactive` / `background` / `print`）は hook の環境変数
@@ -207,8 +214,8 @@ transcript / cwd の実在は選んだ時点で確かめ、欠けていれば理
 
 `sessions.transcript_path` は最新の hook 入力の値で、実ファイルとずれることがある。repo root で
 始めた session を subdirectory から `claude --resume` すると、Claude Code は subdirectory 側の
-project dir の path を報告するが、ファイルは元の project dir に残る。picker は DB を書き換えず、
-読み出し側で解決する。記録された path が実在すればそれを使い、無ければ
+project dir の path を報告するが、ファイルは元の project dir に残る。picker・reconcile・PR 監視は
+`transcript_path` を書き換えず、読み出し側で同じ解決を使う。記録された path が実在すればそれを使い、無ければ
 `<config dir>/projects/*/<session id>.jsonl` を探して 1 件だけ見つかればそれを使う（symlink された
 project dir も辿り、同じファイルへの複数経路は 1 件と数える）。0 件なら「見つからない」、複数件なら
 「複数ある」で、どちらも記録された path のままにする。「複数ある」は resume せず、該当する project

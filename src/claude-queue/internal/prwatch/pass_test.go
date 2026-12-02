@@ -14,6 +14,7 @@ import (
 	"github.com/knagiri/dotrc/src/claude-queue/internal/db"
 	"github.com/knagiri/dotrc/src/claude-queue/internal/hibernate"
 	"github.com/knagiri/dotrc/src/claude-queue/internal/roster"
+	"github.com/knagiri/dotrc/src/claude-queue/internal/transcript"
 )
 
 const (
@@ -82,7 +83,7 @@ func (w *world) deps() Deps {
 			},
 		},
 		RunningDelegates: func() (map[string]int, error) { return map[string]int{sid: w.children}, nil },
-		IsFile:           func(p string) bool { _, err := os.Stat(p); return err == nil },
+		Transcript:       transcript.Resolve,
 		InConfigDir:      func(string) bool { return !w.foreign },
 		IsDir:            func(p string) bool { fi, err := os.Stat(p); return err == nil && fi.IsDir() },
 		SessionName:      func(string) string { return "example-repo_feature" },
@@ -508,6 +509,81 @@ func TestDeliver_GoneUnlistedResumedDirectly(t *testing.T) {
 	}
 	if want := []string{"claude", "--bg", "--resume", sid, "m"}; len(w.ran) != 1 || !slices.Equal(w.ran[0], want) {
 		t.Errorf("ran %q", w.ran)
+	}
+}
+
+// With no recorded path the transcript is looked for under the config dir: a
+// delivery goes ahead from the one found, and skips with its own reason when
+// there is none.
+func TestDeliver_NoRecordedTranscriptPath(t *testing.T) {
+	cfg := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", cfg)
+	unrecorded := func() db.PRWatch {
+		p := pin(t)
+		p.TranscriptPath = ""
+		return p
+	}
+
+	w := &world{}
+	var skip *hibernate.SkipError
+	if err := Deliver(unrecorded(), "m", w.deps()); !errors.As(err, &skip) || !strings.Contains(skip.Reason, "no transcript recorded and none found") || len(w.ran) != 0 {
+		t.Fatalf("none found: err = %v, ran %q; want the dedicated skip", err, w.ran)
+	}
+
+	found := filepath.Join(cfg, "projects", "-repo", sid+".jsonl")
+	if err := os.MkdirAll(filepath.Dir(found), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(found, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w = &world{}
+	var window []string
+	d := w.deps()
+	d.WindowName = func(tr, _ string) string { window = append(window, tr); return "w" }
+	if err := Deliver(unrecorded(), "m", d); err != nil {
+		t.Fatalf("found by search: %v", err)
+	}
+	if len(w.ran) != 1 || !slices.Equal(window, []string{found}) {
+		t.Errorf("ran %q, window named from %q; want one launch named from %q", w.ran, window, found)
+	}
+}
+
+// A running session whose transcript is missing or ambiguous is skipped before
+// anything is stopped: stopping it would leave it gone for a resume that cannot
+// work.
+func TestDeliver_RunningSessionWithoutUsableTranscriptSkippedBeforeStop(t *testing.T) {
+	cfg := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", cfg)
+	for _, rel := range []string{"projects/-a/" + sid + ".jsonl", "projects/-b/" + sid + ".jsonl"} {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(cfg, rel)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cfg, rel), []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// In order: the missing case removes what the ambiguous one needs.
+	for _, tc := range []struct{ name, recorded string }{
+		{"ambiguous", filepath.Join(cfg, "projects", "-c", sid+".jsonl")},
+		{"missing", filepath.Join(cfg, "projects", "-c", sid+".jsonl")},
+	} {
+		name, recorded := tc.name, tc.recorded
+		if name == "missing" {
+			if err := os.RemoveAll(filepath.Join(cfg, "projects")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		w := &world{latest: "idle_done", agents: []roster.Agent{{SessionID: sid, PID: stray, Kind: roster.KindInteractive, Status: roster.StatusIdle}}}
+		p := pin(t)
+		p.Gone = false
+		p.TranscriptPath = recorded
+		if err := Deliver(p, "m", w.deps()); !hibernate.IsSkip(err) {
+			t.Fatalf("%s: err = %v, want a skip", name, err)
+		}
+		if len(w.ended)+len(w.stopped)+len(w.ran) != 0 {
+			t.Errorf("%s: acted before skipping: ended %v stopped %v ran %q", name, w.ended, w.stopped, w.ran)
+		}
 	}
 }
 
@@ -1447,4 +1523,92 @@ func TestPass_OneDeliveryPerSession(t *testing.T) {
 			t.Errorf("resumed %v, ran %q\n%s", got, w.ran, &out)
 		}
 	})
+}
+
+// The ledger can name a transcript that is not on disk (a session resumed from
+// a subdirectory is reported under that subdirectory's project dir). The one
+// <config dir>/projects/*/<id>.jsonl is used instead, and the delivery goes
+// ahead. Several of them, or none, skip.
+func TestDeliver_ResolvesMovedTranscript(t *testing.T) {
+	cfg := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", cfg)
+	put := func(rel string) {
+		p := filepath.Join(cfg, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	moved := func() db.PRWatch {
+		p := pin(t)
+		p.TranscriptPath = filepath.Join(cfg, "projects", "-repo-sub", sid+".jsonl")
+		return p
+	}
+
+	// None anywhere.
+	w := &world{}
+	var skip *hibernate.SkipError
+	if err := Deliver(moved(), "m", w.deps()); !errors.As(err, &skip) || !strings.Contains(skip.Reason, "not on disk") || len(w.ran) != 0 {
+		t.Fatalf("no transcript: err = %v, ran %q; want a skip", err, w.ran)
+	}
+
+	put("projects/-repo/" + sid + ".jsonl")
+	w = &world{}
+	var window []string
+	d := w.deps()
+	d.WindowName = func(tr, _ string) string { window = append(window, tr); return "w" }
+	if err := Deliver(moved(), "m", d); err != nil {
+		t.Fatalf("moved transcript: %v", err)
+	}
+	if len(w.ran) != 1 {
+		t.Fatalf("moved transcript: ran %q, want one launch", w.ran)
+	}
+	if want := []string{filepath.Join(cfg, "projects", "-repo", sid+".jsonl")}; !slices.Equal(window, want) {
+		t.Errorf("window named from %q, want %q", window, want)
+	}
+
+	put("projects/-other/" + sid + ".jsonl")
+	w = &world{}
+	if err := Deliver(moved(), "m", w.deps()); !errors.As(err, &skip) || !strings.Contains(skip.Reason, "several project dirs") || len(w.ran) != 0 {
+		t.Fatalf("ambiguous transcript: err = %v, ran %q; want a skip", err, w.ran)
+	}
+}
+
+// A lookup that failed is not an absence, and not a transcript either: the
+// delivery skips with the reason and resumes nothing.
+func TestDeliver_SkipsOnUnknownTranscript(t *testing.T) {
+	w := &world{}
+	d := w.deps()
+	d.Transcript = func(recorded, _ string) transcript.Lookup {
+		return transcript.Lookup{Path: recorded, Status: transcript.Unknown, Err: errors.New("permission denied")}
+	}
+	var skip *hibernate.SkipError
+	if err := Deliver(pin(t), "m", d); !errors.As(err, &skip) || !strings.Contains(skip.Reason, "lookup failed") {
+		t.Fatalf("err = %v, want a skip for the failed lookup", err)
+	}
+	if len(w.ran) != 0 {
+		t.Errorf("ran %q after a failed lookup, want nothing", w.ran)
+	}
+}
+
+// The config dir is judged on the path the lookup resolved to, not the one the
+// ledger recorded: a recorded path outside the config dir whose transcript is
+// found under it resumes.
+func TestDeliver_JudgesTheResolvedPathAgainstTheConfigDir(t *testing.T) {
+	w := &world{}
+	p := pin(t)
+	resolved := filepath.Join(t.TempDir(), "projects", "-repo", sid+".jsonl")
+	d := w.deps()
+	d.Transcript = func(string, string) transcript.Lookup {
+		return transcript.Lookup{Path: resolved, Status: transcript.Found}
+	}
+	d.InConfigDir = func(path string) bool { return path == resolved }
+	if err := Deliver(p, "m", d); err != nil {
+		t.Fatalf("err = %v, want the resolved path judged and the delivery to go ahead", err)
+	}
+	if len(w.ran) != 1 {
+		t.Errorf("ran %q, want one launch", w.ran)
+	}
 }

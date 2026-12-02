@@ -82,8 +82,16 @@ func Pass(conn *sql.DB, opts Options, deps Deps, out io.Writer) {
 		fmt.Fprintln(out, "reconcile: skipped (dry run)")
 	} else {
 		res, err := deps.Sweep(conn)
+		// The transcript step runs before the roster is read, so its outcome is
+		// reported even when the roster could not be.
+		if res.NoTranscriptErr != nil {
+			fmt.Fprintln(out, "reconcile: marking sessions with no transcript done failed:", res.NoTranscriptErr)
+		}
+		if res.NoTranscript > 0 {
+			fmt.Fprintf(out, "reconcile: done %d session(s) with no transcript\n", res.NoTranscript)
+		}
 		if err != nil {
-			fmt.Fprintln(out, "reconcile: failed:", err)
+			fmt.Fprintln(out, "reconcile: close/stop failed:", err)
 		} else {
 			for _, e := range res.StopErrors {
 				fmt.Fprintln(out, "reconcile: stop failed:", e)

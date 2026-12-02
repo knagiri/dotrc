@@ -51,6 +51,55 @@ func MarkDone(x execer, sessionID string, now int64) (int, error) {
 	return int(n), nil
 }
 
+// GoneSession is an open session whose process has ended, with the transcript
+// path the ledger recorded for it ("" when none was).
+type GoneSession struct {
+	SessionID      string
+	TranscriptPath string
+}
+
+// GoneOpen returns the sessions the queue view shows as gone: process ended,
+// work still open. Ordered by session id for a stable sweep.
+func GoneOpen(conn *sql.DB) ([]GoneSession, error) {
+	rows, err := conn.Query(
+		"SELECT session_id, COALESCE(transcript_path, '') FROM queue WHERE effective_state = ? ORDER BY session_id",
+		StateGone,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("gone sessions: %w", err)
+	}
+	defer rows.Close()
+	var out []GoneSession
+	for rows.Next() {
+		var g GoneSession
+		if err := rows.Scan(&g.SessionID, &g.TranscriptPath); err != nil {
+			return nil, fmt.Errorf("gone sessions: %w", err)
+		}
+		out = append(out, g)
+	}
+	return out, rows.Err()
+}
+
+// MarkGoneDone marks sessionID done as of now, if it is still gone and open,
+// and reports whether it did. Unlike MarkDone it does not cascade: the
+// session's delegates keep their own state. The gone check is part of the
+// write, so a session resumed after its caller looked (any hook event
+// other than SessionEnd clears terminated_at) is left open.
+func MarkGoneDone(conn *sql.DB, sessionID string, now int64) (bool, error) {
+	res, err := conn.Exec(
+		"UPDATE sessions SET done_at = ? WHERE session_id = ? AND done_at IS NULL AND terminated_at IS NOT NULL",
+		now, sessionID,
+	)
+	if err != nil {
+		return false, fmt.Errorf("mark gone done: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("mark gone done: %w", err)
+	}
+	return n > 0, nil
+}
+
 // Reopen takes back a done: it clears sessionID's done_at, and reports false
 // when the session is not done (open already, or not in the ledger). It is
 // the only thing that clears done_at -- no hook event does, a resume included.

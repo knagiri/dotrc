@@ -1,10 +1,12 @@
 // Package reconcile closes ledger rows whose sessions are no longer running,
-// and stops the background sessions whose work is done but whose process is
-// still up.
+// stops the background sessions whose work is done but whose process is still
+// up, and marks done the gone sessions whose transcript is missing.
 //
 // Closing a row here moves the process axis only (db.TerminateSession): the
 // session becomes gone and stays listed, because a process vanishing says
-// nothing about whether its work is finished.
+// nothing about whether its work is finished. The only rows it marks done are
+// gone sessions whose transcript is missing (doneWithoutTranscript): with
+// neither a process nor a conversation left, nothing can pick their work up.
 //
 // A background session does not end when its turn ends: it sits at `idle`
 // waiting for further input and, roughly an hour later, disappears WITHOUT
@@ -31,10 +33,13 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
+	"time"
 
 	"github.com/knagiri/dotrc/src/claude-queue/internal/db"
 	"github.com/knagiri/dotrc/src/claude-queue/internal/roster"
+	"github.com/knagiri/dotrc/src/claude-queue/internal/transcript"
 )
 
 // ToClose returns the tracked session ids that the live roster does not list,
@@ -80,23 +85,41 @@ func sessionIDs(agents []roster.Agent) []string {
 	return ids
 }
 
-// Result is what one sweep did: how many rows it closed and how many done-but-
-// running background sessions it stopped.
+// Result is what one sweep did: how many rows it closed, how many done-but-
+// running background sessions it stopped, and how many gone sessions with no
+// transcript it marked done.
 type Result struct {
 	Closed  int
 	Stopped int
+	// NoTranscript counts the gone sessions marked done because their
+	// transcript is missing (see doneWithoutTranscript).
+	NoTranscript int
+	// NoTranscriptErr is why that step failed (before judging any row, or
+	// part-way). It does not fail the sweep: the closes and stops of the same
+	// sweep still stand and are reported, and the next sweep tries again.
+	NoTranscriptErr error
 	// StopErrors are the stops that failed, one message each. They do not fail
 	// the sweep: the session stays done, and the next sweep tries again.
 	StopErrors []string
 }
 
-// Sweep matches the ledger against the live roster and terminates every tracked
-// session the roster does not list, returning what it did.
+// Sweep marks done the gone sessions whose transcript is missing
+// (doneWithoutTranscript), matches the ledger against the live roster and
+// terminates every tracked session the roster does not list, returning what it
+// did.
 //
-// A roster that cannot be read is returned as an error with a zero Result,
-// never as an empty roster: "claude agents failed" is not evidence that
-// anything died, and treating it as one would terminate every tracked session
-// at once. Callers skip the pass on error.
+// The transcript step comes first and reads no roster, so it runs when the
+// roster cannot be read or nothing is tracked. It judges only the sessions that
+// were already gone when the sweep started: one this sweep closes below is not
+// marked done in the same sweep, because the roster can miss a live session (see
+// the package doc) and a done, unlike a close, is not undone by the session's
+// next hook event. Its failure is Result.NoTranscriptErr, not an error.
+//
+// A roster that cannot be read is returned as an error, never as an empty
+// roster: "claude agents failed" is not evidence that anything died, and
+// treating it as one would terminate every tracked session at once. Nothing is
+// closed or stopped then, and the Result carries only what the transcript step
+// did. Callers skip the rest of the pass on error.
 //
 // It then stops every background session whose work is done while its process
 // is still running (db.DoneButRunning) -- what a cascade leaves behind when it
@@ -124,48 +147,119 @@ func Stop(sessionID string) error {
 // sweep is Sweep with the roster read and the stop injected, so the decisions
 // can be tested without a claude binary.
 func sweep(conn *sql.DB, list func() ([]string, error), stop func(sessionID string) error) (Result, error) {
+	var res Result
+	// First, and before anything is closed: only a session already gone when
+	// the sweep started is judged, and the step needs no roster.
+	res.NoTranscript, res.NoTranscriptErr = doneWithoutTranscript(conn, time.Now().Unix())
+
 	// The ledger is read before the roster, so every tracked row predates the
 	// roster snapshot it is judged against. The roster is read once: every
 	// decision below is made against that one snapshot.
 	tracked, err := db.LiveSessions(conn)
 	if err != nil {
-		return Result{}, err
+		return res, err
 	}
 	// Every DoneButRunning row has terminated_at IS NULL, so it is in tracked:
 	// with nothing tracked there is nothing to close and nothing to stop, and
 	// reading the roster would only cost a subprocess (and a skip message
 	// where claude is not installed).
-	if len(tracked) == 0 {
-		return Result{}, nil
-	}
-	live, err := list()
-	if err != nil {
-		return Result{}, err
-	}
-
-	var res Result
-	for _, id := range ToClose(tracked, live) {
-		if err := db.TerminateSession(conn, id); err != nil {
+	if len(tracked) > 0 {
+		live, err := list()
+		if err != nil {
 			return res, err
 		}
-		res.Closed++
+		for _, id := range ToClose(tracked, live) {
+			if err := db.TerminateSession(conn, id); err != nil {
+				return res, err
+			}
+			res.Closed++
+		}
+
+		leftovers, err := db.DoneButRunning(conn)
+		if err != nil {
+			return res, err
+		}
+		for _, id := range leftovers {
+			if !slices.Contains(live, id) {
+				continue
+			}
+			if err := stop(id); err != nil {
+				res.StopErrors = append(res.StopErrors, err.Error())
+				continue
+			}
+			res.Stopped++
+		}
 	}
 
-	leftovers, err := db.DoneButRunning(conn)
-	if err != nil {
-		return res, err
-	}
-	for _, id := range leftovers {
-		if !slices.Contains(live, id) {
-			continue
-		}
-		if err := stop(id); err != nil {
-			res.StopErrors = append(res.StopErrors, err.Error())
-			continue
-		}
-		res.Stopped++
-	}
 	return res, nil
+}
+
+// doneWithoutTranscript marks done every gone session whose transcript is
+// missing (transcript.Missing), and reports how many it marked. Such a session
+// can be neither resumed (no conversation) nor switched to (no process), so
+// left open it would sit in the ledger for good: the GC only collects done
+// rows. Done, it joins the done list and is aged out like any other done
+// session. A reopen does not bring it back for good: db.Reopen clears only
+// done_at, so while the transcript stays missing the next sweep marks it done
+// again.
+//
+// Only the rows whose recorded transcript path lies under this config dir
+// (roster.TranscriptInConfigDir) are judged. The ledger is one file for every
+// config dir, but the lookup searches only this one: a row recorded under
+// another config dir, or with no path at all, cannot be told from a session
+// whose transcript lives where this lookup does not look, and is left alone.
+//
+// It runs before the sweep closes anything, so it judges only the sessions
+// that were gone when the sweep started.
+//
+// The step is skipped when <config dir>/projects is not a directory. A recorded
+// path under it with the directory itself gone is an environment fault (moved,
+// unmounted, mid-restore), not the absence of each session's transcript, and a
+// done is a persisted verdict: judging then would mark every gone session of
+// this config dir done at once.
+//
+// Only a lookup that established absence acts. An ambiguous lookup (a
+// transcript exists) or a failed one (absence unknown) leaves the row open, and
+// a session that is not gone is left whatever its transcript says: its process
+// is still there to reach. Only the session itself is marked: its delegates
+// keep their own state (db.MarkGoneDone does not cascade).
+func doneWithoutTranscript(conn *sql.DB, now int64) (int, error) {
+	gone, err := db.GoneOpen(conn)
+	if err != nil {
+		return 0, err
+	}
+	if len(gone) == 0 || !projectsDirExists() {
+		return 0, nil
+	}
+	idx := transcript.NewIndex()
+	n := 0
+	for _, g := range gone {
+		if !roster.TranscriptInConfigDir(g.TranscriptPath) {
+			continue
+		}
+		if idx.Resolve(g.TranscriptPath, g.SessionID).Status != transcript.Missing {
+			continue
+		}
+		ok, err := db.MarkGoneDone(conn, g.SessionID, now)
+		if err != nil {
+			return n, err
+		}
+		if ok {
+			n++
+		}
+	}
+	return n, nil
+}
+
+// projectsDirExists reports whether <config dir>/projects is a directory. It is
+// false when the config dir cannot be resolved.
+func projectsDirExists() bool {
+	dir, err := roster.ConfigDir()
+	if err != nil {
+		return false
+	}
+	fi, err := os.Stat(filepath.Join(dir, "projects"))
+	return err == nil && fi.IsDir()
 }
 
 // Run is the CLI entrypoint for `claude-queue reconcile`.
@@ -181,8 +275,16 @@ func Run(args []string) {
 	defer conn.Close()
 
 	res, err := Sweep(conn)
+	// The transcript step runs before the roster is read, so its outcome is
+	// reported even when the roster could not be.
+	if res.NoTranscriptErr != nil {
+		fmt.Fprintln(os.Stderr, "reconcile: marking sessions with no transcript done failed:", res.NoTranscriptErr)
+	}
+	if res.NoTranscript > 0 {
+		fmt.Fprintf(os.Stderr, "reconcile: done %d session(s) with no transcript\n", res.NoTranscript)
+	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "reconcile: skipped:", err)
+		fmt.Fprintln(os.Stderr, "reconcile: close/stop skipped:", err)
 		return
 	}
 	for _, e := range res.StopErrors {

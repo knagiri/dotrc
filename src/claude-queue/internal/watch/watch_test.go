@@ -93,6 +93,30 @@ func TestWatch_StubsCatchEveryEffect(t *testing.T) {
 	}
 }
 
+// The transcript step's outcome is reported whether or not the roster could be
+// read, under messages that name the step; a roster failure is reported as the
+// close/stop part failing.
+func TestWatch_ReportsTranscriptStepOutcome(t *testing.T) {
+	run := func(res reconcile.Result, err error) string {
+		c := &calls{}
+		d := c.deps(nil)
+		d.Sweep = func(*sql.DB) (reconcile.Result, error) { return res, err }
+		var out bytes.Buffer
+		Pass(ledger(t), Options{Idle: 2 * time.Hour}, d, &out)
+		return out.String()
+	}
+	got := run(reconcile.Result{NoTranscript: 2}, errors.New("roster down"))
+	for _, want := range []string{"reconcile: done 2 session(s) with no transcript", "reconcile: close/stop failed: roster down"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("output lacks %q:\n%s", want, got)
+		}
+	}
+	got = run(reconcile.Result{NoTranscriptErr: errors.New("boom")}, nil)
+	if !strings.Contains(got, "reconcile: marking sessions with no transcript done failed: boom") {
+		t.Errorf("step failure not reported:\n%s", got)
+	}
+}
+
 func TestWatch_DryRunStopsNothing(t *testing.T) {
 	c := &calls{}
 	var out bytes.Buffer

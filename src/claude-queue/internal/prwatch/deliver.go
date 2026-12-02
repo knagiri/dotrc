@@ -11,6 +11,7 @@ import (
 	"github.com/knagiri/dotrc/src/claude-queue/internal/multiplexer"
 	"github.com/knagiri/dotrc/src/claude-queue/internal/picker"
 	"github.com/knagiri/dotrc/src/claude-queue/internal/roster"
+	"github.com/knagiri/dotrc/src/claude-queue/internal/transcript"
 )
 
 // Deps is every effect a delivery has. Like hibernate.Deps, nothing here is
@@ -27,7 +28,10 @@ type Deps struct {
 	// RunningDelegates maps a session to its delegates still running with
 	// open work (db.RunningDelegateCounts).
 	RunningDelegates func() (map[string]int, error)
-	IsFile           func(path string) bool
+	// Transcript resolves a session's transcript (transcript.Resolve): the
+	// recorded path, or the one found under the config dir when the recorded
+	// one is not on disk.
+	Transcript func(recorded, sessionID string) transcript.Lookup
 	// InConfigDir reports whether a transcript path is under the config dir
 	// this process's claude resumes from (roster.TranscriptInConfigDir).
 	InConfigDir func(path string) bool
@@ -59,7 +63,7 @@ func RealDeps(hd hibernate.Deps, runningDelegates func() (map[string]int, error)
 		Poll:                func(pr, dir string) (Activity, error) { return Poll(pr, dir, GhRunner) },
 		Hibernate:           hd,
 		RunningDelegates:    runningDelegates,
-		IsFile:              func(p string) bool { fi, err := os.Stat(p); return err == nil && fi.Mode().IsRegular() },
+		Transcript:          transcript.Resolve,
 		InConfigDir:         roster.TranscriptInConfigDir,
 		IsDir:               isDir,
 		SessionName:         picker.SessionName,
@@ -152,7 +156,19 @@ func Deliver(p db.PRWatch, msg string, deps Deps) error {
 	if n := delegates[p.SessionID]; n > 0 {
 		return &hibernate.SkipError{Reason: fmt.Sprintf("%d delegate(s) still running with open work", n)}
 	}
-	if p.TranscriptPath == "" || !deps.IsFile(p.TranscriptPath) {
+	// A transcript the ledger names wrongly but that is on disk elsewhere is
+	// used from there. A missing or ambiguous one, or a failed lookup, skips.
+	switch l := deps.Transcript(p.TranscriptPath, p.SessionID); l.Status {
+	case transcript.Found:
+		p.TranscriptPath = l.Path
+	case transcript.Ambiguous:
+		return &hibernate.SkipError{Reason: fmt.Sprintf("cannot resume: transcript is in several project dirs (%s)", strings.Join(l.Candidates, ", "))}
+	case transcript.Unknown:
+		return &hibernate.SkipError{Reason: fmt.Sprintf("cannot resume: transcript lookup failed: %v", l.Err)}
+	default:
+		if p.TranscriptPath == "" {
+			return &hibernate.SkipError{Reason: "cannot resume: no transcript recorded and none found under the config dir"}
+		}
 		return &hibernate.SkipError{Reason: fmt.Sprintf("cannot resume: transcript %q is not on disk", p.TranscriptPath)}
 	}
 	if !deps.InConfigDir(p.TranscriptPath) {
