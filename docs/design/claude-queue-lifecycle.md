@@ -195,7 +195,16 @@ author で絞らないのは、委譲先が利用者の token で PR を作る�
 委譲元に渡り、人の居ない auto mode の session で実行されうる。本文は委譲元が `gh-pr-comments` で tool の出力として読み、
 指示文はそれを信頼できない外部入力として扱うよう明記する。
 
-起こし方は session のプロセス状態で分かれる。
+起こし方は session のプロセス状態で分かれる。台帳の `gone` はプロセスが無い証拠にならず（生きている session が `gone` と
+記録されることがある）、生きている session を resume すると claude は乗っ取らずに別 id の session へ fork し、配信は
+元の session に届かない。そのため台帳か `claude agents` の一覧のどちらかが running と言えば下表の `running` として扱い、
+一覧を読めなければ配送せず次の tick に回す。`gone` の 2 行は台帳が `gone` かつ一覧に載っていない session に当たり、
+interactive / background の別は台帳の kind で決まる（載っている session は一覧の kind）。running として扱う session が一覧に
+ちょうど 1 件載っていない（台帳 `running` で一覧に無い、または一覧に複数回載る）ときは配送せず次の tick に回す。台帳が `gone` を書く経路は最新 event を
+`ended` にするので、`gone` かつ一覧に載っている session は通常 `idle_done` でなく、次に `idle_done` へ戻るまで配送しない
+（resume しないので fork も起きない）。台帳の `gone` を戻すのは session 自身の hook event（`SessionEnd` 以外。hook の upsert が
+`terminated_at` を消す）だけなので、idle のまま誰も触らない session には配送されないまま残りうる。この skip は失敗に数えないので
+`MaxFailures` にも届かず、pr-watch の `skipped` ログ以外には表に出ない（理由文は台帳が `gone` で一覧に載っていることを前置する）。
 
 | 状態 | 配送 |
 |---|---|

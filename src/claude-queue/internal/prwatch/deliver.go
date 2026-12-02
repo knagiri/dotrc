@@ -1,6 +1,7 @@
 package prwatch
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -23,7 +24,9 @@ type Deps struct {
 	Poll func(pr, dir string) (Activity, error)
 	// Hibernate is how a running session is stopped before it is resumed:
 	// the hibernation stop, with all of its re-checks (still idle, still the
-	// same idle_done event, its window not on screen).
+	// same idle_done event, its window not on screen). Its List (the
+	// `claude agents` listing) is also what Deliver reads, whatever the ledger
+	// says, to tell whether a session is alive.
 	Hibernate hibernate.Deps
 	// RunningDelegates maps a session to its delegates still running with
 	// open work (db.RunningDelegateCounts).
@@ -108,6 +111,35 @@ func RealDeps(hd hibernate.Deps, runningDelegates func() (map[string]int, error)
 //   - its window is on screen in an attached client: the person is there, and
 //     the PR will still say the same thing when they leave.
 //
+// The session counts as running when either the ledger or the `claude agents`
+// listing says so. The ledger's gone is not evidence that no process is left:
+// a running session can be recorded as gone, and resuming a session that is
+// still running makes claude fork it into a new session id that the delivery
+// never reaches, so the PR watch would deliver again and fork again. So a
+// session the listing has goes through the stop even when the ledger has it
+// as gone, and when the listing cannot be read nothing is launched. Only a
+// session the ledger has as gone and the listing lacks is resumed directly;
+// for one that is listed, the listing's kind decides between a tmux window and
+// `claude --bg`. A session that takes the running path (the ledger has it as
+// running, or the listing has it) but is not listed exactly once is skipped by
+// candidate, not resumed.
+//
+// The stop conditions are the same for a gone-but-listed session as for a
+// running one. Every way the ledger writes gone leaves an event whose state is
+// "ended" as the latest one: reconcile's db.TerminateSession inserts a
+// ForcedEnd event, the hook's forcedEndSiblings does the same for a sibling
+// when a new session starts in the same pane, and the SessionEnd hook records
+// its own event (hook's upsertSession clears terminated_at on every event, and
+// Dispatch sets it again for SessionEnd). So the latest event of such a session is normally
+// "ended", not idle_done: it is skipped as not idle and not resumed (which
+// would fork it). Only the session's own later hook event other than
+// SessionEnd, such as idle_done, brings the ledger back from gone, and then it
+// goes through the ordinary running path. Nobody else writes that event, so an
+// idle session that nobody touches can stay undelivered. The skip is not
+// counted as a failure, so it never reaches MaxFailures, and nothing but the
+// pr-watch "skipped" log line shows it. The skip reason says the ledger has the
+// session as gone while the listing has it, because that line is the only clue.
+//
 // The transcript must also be under the config dir the launched claude reads
 // (a resume elsewhere opens an empty session under the same id). The cwd and
 // the transcript are checked before anything is stopped, because a resume
@@ -159,22 +191,34 @@ func Deliver(p db.PRWatch, msg string, deps Deps) error {
 		return &hibernate.SkipError{Reason: fmt.Sprintf("cannot resume: working directory %q no longer exists", p.Cwd)}
 	}
 
+	agents, err := deps.Hibernate.List()
+	if err != nil {
+		return &hibernate.SkipError{Reason: fmt.Sprintf("cannot read the listing: %v", err)}
+	}
+	// A session the ledger has as running, or that the listing has, takes the
+	// candidate-then-stop path. Candidate skips it, and nothing is stopped,
+	// unless the listing has it exactly once.
+	running := !p.Gone || listed(agents, p.SessionID)
 	background := p.Kind == db.KindBackground
 	var c hibernate.Candidate
-	if !p.Gone {
-		c, err = candidate(p, deps.Hibernate)
+	if running {
+		c, err = candidate(p, agents, deps.Hibernate)
 		if err != nil {
-			return err
+			return goneListed(p, err)
 		}
 		background = c.Kind == roster.KindBackground
 	}
 	if err := hostUp(p, background, deps); err != nil {
+		// Only a session the listing has disagrees with the ledger's gone.
+		if running {
+			return goneListed(p, err)
+		}
 		return err
 	}
-	if !p.Gone {
+	if running {
 		if err := hibernate.Hibernate(c, deps.Hibernate); err != nil {
 			if hibernate.IsSkip(err) {
-				return err
+				return goneListed(p, err)
 			}
 			return fmt.Errorf("stop before resume: %w", err)
 		}
@@ -205,6 +249,17 @@ func Deliver(p db.PRWatch, msg string, deps Deps) error {
 	return deps.Run(tmux, os.Environ(), p.Cwd)
 }
 
+// goneListed prefixes a skip of a session the ledger has as gone but the
+// listing has with that disagreement. Any other error, and any skip of a
+// session the ledger has as running, comes back as it is.
+func goneListed(p db.PRWatch, err error) error {
+	var s *hibernate.SkipError
+	if !p.Gone || !errors.As(err, &s) {
+		return err
+	}
+	return &hibernate.SkipError{Reason: "the ledger has it as gone but the `claude agents` listing has it: " + s.Reason}
+}
+
 // hostUp returns a SkipError unless what the launch goes into -- the tmux
 // server, or the claude daemon -- is already running.
 func hostUp(p db.PRWatch, background bool, deps Deps) error {
@@ -224,14 +279,20 @@ func hostUp(p db.PRWatch, background bool, deps Deps) error {
 	return nil
 }
 
-// candidate is the hibernate.Candidate that stops the running session p: its
-// process from the `claude agents` listing, and its latest idle_done event,
-// which hibernation re-checks before it stops anything.
-func candidate(p db.PRWatch, hd hibernate.Deps) (hibernate.Candidate, error) {
-	agents, err := hd.List()
-	if err != nil {
-		return hibernate.Candidate{}, &hibernate.SkipError{Reason: fmt.Sprintf("cannot read the listing: %v", err)}
+// listed reports whether the `claude agents` listing has sessionID.
+func listed(agents []roster.Agent, sessionID string) bool {
+	for _, a := range agents {
+		if a.SessionID == sessionID {
+			return true
+		}
 	}
+	return false
+}
+
+// candidate is the hibernate.Candidate that stops the running session p: its
+// process from agents (the `claude agents` listing), and its latest idle_done
+// event, which hibernation re-checks before it stops anything.
+func candidate(p db.PRWatch, agents []roster.Agent, hd hibernate.Deps) (hibernate.Candidate, error) {
 	var found []roster.Agent
 	for _, a := range agents {
 		if a.SessionID == p.SessionID {
