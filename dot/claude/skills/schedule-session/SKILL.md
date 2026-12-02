@@ -27,9 +27,10 @@ spinoff は人が同席する前提の interactive session（permission mode `au
 - 仕込み時に `<repo>/.worktrees/<name>` が既にある、または `--branch` が他の worktree で checkout 中なら
   拒否される（発火時の失敗は誰にも見えないため）。ただし発火時までに状況が変わりうるので、発火時に
   同じ衝突が起きれば `claude-worktree` が既存 dir を reuse したり branch の checkout で失敗したりする
-- 発火時に daemon が止まっていると、daemon は service の最小 env（PATH / HOME / CLAUDE_CONFIG_DIR）で
-  常駐し、以後の全 `claude --bg` 委譲先がその env を継ぐ。daemon を再起動するまで続く（daemon が残る
-  こと自体は未検証）
+- 呼び出し側 shell の env は発火時の job に届かない。届くのは user manager の env と `--setenv` の
+  PATH / HOME / CLAUDE_CONFIG_DIR（daemon を起こした発火では、その worktree の mise env も）である。
+  発火時に daemon が止まっていると、daemon がその env で常駐し、以後の全 `claude --bg` 委譲先が継ぐ。
+  daemon を再起動するまで続く（再現していない点は `docs/incidents/scheduled-bg-killed-with-unit-cgroup.md`）
 
 ## 仕込む
 
@@ -87,21 +88,25 @@ systemctl --user reset-failed <name>.service  # 発火後に failed で残り、
 
 stop しても `<name>.prompt.*` と `<name>.run.*` は残る。発火しないことを確かめてから消してよい。
 発火後に daemon / tmux server が service の cgroup に残ると、service が load されたまま同名の再登録が
-塞がりうる（未検証）。そのときは別の `--name` を使い、`<name>.service` を stop しない（cgroup に残った
+塞がりうる（`docs/incidents/scheduled-bg-killed-with-unit-cgroup.md`）。そのときは別の `--name` を使い、`<name>.service` を stop しない（cgroup に残った
 daemon / tmux server とその session まで止まりうる）。再登録前に `journalctl --user -u <name>.service` / `systemctl --user status <name>` で発火済みか
 確かめること。
 
 ## 起動結果を確かめる
 
 発火時の失敗（prompt コピーの消失・`--cwd` の消失・起動側が非 0 で終わった等）は誰にも通知されず、
-service の failed 状態と journal にだけ残る。spinoff では「起動に失敗した」と「起動されなかった」が
-外からは区別できない。`systemctl --user --failed` / `systemctl --user status <name>.service` /
-`journalctl --user -u <name>.service` で確かめる。
+service の failed 状態と journal にだけ残る。tmux に window が無いことからは、発火しなかったのか
+起動に失敗したのかが分からない。`systemctl --user --failed` / `systemctl --user status <name>.service` /
+`journalctl --user -u <name>.service` で区別する。
 
 ```
 journalctl --user -u <name>.service         # 起動側の出力（spinoff は window / attach 行、--delegate は session 行）
 claude agents                               # session が一覧に居るか
 ```
+
+`--delegate` では、親との紐付けの失敗（`claude-worktree` の `delegation link not recorded`）も journal にしか
+出ない。`journalctl --user -u <name>.service` にこの行が無いことも確かめる（あれば完了報告が親へ届かない
+可能性がある）。
 
 spinoff は journal の `attach` 行の先（`tmux attach -t <pane>`）で window に入れる。
 
