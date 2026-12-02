@@ -88,9 +88,10 @@ systemctl --user reset-failed <name>.service  # 発火後に failed で残り、
 
 stop しても `<name>.prompt.*` と `<name>.run.*` は残る。発火しないことを確かめてから消してよい。
 発火後に daemon / tmux server が service の cgroup に残ると、service が load されたまま同名の再登録が
-塞がりうる（`docs/incidents/scheduled-bg-killed-with-unit-cgroup.md`）。そのときは別の `--name` を使い、`<name>.service` を stop しない（cgroup に残った
-daemon / tmux server とその session まで止まりうる）。再登録前に `journalctl --user -u <name>.service` / `systemctl --user status <name>` で発火済みか
-確かめること。
+塞がりうる（`docs/incidents/scheduled-bg-killed-with-unit-cgroup.md`）。そのときは別の
+`--name` を使い、`<name>.service` を stop しない（cgroup に残った daemon / tmux server と
+その session まで止まりうる）。再登録前に `journalctl --user -u <name>.service` /
+`systemctl --user status <name>` で発火済みか確かめること。
 
 ## 起動結果を確かめる
 

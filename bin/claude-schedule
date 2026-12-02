@@ -18,10 +18,10 @@ set -euo pipefail
 #                      That session is resolved NOW: this process's ancestors are
 #                      matched against `claude agents --json`, the nearest one
 #                      listed there with a name wins, and its name and session id
-#                      are fixed into the job (at fire time the timer has no claude ancestor to
-#                      resolve). If none resolves (run from a plain shell, say)
-#                      or the lookup itself fails, --delegate is refused, with a
-#                      message that says which.
+#                      are fixed into the job (at fire time the timer has no
+#                      claude ancestor to resolve). If none resolves (run from a
+#                      plain shell, say) or the lookup itself fails, --delegate
+#                      is refused, with a message that says which.
 #
 # Each registration gets its own files under ~/.local/share/claude-scheduled/:
 # the prompt is copied to <name>.prompt.<random> and <name>.run.<random> is
