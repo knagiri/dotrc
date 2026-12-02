@@ -307,7 +307,7 @@ evil_name="my sess \$(touch $tmp/PWNED) \`touch $tmp/PWNED2\` it's: x"
 evil_branch='feat/$(x)`y`'
 jq -n --arg n "$evil_name" --argjson p "$$" '[{pid:$p,name:$n,sessionId:"aaaa-1111"}]' >"$tmp/r-evil.json"
 STUB_ROSTER="$tmp/r-evil.json" run --name job-q --at now+1min --cwd "$work" --prompt-file "$prompt" \
-  --delegate --branch "$evil_branch" 2>&1 >/dev/null; rc=$?
+  --delegate --branch "$evil_branch" >/dev/null 2>&1; rc=$?
 gen="$(tail -n1 "$runlog")"
 if [ "$rc" -eq 0 ] && [ -x "$gen" ]; then
   PATH="$stubbin:$PATH" "$gen"; grc=$?
