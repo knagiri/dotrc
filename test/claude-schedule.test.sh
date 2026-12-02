@@ -12,7 +12,10 @@
 # failed.
 # Env knobs for the stubs: STUB_LOAD_FAIL, STUB_STATE_FAIL, STUB_ACTIVESTATE,
 # STUB_RUN_FAIL (exit code), STUB_RUN_LEAVES_UNIT (a failing systemd-run still
-# leaves its timer loaded), STUB_REGISTER_AS, STUB_ROSTER (file), STUB_AGENTS_FAIL.
+# leaves its timer loaded), STUB_RUN_KILL_PARENT (systemd-run registers, then
+# SIGTERMs its caller), STUB_LOAD_FAIL_AFTER_RUN (LoadState queries fail once
+# systemd-run has run), STUB_REGISTER_AS, STUB_ROSTER (file), STUB_AGENTS_FAIL,
+# STUB_AGENTS_WARN (`agents` succeeds but warns on stderr).
 set -u
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -36,6 +39,8 @@ if [ -n "${STUB_RUN_FAIL:-}" ]; then
 fi
 if [ -n "${STUB_REGISTER_AS:-}" ]; then echo "$STUB_REGISTER_AS" >"$STUB_REGISTERED"
 else grep -m1 -- '^--unit=' "$STUB_RUNLOG" | sed 's/^--unit=//' >"$STUB_REGISTERED"; fi
+# The unit now exists; the caller is stopped by a signal before this returns.
+[ -z "${STUB_RUN_KILL_PARENT:-}" ] || { kill -TERM "$PPID"; sleep 1; }
 EOF
 cat >"$stubbin/systemctl" <<'EOF'
 #!/usr/bin/env bash
@@ -54,6 +59,8 @@ case "$2" in
       *ActiveState*) echo failed ;;
       *LoadState*)
         [ -z "${STUB_LOAD_FAIL:-}" ] || exit 1
+        # After systemd-run ran (it wrote its argv), the query fails.
+        [ -z "${STUB_LOAD_FAIL_AFTER_RUN:-}" ] || [ ! -s "$STUB_RUNLOG" ] || { echo 'bus down' >&2; exit 1; }
         if grep -qxF "$unit" "$STUB_LOADED"; then echo loaded; else echo not-found; fi ;;
     esac ;;
   list-timers)
@@ -64,7 +71,11 @@ esac
 EOF
 cat >"$stubbin/claude" <<'EOF'
 #!/usr/bin/env bash
-if [ "$1" = agents ]; then [ -z "${STUB_AGENTS_FAIL:-}" ] || { echo 'agents boom' >&2; exit 1; }; cat "${STUB_ROSTER:-/dev/null}"; exit 0; fi
+if [ "$1" = agents ]; then
+  [ -z "${STUB_AGENTS_FAIL:-}" ] || { echo 'agents boom' >&2; exit 1; }
+  [ -z "${STUB_AGENTS_WARN:-}" ] || echo 'warning: update available' >&2
+  cat "${STUB_ROSTER:-/dev/null}"; exit 0
+fi
 exit 1
 EOF
 cat >"$stubbin/systemd-analyze" <<'EOF'
@@ -365,6 +376,118 @@ delegate_conflict "a branch checked out in another worktree" "already checked ou
 mkdir -p "$work/.worktrees/job-e"
 delegate_conflict "an existing .worktrees/<name>" "already exists" job-e feat/free
 
+# A caller name with a control character is refused now (claude-worktree would
+# refuse it at fire time, unseen).
+jq -n --arg n $'a\tb' --argjson p "$$" '[{pid:$p,name:$n,sessionId:"aaaa"}]' >"$tmp/r-cntrl.json"
+delegate_refused "a caller name with a control character" "$tmp/r-cntrl.json" "control character"
+
+# stderr noise from a successful `claude agents --json` is not part of the data.
+fresh
+out="$(STUB_AGENTS_WARN=1 STUB_ROSTER="$roster" run --name job-w --at now+1min --cwd "$work" --prompt-file "$prompt" \
+  --delegate --branch feat/warn 2>&1)"; rc=$?
+if [ "$rc" -eq 0 ] && grep -qF 'delegate of parent-x' <<<"$out"; then
+  ok "--delegate succeeds when 'claude agents --json' warns on stderr"
+else bad "agents-warn rc=$rc out=$out"; fi
+
+# The nearest named ancestor wins; a nameless nearer one is skipped. chain.sh runs
+# the command under three nested processes: far (named), mid (named), near (no name).
+cat >"$tmp/chain.sh" <<'EOF'
+#!/usr/bin/env bash
+lvl="$1"; roster="$2"; shift 2
+case "$lvl" in
+  1) echo $$ >"$roster.1"; "$0" 2 "$roster" "$@"; exit $? ;;
+  2) echo $$ >"$roster.2"; "$0" 3 "$roster" "$@"; exit $? ;;
+  3) echo $$ >"$roster.3"
+     jq -n --argjson f "$(cat "$roster.1")" --argjson m "$(cat "$roster.2")" --argjson n "$(cat "$roster.3")" \
+       '[{pid:$f,name:"far",sessionId:"ffff-1"},{pid:$m,name:"mid",sessionId:"mmmm-2"},{pid:$n,sessionId:"nnnn-3"}]' >"$roster"
+     "$@"; exit $? ;;
+esac
+EOF
+chmod +x "$tmp/chain.sh"
+fresh
+PATH="$stubbin:$PATH" STUB_ROSTER="$tmp/r-chain.json" "$tmp/chain.sh" 1 "$tmp/r-chain.json" "$src" \
+  --name job-c --at now+1min --cwd "$work" --prompt-file "$prompt" --delegate --branch feat/chain >/dev/null 2>&1; rc=$?
+if [ "$rc" -eq 0 ] && grep -qF -- '--delegator mid:mmmm-2 ' "$(tail -n1 "$runlog")"; then
+  ok "the nearest named ancestor is the caller; a nameless nearer one is skipped"
+else bad "ancestor priority rc=$rc script=$(tail -n1 "$runlog" | xargs cat 2>/dev/null | tail -n1)"; fi
+
+# --delegate needs jq, and a failing `git worktree list` is not read as "no conflict".
+nojq="$tmp/nojq"; mkdir -p "$nojq"
+cp -a "$noclaude/." "$nojq/"
+ln -sf "$stubbin/claude" "$nojq/claude"; ln -sf "$stubbin/claude-worktree" "$nojq/claude-worktree"
+fresh
+err="$(PATH="$nojq" STUB_ROSTER="$roster" "$BASH" "$src" "${base[@]}" --delegate --branch feat/nojq 2>&1 >/dev/null)"; rc=$?
+if [ "$rc" -eq 1 ] && grep -q 'needs jq' <<<"$err" && [ ! -s "$runlog" ]; then
+  ok "--delegate without jq on PATH is refused"
+else bad "no-jq rc=$rc err=$err"; fi
+gitwrap="$tmp/gitwrap"; mkdir -p "$gitwrap"
+real_git="$(command -v git)"
+printf '#!/usr/bin/env bash\ncase "$*" in *"worktree list"*) exit 1 ;; esac\nexec %q "$@"\n' "$real_git" >"$gitwrap/git"
+chmod +x "$gitwrap/git"
+fresh
+err="$(PATH="$gitwrap:$PATH" STUB_ROSTER="$roster" run "${base[@]}" --delegate --branch feat/gitfail 2>&1 >/dev/null)"; rc=$?
+if [ "$rc" -eq 1 ] && grep -q 'could not list worktrees' <<<"$err" && [ ! -s "$runlog" ] && [ "$(files_in_state)" = 0 ]; then
+  ok "--delegate with a failing 'git worktree list' is refused"
+else bad "worktree-list-fail rc=$rc err=$err"; fi
+
+# From a linked worktree the .worktrees/<name> check is against the MAIN checkout
+# (a --show-toplevel would look under the linked worktree and miss it).
+fresh
+err="$(STUB_ROSTER="$roster" run --name job-e --at now+1min --cwd "$tmp/other-wt" --prompt-file "$prompt" \
+  --delegate --branch feat/free-linked 2>&1 >/dev/null)"; rc=$?
+if [ "$rc" -eq 1 ] && grep -qF "$work/.worktrees/job-e already exists" <<<"$err" && [ ! -s "$runlog" ]; then
+  ok "--delegate from a linked worktree checks .worktrees/<name> under the main checkout"
+else bad "linked-worktree cwd rc=$rc err=$err"; fi
+
+# --- the generated script at fire time ---------------------------------------------
+# A missing or empty prompt copy fails the job without starting the launcher.
+fresh
+run "${base[@]}" >/dev/null 2>&1; gen="$(tail -n1 "$runlog")"
+rm -f "$state"/job-1.prompt.*
+PATH="$stubbin:$PATH" "$gen" >/dev/null 2>&1; grc=$?
+if [ "$grc" -ne 0 ] && [ ! -e "$launch_argv" ]; then ok "a missing prompt copy fails the job without starting the launcher"
+else bad "missing prompt copy rc=$grc launched=$([ -e "$launch_argv" ] && echo yes || echo no)"; fi
+fresh
+run "${base[@]}" >/dev/null 2>&1; gen="$(tail -n1 "$runlog")"
+: >"$state"/job-1.prompt.*
+PATH="$stubbin:$PATH" "$gen" >/dev/null 2>&1; grc=$?
+if [ "$grc" -ne 0 ] && [ ! -e "$launch_argv" ]; then ok "an empty prompt copy fails the job without starting the launcher"
+else bad "empty prompt copy rc=$grc launched=$([ -e "$launch_argv" ] && echo yes || echo no)"; fi
+
+# The --delegate script against the real claude-worktree (claude, claude-queue and
+# mise stubbed): the caller is injected into the prompt and the link is recorded.
+intbin="$tmp/intbin"; mkdir -p "$intbin"
+ln -sf "$here/../bin/claude-worktree" "$intbin/claude-worktree"
+cat >"$intbin/claude" <<'EOF'
+#!/usr/bin/env bash
+if [ "$1" = agents ]; then cat "${STUB_ROSTER:-/dev/null}"; exit 0; fi
+printf '%s\n' "$@" >"$INT_CLAUDE_LOG"
+printf 'backgrounded · abcd1234\n'
+EOF
+cat >"$intbin/claude-queue" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$INT_CQ_LOG"
+EOF
+cat >"$intbin/mise" <<'EOF'
+#!/usr/bin/env bash
+shift; while [ $# -gt 0 ]; do case "$1" in -C) cd "$2"; shift 2 ;; --) shift; break ;; *) shift ;; esac; done
+exec "$@"
+EOF
+chmod +x "$intbin"/claude "$intbin"/claude-queue "$intbin"/mise
+export INT_CLAUDE_LOG="$tmp/int-claude.log" INT_CQ_LOG="$tmp/int-cq.log"
+fresh; rm -f "$INT_CLAUDE_LOG" "$INT_CQ_LOG"
+STUB_ROSTER="$roster" PATH="$intbin:$stubbin:$PATH" "$src" --name job-i --at now+1min --cwd "$work" \
+  --prompt-file "$prompt" --delegate --branch feat/int >/dev/null 2>&1; rc=$?
+gen="$(tail -n1 "$runlog")"
+if [ "$rc" -eq 0 ] && [ -x "$gen" ]; then
+  (cd "$work" && unset TMUX TMUX_PANE && PATH="$intbin:$stubbin:$PATH" "$gen" >/dev/null 2>&1); grc=$?
+  if [ "$grc" -eq 0 ] && grep -qF '報告先 name: parent-x' "$INT_CLAUDE_LOG" \
+     && grep -qxF 'do nothing and exit' "$INT_CLAUDE_LOG" \
+     && grep -qx 'link --parent aaaaaaaa-1111-2222-3333-444444444444 --child abcd1234 --branch feat/int' "$INT_CQ_LOG"; then
+    ok "the --delegate script drives the real claude-worktree: caller injected, link recorded"
+  else bad "integration rc=$grc claude=$(cat "$INT_CLAUDE_LOG" 2>/dev/null) cq=$(cat "$INT_CQ_LOG" 2>/dev/null)"; fi
+else bad "integration registration rc=$rc"; fi
+
 # --- failure ordering ------------------------------------------------------------
 fresh
 STUB_LOAD_FAIL=1 run "${base[@]}" >/dev/null 2>&1; rc=$?
@@ -385,6 +508,22 @@ if [ "$rc" -eq 2 ] && [ "$(files_in_state)" -eq 2 ] && grep -q 'systemd-run fail
    && grep -q 'files generated by this call were kept' <<<"$err"; then
   ok "a systemd-run failure that left a unit loaded exits 2 and keeps the files the timer needs"
 else bad "run-fail-loaded rc=$rc files=$(files_in_state) err=$err"; fi
+if grep -q 'job-1.timer LoadState=loaded' <<<"$err" && grep -q 'job-1.service LoadState=not-found' <<<"$err"; then
+  ok "the exit-2 message reports each unit's LoadState"
+else bad "per-unit LoadState missing: $err"; fi
+
+fresh
+err="$(STUB_RUN_FAIL=7 STUB_LOAD_FAIL_AFTER_RUN=1 run "${base[@]}" 2>&1 >/dev/null)"; rc=$?
+if [ "$rc" -eq 2 ] && [ "$(files_in_state)" -eq 2 ] && grep -q 'LoadState=unknown (query failed: bus down)' <<<"$err"; then
+  ok "a failed systemd-run whose LoadState query also fails exits 2, keeps the files and says unknown"
+else bad "run-fail-unknown rc=$rc files=$(files_in_state) err=$err"; fi
+
+# A signal after systemd-run created the unit must not delete the files the timer needs.
+fresh
+STUB_RUN_KILL_PARENT=1 run "${base[@]}" >/dev/null 2>&1; rc=$?
+if [ "$rc" -ne 0 ] && [ "$(cat "$registered")" = job-1 ] && [ "$(files_in_state)" -eq 2 ]; then
+  ok "a signal right after systemd-run created the unit keeps the generated files"
+else bad "signal rc=$rc files=$(files_in_state) registered=$(cat "$registered")"; fi
 
 # --- confirmation ----------------------------------------------------------------
 fresh

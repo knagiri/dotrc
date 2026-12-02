@@ -174,7 +174,7 @@ while [ $# -gt 0 ]; do
       if [[ "$explicit_delegator" != *:* ]] || [ -z "${explicit_delegator%:*}" ] \
          || [[ "${explicit_delegator%:*}" =~ [[:cntrl:]] ]] \
          || [[ ! "${explicit_delegator##*:}" =~ ^[A-Za-z0-9-]+$ ]]; then
-        echo "claude-worktree: --delegator must be <name>:<session-id>, a name without control characters (got: $explicit_delegator)" >&2
+        echo "claude-worktree: --delegator must be <name>:<session-id>, a name without control characters, and an id matching [A-Za-z0-9-]+ (split at the last ':'; got: $explicit_delegator)" >&2
         exit 1
       fi ;;
     --seed) shift; [ $# -gt 0 ] || usage 1; seeds+=("$1"); shift ;;

@@ -11,14 +11,14 @@ set -euo pipefail
 #                      tmux session named after <cwd>'s main checkout (created
 #                      detached if it does not exist; see bin/claude-spinoff).
 #                      Nobody is reported to; a human looks in on the window.
-#   --delegate         `claude-worktree --model <model> --delegator <name>:<sid>
+#   --delegate         `claude-worktree --model <model> --delegator <caller>:<sid>
 #                      <name> -b <branch> -- "$prompt"`: a background delegate
 #                      (`claude --bg`) in a worktree, recorded as the child of
 #                      the session that ran this script and told to report to it.
 #                      That session is resolved NOW: this process's ancestors are
-#                      matched against `claude agents --json`, the first live,
-#                      named one wins, and its name and session id are fixed into
-#                      the job (at fire time the timer has no claude ancestor to
+#                      matched against `claude agents --json`, the nearest one
+#                      listed there with a name wins, and its name and session id
+#                      are fixed into the job (at fire time the timer has no claude ancestor to
 #                      resolve). If none resolves (run from a plain shell, say)
 #                      or the lookup itself fails, --delegate is refused, with a
 #                      message that says which.
@@ -28,10 +28,12 @@ set -euo pipefail
 # generated next to it. The service execs that generated script, which reads the
 # copied prompt and execs the launcher above. The launcher (claude-spinoff or
 # claude-worktree) is resolved to an absolute path now, so the job runs the one
-# that is visible at registration. The service runs in <cwd> with the current
-# PATH and HOME, and with CLAUDE_CONFIG_DIR when that is set (a service does not
-# inherit the caller's shell environment, so a non-default config dir would
-# otherwise be lost). The files are unique per registration, so a call that is
+# that is visible at registration. The service runs in <cwd>. The calling shell's
+# environment does not reach it: it gets the systemd user manager's environment,
+# plus --setenv of the current PATH and HOME and, when set, CLAUDE_CONFIG_DIR (so
+# a non-default config dir is not lost). Under --delegate, claude-worktree also
+# launches through the worktree's mise env, which a daemon it starts then keeps.
+# The files are unique per registration, so a call that is
 # refused (for example because the name is already loaded) never touches an
 # earlier registration's files. They are created with umask 077. They are NOT
 # removed after the job fires, and nothing in this script cleans them up: the
@@ -53,32 +55,28 @@ set -euo pipefail
 #   * claude-spinoff starts a tmux server when none is running. tmux
 #     new-session -d returns at once, and the same cgroup kill takes the server
 #     and the interactive session in it down.
-# KillMode=process kills only the main process, which has already exited. That
-# a job survives while the daemon is down has not been reproduced, and a
-# surviving daemon or tmux server keeps running in the unit's cgroup with the
-# environment this script hands the service (PATH, HOME and, when set,
-# CLAUDE_CONFIG_DIR) and nothing else. For a tmux server that environment is the
-# one every later pane inherits, so panes created after a fire that had to start
-# the server get that minimal environment. For the bg daemon the same holds for
-# every later `claude --bg` delegate until the daemon is restarted (that the
-# daemon survives is unverified); see
+# KillMode=process kills only the main process, which has already exited. A
+# daemon or tmux server that survives keeps running in the unit's cgroup with the
+# environment described above, which every later tmux pane (or `claude --bg`
+# delegate) inherits until it is restarted. What has and has not been reproduced
+# (a surviving daemon, a name staying loaded after a fire) is recorded in
 # docs/incidents/scheduled-bg-killed-with-unit-cgroup.md.
 #
 # A timer or service already loaded under <name> is refused rather than
 # replaced; the message names its ActiveState. A service left failed after it
 # fired keeps the name loaded until `systemctl --user reset-failed
 # <name>.service`. The timer unloads once it has fired (RemainAfterElapse=no).
-# A daemon or tmux server left in the service's cgroup may also keep the (inactive)
-# service loaded after a fire, which blocks the same name again (unverified): use
+# A daemon or tmux server left in the service's cgroup may also keep the
+# (inactive) service loaded after a fire, which blocks the same name again: use
 # another --name, and do not `systemctl --user stop <name>.service`, which stops
 # what is left in the cgroup (the daemon, the tmux server and its sessions).
 #
-# Failures at fire time are not reported to anyone. A missing prompt copy, a
-# vanished --cwd or a launcher that exits non-zero leave only a failed
+# Failures at fire time are not reported to anyone. A missing or empty prompt
+# copy, a vanished --cwd or a launcher that exits non-zero leave only a failed
 # <name>.service and its journal: see `systemctl --user --failed`,
 # `systemctl --user status <name>.service` and `journalctl --user -u
-# <name>.service`. A spin-off that never appeared and one that was never started
-# look the same from outside.
+# <name>.service`. No tmux window does not say whether the job never fired or
+# failed to start; the journal does.
 #
 # After systemd-run, `systemctl --user show -p ActiveState,SubState` on
 # <name>.timer must report active; the list-timers output is printed for
@@ -104,10 +102,12 @@ set -euo pipefail
 #                  second of the time
 #   --cwd          directory the launcher runs in; must be inside a git checkout
 #                  (both launchers anchor to its repo)
-#   --prompt-file  file holding the prompt; must not start with '-' (it would
-#                  be read as an option) and is at most 100000 bytes
+#   --prompt-file  file holding the prompt; the prompt text must not start with
+#                  '-' (claude could read it as an option) and is at most 100000
+#                  bytes
 #   --model        model alias passed to claude (default: opus)
-#   --delegate     start a delegate of the calling session instead of a spin-off
+#   --delegate     start a delegate of the calling session instead of a spin-off,
+#                  in <main checkout of --cwd's repo>/.worktrees/<name>
 #   --branch       branch for the delegate's worktree (required with --delegate,
 #                  refused without it)
 #
@@ -119,7 +119,7 @@ set -euo pipefail
 # queried (files are kept); 3 systemd-run failed and neither unit exists (files
 # generated by this call are removed).
 #
-# Under --delegate, registration also refuses when <cwd's repo>/.worktrees/<name>
+# Under --delegate, registration also refuses when that .worktrees/<name>
 # already exists or <branch> is checked out in a worktree, because claude-worktree
 # would reuse the directory or fail at fire time with no one watching. Both are
 # checked only now: what exists at fire time may differ.
@@ -134,8 +134,12 @@ die() { echo "claude-schedule: $*" >&2; exit 1; }
 umask 077
 max_prompt_bytes=100000
 prompt_copy="" script="" keep=0
-# Remove what this call generated unless registration reached systemd.
-trap '[ "$keep" = 1 ] || rm -f -- "$prompt_copy" "$script"' EXIT
+# Scratch file for the stderr of commands whose stdout is data.
+errtmp="$(mktemp)"
+# Remove what this call generated unless registration may have reached systemd
+# (keep is set just before systemd-run: a signal between its creating the unit
+# and returning must not delete the files the timer needs), and the scratch file.
+trap '[ "$keep" = 1 ] || rm -f -- "$prompt_copy" "$script"; rm -f -- "$errtmp"' EXIT
 
 name="" at="" cwd="" prompt_file="" model="opus" delegate=0 branch=""
 while [ $# -gt 0 ]; do
@@ -214,23 +218,28 @@ command -v claude >/dev/null 2>&1 || die "the claude CLI is not on PATH"
 command -v systemd-run >/dev/null 2>&1 || die "systemd-run is required"
 command -v systemctl >/dev/null 2>&1 || die "systemctl is required"
 
-# Walks this process's ancestors until one is a live, named session in
+# Walks this process's ancestors until one is a named session listed in
 # `claude agents --json`. Name and sessionId come from the same entry. Failing to
 # resolve is an error here, since a delegate scheduled without a parent would
 # report to no one. Returns non-zero with a message in resolve_err that says
-# which step failed: the lookup itself, parsing it, finding no ancestor in it, or
-# an entry without a session id.
+# which step failed: the lookup itself, parsing it, reading an ancestor's parent
+# pid, finding no ancestor in it, or an entry without a session id. stdout is
+# the data; stderr goes to $errtmp and is only quoted in a failure message.
 caller="" caller_sid="" resolve_err=""
 resolve_caller() {
-  local agents p cur entry
-  agents="$(claude agents --json 2>&1)" || { resolve_err="'claude agents --json' failed: $agents"; return 1; }
+  local agents p cur entry detail
+  if ! agents="$(claude agents --json 2>"$errtmp")"; then
+    detail="$(cat "$errtmp")"
+    resolve_err="'claude agents --json' failed: ${detail:-$agents}"
+    return 1
+  fi
   [ -n "$agents" ] || { resolve_err="'claude agents --json' printed nothing"; return 1; }
   p=$$
   while [ -n "$p" ] && [ "$p" -gt 1 ]; do
     entry="$(printf '%s' "$agents" | jq -r --arg pid "$p" \
       '[.[] | select(.pid == ($pid | tonumber)) | select((.name // "") != "")]
-       | first // empty | .name, (.sessionId // "")' 2>&1)" \
-      || { resolve_err="could not parse the output of 'claude agents --json' with jq: $entry"; return 1; }
+       | first // empty | .name, (.sessionId // "")' 2>"$errtmp")" \
+      || { resolve_err="could not parse the output of 'claude agents --json' with jq: $(cat "$errtmp")"; return 1; }
     if [ -n "$entry" ]; then
       caller="${entry%%$'\n'*}"
       if [ "$entry" != "$caller" ]; then caller_sid="${entry#*$'\n'}"; fi
@@ -249,6 +258,11 @@ if [ "$delegate" = 1 ]; then
   resolve_caller || die "--delegate: $resolve_err"
   # claude-worktree splits <name>:<sid> at the LAST ':', so the id must not hold one.
   [[ "$caller_sid" =~ ^[A-Za-z0-9-]+$ ]] || die "--delegate: unexpected session id for $caller: $caller_sid"
+  # claude-worktree rejects a --delegator name with a control character at fire
+  # time, where nobody would see it.
+  if [[ "$caller" =~ [[:cntrl:]] ]]; then
+    die "--delegate: the calling session's name contains a control character; claude-worktree would refuse it at fire time"
+  fi
   # claude-worktree reuses an existing .worktrees/<name> (even one on another
   # branch) and fails when <branch> is checked out elsewhere; at fire time nobody
   # would see either, so both are refused now.
@@ -284,6 +298,9 @@ cp -- "$prompt_file" "$prompt_copy"
   echo 'set -eo pipefail'
   echo
   printf 'prompt="$(cat %q)"\n' "$prompt_copy"
+  # Both this check and `set -e` stop the job on a missing or empty copy; the
+  # tests show it takes removing both to let the launcher start.
+  printf '[ -n "$prompt" ] || { echo "claude-schedule job %s: the prompt copy is empty" >&2; exit 1; }\n' "$name"
   if [ "$delegate" = 1 ]; then
     printf 'exec %q --model %q --delegator %q %q -b %q -- "$prompt"\n' \
       "$launcher" "$model" "$caller:$caller_sid" "$name" "$branch"
@@ -302,6 +319,10 @@ unconfirmed() {
   exit 2
 }
 
+# From here the unit may exist even if systemd-run does not return normally (a
+# signal after it created the unit), so the EXIT trap must not delete the files.
+# The failure branch below removes them itself when it has shown nothing exists.
+keep=1
 run_rc=0
 systemd-run --user \
   --unit="$name" \
@@ -316,25 +337,30 @@ systemd-run --user \
 if [ "$run_rc" -ne 0 ]; then
   # A non-zero exit does not prove nothing was created (a bus timeout can follow
   # a successful creation). Delete the generated files only when neither unit is
-  # loaded; otherwise the timer may fire and needs them.
-  gone=1
+  # loaded; otherwise the timer may fire and needs them. A failed query is kept
+  # apart from a loaded unit in the message: it is "unknown", not "loaded".
+  gone=1 detail=""
   for unit in "$name.timer" "$name.service"; do
-    st="$(systemctl --user show -p LoadState --value -- "$unit" 2>/dev/null)" || st="unknown"
+    if st="$(systemctl --user show -p LoadState --value -- "$unit" 2>"$errtmp")"; then
+      detail+="$unit LoadState=$st; "
+    else
+      st="unknown"
+      detail+="$unit LoadState=unknown (query failed: $(cat "$errtmp")); "
+    fi
     [ "$st" = "not-found" ] || gone=0
   done
   if [ "$gone" = 1 ]; then
+    rm -f -- "$prompt_copy" "$script"
     echo "claude-schedule: systemd-run failed (exit $run_rc) for $name; nothing was registered and the files generated by this call were removed" >&2
     exit 3
   fi
-  keep=1
-  unconfirmed "systemd-run failed (exit $run_rc) for $name, but $name.timer or $name.service is loaded or could not be queried, so it may be registered; the files generated by this call were kept"
+  unconfirmed "systemd-run failed (exit $run_rc) for $name, but a unit may be registered (${detail% }); the files generated by this call were kept"
 fi
-keep=1
 
-[ "$delegate" = 0 ] || echo "claude-schedule: $name will be a delegate of $caller ($caller_sid), on branch $branch"
 systemctl --user list-timers -- "$name.timer" || true
 
 shown="$(systemctl --user show -p ActiveState,SubState -- "$name.timer")" \
   || unconfirmed "could not query $name.timer; it may or may not be registered"
 grep -qx 'ActiveState=active' <<<"$shown" \
   || unconfirmed "$name.timer is not active ($(tr '\n' ' ' <<<"$shown"))"
+[ "$delegate" = 0 ] || echo "claude-schedule: $name will be a delegate of $caller ($caller_sid), on branch $branch"

@@ -1319,14 +1319,14 @@ if [ "$rc" -eq 0 ] && grep -Fq '報告先 name: parent-x' "$log" && [ ! -s "$cql
   echo "ok: --tmux with --delegator injects the name and records no link"
 else echo "FAIL: --tmux --delegator rc=$rc calls=$(cat "$cqlog")"; fail=1; fi
 
-# The exact argument shape claude-schedule's generated script uses.
+# --model, --delegator, -b and a prompt together are accepted, injected and linked.
 : >"$cqlog"; log="$tmp/bg-fullform"
 out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
   export PATH="$stubbin:$PATH" CLAUDE_STUB_LOG="$log" CLAUDE_STUB_ROSTER="$emptyroster" CQ_STUB_LOG="$cqlog"
   "$wt" --model sonnet --delegator parent-x:aaaaaaaa-1111-2222-3333-444444444444 bgfullform -b feat/fullform -- "$prompt"; } 2>&1)"; rc=$?
 if [ "$rc" -eq 0 ] && grep -Fq '報告先 name: parent-x' "$log" \
    && [ "$(cat "$cqlog")" = "link --parent aaaaaaaa-1111-2222-3333-444444444444 --child abcd1234 --branch feat/fullform" ]; then
-  echo "ok: the full claude-schedule argument shape is accepted, injected and linked"
+  echo "ok: --model + --delegator + -b + prompt together are accepted, injected and linked"
 else echo "FAIL: full form rc=$rc calls=$(cat "$cqlog") out=$out"; fail=1; fi
 
 # --tmux never links: the interactive claude picks its own id inside the pane,
