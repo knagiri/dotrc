@@ -21,10 +21,14 @@
 // safe to run unattended on every picker invocation.
 //
 // The roster holds only the sessions of the config dir the caller's inherited
-// environment points at. It assumes every session in the ledger runs under
-// that same dir: with a different CLAUDE_CONFIG_DIR in the tmux server or the
-// systemd unit, a session living elsewhere is not in the roster and is judged
-// gone.
+// environment points at, while the ledger holds the sessions of every config
+// dir. So the roster can rule only on the rows whose transcript lies under its
+// own config dir (roster.TranscriptInConfigDir): those it does not list are
+// gone. A row recorded under another config dir is left alone, because this
+// roster is no evidence about it either way; the sweep run from that config
+// dir is the one that can close it. A row with no transcript path names no
+// config dir, so no sweep closes it: it ends through SessionEnd, ForcedEnd or
+// hibernation instead.
 package reconcile
 
 import (
@@ -106,14 +110,18 @@ type Result struct {
 // Sweep marks done the gone sessions whose transcript is missing
 // (doneWithoutTranscript), matches the ledger against the live roster and
 // terminates every tracked session the roster does not list, returning what it
-// did.
+// did. Both steps judge only the rows whose transcript lies under this config
+// dir (roster.TranscriptInConfigDir); a row recorded under another config dir,
+// or with no transcript path, is neither marked done nor closed here (see the
+// package doc).
 //
 // The transcript step comes first and reads no roster, so it runs when the
 // roster cannot be read or nothing is tracked. It judges only the sessions that
 // were already gone when the sweep started: one this sweep closes below is not
-// marked done in the same sweep, because the roster can miss a live session (see
-// the package doc) and a done, unlike a close, is not undone by the session's
-// next hook event. Its failure is Result.NoTranscriptErr, not an error.
+// marked done in the same sweep. A close can be undone (the session's next hook
+// event makes it running again) and a done cannot, so a close that rests on the
+// roster is not promoted to done by the same sweep. Its failure is
+// Result.NoTranscriptErr, not an error.
 //
 // A roster that cannot be read is returned as an error, never as an empty
 // roster: "claude agents failed" is not evidence that anything died, and
@@ -123,8 +131,10 @@ type Result struct {
 //
 // It then stops every background session whose work is done while its process
 // is still running (db.DoneButRunning) -- what a cascade leaves behind when it
-// marks a running delegate done. Only a session the roster lists is stopped:
-// one the roster does not list has just been closed above.
+// marks a running delegate done. Only a session the roster lists is stopped. A
+// row it does not list is either one just closed above, or one this roster
+// cannot rule on and so left open (a row of another config dir, which `claude
+// stop` from here cannot reach, or a row with no transcript path).
 func Sweep(conn *sql.DB) (Result, error) {
 	return sweep(conn, liveIDs, Stop)
 }
@@ -144,6 +154,19 @@ func Stop(sessionID string) error {
 	return nil
 }
 
+// inConfigDir returns the ids of the rows this config dir's roster can rule
+// on: those whose transcript lies under it (roster.TranscriptInConfigDir, false
+// for an empty path), in the order of rows.
+func inConfigDir(rows []db.LiveTranscript) []string {
+	var out []string
+	for _, r := range rows {
+		if roster.TranscriptInConfigDir(r.TranscriptPath) {
+			out = append(out, r.SessionID)
+		}
+	}
+	return out
+}
+
 // sweep is Sweep with the roster read and the stop injected, so the decisions
 // can be tested without a claude binary.
 func sweep(conn *sql.DB, list func() ([]string, error), stop func(sessionID string) error) (Result, error) {
@@ -155,7 +178,7 @@ func sweep(conn *sql.DB, list func() ([]string, error), stop func(sessionID stri
 	// The ledger is read before the roster, so every tracked row predates the
 	// roster snapshot it is judged against. The roster is read once: every
 	// decision below is made against that one snapshot.
-	tracked, err := db.LiveSessions(conn)
+	tracked, err := db.LiveTranscripts(conn)
 	if err != nil {
 		return res, err
 	}
@@ -168,7 +191,7 @@ func sweep(conn *sql.DB, list func() ([]string, error), stop func(sessionID stri
 		if err != nil {
 			return res, err
 		}
-		for _, id := range ToClose(tracked, live) {
+		for _, id := range ToClose(inConfigDir(tracked), live) {
 			if err := db.TerminateSession(conn, id); err != nil {
 				return res, err
 			}

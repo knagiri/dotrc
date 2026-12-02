@@ -339,17 +339,35 @@ func scanRows(rows *sql.Rows) ([]Row, error) {
 	return out, rows.Err()
 }
 
-// LiveSessions returns the ids of the sessions the ledger still considers
-// running, i.e. every row that never got a terminated_at. Ordered oldest first
-// so a reconcile pass reports in a stable order.
-func LiveSessions(conn *sql.DB) ([]string, error) {
-	ids, err := sessionIDs(conn,
-		"SELECT session_id FROM sessions WHERE terminated_at IS NULL ORDER BY started_at, session_id",
+// LiveTranscript is a running row of the ledger with the last non-empty
+// transcript path recorded for it ("" when none was ever recorded).
+type LiveTranscript struct {
+	SessionID      string
+	TranscriptPath string
+}
+
+// LiveTranscripts returns every row with terminated_at IS NULL, ordered by
+// started_at then session_id, each with its transcript path.
+func LiveTranscripts(conn *sql.DB) ([]LiveTranscript, error) {
+	rows, err := conn.Query(
+		"SELECT session_id, COALESCE(transcript_path, '') FROM sessions WHERE terminated_at IS NULL ORDER BY started_at, session_id",
 	)
 	if err != nil {
-		return nil, fmt.Errorf("live sessions: %w", err)
+		return nil, fmt.Errorf("live transcripts: %w", err)
 	}
-	return ids, nil
+	defer rows.Close()
+	var out []LiveTranscript
+	for rows.Next() {
+		var r LiveTranscript
+		if err := rows.Scan(&r.SessionID, &r.TranscriptPath); err != nil {
+			return nil, fmt.Errorf("live transcripts: %w", err)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("live transcripts: %w", err)
+	}
+	return out, nil
 }
 
 // sessionIDs runs a query selecting one session_id column and returns the ids.

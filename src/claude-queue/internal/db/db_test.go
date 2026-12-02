@@ -845,3 +845,35 @@ func TestSetLinkPR_FillsOnlyNullRowsOfGroup(t *testing.T) {
 		}
 	}
 }
+
+func TestLiveTranscripts(t *testing.T) {
+	conn, err := Open(filepath.Join(t.TempDir(), "live.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	// started_at is the primary order, session_id the tie-break.
+	for _, q := range []string{
+		"INSERT INTO sessions(session_id, transcript_path, started_at) VALUES ('b', '/t/b.jsonl', 20)",
+		"INSERT INTO sessions(session_id, transcript_path, started_at) VALUES ('a', NULL, 20)",
+		"INSERT INTO sessions(session_id, transcript_path, started_at) VALUES ('z', '/t/z.jsonl', 10)",
+		"INSERT INTO sessions(session_id, transcript_path, started_at, terminated_at) VALUES ('ended', '/t/e.jsonl', 5, 6)",
+	} {
+		if _, err := conn.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := LiveTranscripts(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []LiveTranscript{{"z", "/t/z.jsonl"}, {"a", ""}, {"b", "/t/b.jsonl"}}
+	if len(got) != len(want) {
+		t.Fatalf("LiveTranscripts = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("LiveTranscripts[%d] = %v, want %v", i, got[i], want[i])
+		}
+	}
+}

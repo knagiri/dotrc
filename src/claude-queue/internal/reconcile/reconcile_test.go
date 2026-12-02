@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -79,10 +80,7 @@ func TestTerminateSessionRemovesRowFromQueue(t *testing.T) {
 		}
 	}
 
-	live, err := db.LiveSessions(conn)
-	if err != nil {
-		t.Fatalf("LiveSessions: %v", err)
-	}
+	live := liveIDsOf(t, conn)
 	closing := ToClose(live, []string{"alive", "alive-2"})
 	if !reflect.DeepEqual(closing, []string{"ghost"}) {
 		t.Fatalf("ToClose = %v, want [ghost]", closing)
@@ -134,19 +132,23 @@ func TestSessionIDs(t *testing.T) {
 // pass must tell apart.
 func sweepFixture(t *testing.T) *sql.DB {
 	t.Helper()
-	// The sweep also looks for transcripts, under the config dir: keep it off
-	// the real one.
-	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	// The rows lie under the config dir, so the roster rules on them (so a
+	// roster that cannot be read must close nothing, not trivially); and the
+	// sweep's transcript lookup stays off the real config dir. <dir>/projects
+	// does not exist, so the transcript step is skipped.
+	dir := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", dir)
+	tp := func(id string) string { return filepath.Join(dir, "projects", "-x", id+".jsonl") }
 	conn, err := db.Open(filepath.Join(t.TempDir(), "s.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { conn.Close() })
 	for _, q := range []string{
-		"INSERT INTO sessions(session_id, kind) VALUES " +
-			"('done-run-0000', 'background'), " +
-			"('open-run-0000', 'background'), " +
-			"('done-ia-00000', 'interactive')",
+		"INSERT INTO sessions(session_id, kind, transcript_path) VALUES " +
+			"('done-run-0000', 'background', '" + tp("done-run-0000") + "'), " +
+			"('open-run-0000', 'background', '" + tp("open-run-0000") + "'), " +
+			"('done-ia-00000', 'interactive', '" + tp("done-ia-00000") + "')",
 		"UPDATE sessions SET done_at = unixepoch() WHERE session_id IN ('done-run-0000', 'done-ia-00000')",
 	} {
 		if _, err := conn.Exec(q); err != nil {
@@ -202,8 +204,8 @@ func TestSweep_DoesNotStopOpenSession(t *testing.T) {
 	if res.Closed != 0 {
 		t.Errorf("a sweep on an unreadable roster closed %d row(s)", res.Closed)
 	}
-	if live, err := db.LiveSessions(conn); err != nil || len(live) != 3 {
-		t.Errorf("rows left open after an unreadable roster = %v (%v), want all 3", live, err)
+	if live := liveIDsOf(t, conn); len(live) != 3 {
+		t.Errorf("rows left open after an unreadable roster = %v, want all 3", live)
 	}
 	if called {
 		t.Error("a session was stopped on an unreadable roster")
@@ -381,8 +383,9 @@ func TestSweep_DonesGoneSessionsWithoutTranscript(t *testing.T) {
 
 // The step reads no roster, so it runs when nothing is tracked and when the
 // roster cannot be read. It judges only the sessions already gone when the sweep
-// started: one closed by the same sweep is left for the next, since the roster
-// can miss a live session and a done is not undone by its next hook event.
+// started: one closed by the same sweep is left for the next, since that close
+// rests on one roster snapshot. A close can be undone by the session's next hook
+// event and a done cannot, so a close is not promoted to done in the same sweep.
 func TestSweep_DonesWithoutTranscriptBeforeTheRoster(t *testing.T) {
 	conn, _ := transcriptFixture(t)
 	for _, q := range []string{"DELETE FROM events WHERE session_id = ?", "DELETE FROM sessions WHERE session_id = ?"} {
@@ -537,5 +540,142 @@ func TestSweep_TranscriptStepFailurePartWayKeepsCount(t *testing.T) {
 	}
 	if got, want := doneIDs(t, conn), []string{idMissing2}; !reflect.DeepEqual(got, want) {
 		t.Errorf("done = %v, want %v", got, want)
+	}
+}
+
+// configDirFixture is a ledger of live rows that the roster does not list, run
+// from a temporary config dir: one under that config dir, one under another
+// config dir, one with a NULL transcript path and one with an empty one.
+// <config dir>/projects does not exist, so the transcript step is skipped.
+func configDirFixture(t *testing.T) *sql.DB {
+	t.Helper()
+	dir := t.TempDir()
+	other := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", dir)
+	conn, err := db.Open(filepath.Join(t.TempDir(), "c.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	if _, err := conn.Exec(
+		"INSERT INTO sessions(session_id, transcript_path) VALUES " +
+			"('mine-gone', '" + filepath.Join(dir, "projects", "-x", "mine-gone.jsonl") + "'), " +
+			"('other-alive', '" + filepath.Join(other, "projects", "-x", "other-alive.jsonl") + "'), " +
+			"('null-path', NULL), " +
+			"('empty-path', '')",
+	); err != nil {
+		t.Fatal(err)
+	}
+	return conn
+}
+
+func liveIDsOf(t *testing.T, conn *sql.DB) []string {
+	t.Helper()
+	rows, err := db.LiveTranscripts(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := make([]string, 0, len(rows))
+	for _, r := range rows {
+		ids = append(ids, r.SessionID)
+	}
+	return ids
+}
+
+// The roster can only rule on the rows of its own config dir: a row recorded
+// under another config dir is alive or not regardless of this roster, so it
+// must survive a sweep that does not list it, while a missing row of the
+// roster's own dir is closed. A row with no transcript path (NULL or empty)
+// names no config dir and stays live too.
+func TestSweep_ClosesOnlyRowsOfTheRosterConfigDir(t *testing.T) {
+	conn := configDirFixture(t)
+	res, err := sweep(conn,
+		func() ([]string, error) { return []string{"unrelated"}, nil },
+		func(string) error { t.Error("nothing is done, so nothing may be stopped"); return nil },
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Closed != 1 {
+		t.Errorf("Closed = %d, want 1", res.Closed)
+	}
+	if got, want := liveIDsOf(t, conn), []string{"empty-path", "null-path", "other-alive"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("live after sweep = %v, want %v", got, want)
+	}
+}
+
+// Sweep wires the roster and the config dir test together. A fake `claude` on
+// a PATH holding nothing else answers `agents --json` with an empty roster and
+// fails everything else, so no real session is reached (the fixture has no
+// done row, so stop is never called either).
+func TestSweep_WiresTheRoster(t *testing.T) {
+	bin := t.TempDir()
+	script := "#!/bin/sh\nif [ \"$1\" = agents ] && [ \"$2\" = --json ]; then echo '[]'; exit 0; fi\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(bin, "claude"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+
+	conn := configDirFixture(t)
+	res, err := Sweep(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Closed != 1 {
+		t.Errorf("Closed = %d, want 1", res.Closed)
+	}
+	if got, want := liveIDsOf(t, conn), []string{"empty-path", "null-path", "other-alive"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("live after sweep = %v, want %v", got, want)
+	}
+}
+
+// The stop step does not look at transcript paths: a done background session
+// the roster lists is stopped whatever its path says (NULL, or another config
+// dir), because the roster listing it is the evidence it is reachable here.
+func TestSweep_StopsListedDoneRowsRegardlessOfTranscriptPath(t *testing.T) {
+	conn := sweepFixture(t)
+	other := t.TempDir()
+	if _, err := conn.Exec(
+		"INSERT INTO sessions(session_id, kind, transcript_path, done_at) VALUES " +
+			"('null-bg-00000', 'background', NULL, unixepoch()), " +
+			"('other-bg-0000', 'background', '" + filepath.Join(other, "projects", "-x", "other-bg-0000.jsonl") + "', unixepoch())",
+	); err != nil {
+		t.Fatal(err)
+	}
+	var stopped []string
+	res, err := sweep(conn,
+		func() ([]string, error) { return []string{"null-bg-00000", "other-bg-0000"}, nil },
+		func(id string) error { stopped = append(stopped, id); return nil },
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(stopped)
+	if want := []string{"null-bg-00000", "other-bg-0000"}; !reflect.DeepEqual(stopped, want) || res.Stopped != 2 {
+		t.Errorf("stopped = %v, Stopped = %d; want %v, 2", stopped, res.Stopped, want)
+	}
+}
+
+// With no resolvable config dir the roster can rule on no row, so a sweep
+// closes nothing even for rows the roster does not list.
+func TestSweep_UnresolvableConfigDirClosesNothing(t *testing.T) {
+	conn := configDirFixture(t)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("HOME", "")
+	if _, err := roster.ConfigDir(); err == nil {
+		t.Skip("config dir resolves without HOME on this platform")
+	}
+	res, err := sweep(conn,
+		func() ([]string, error) { return nil, nil },
+		func(string) error { return nil },
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Closed != 0 {
+		t.Errorf("Closed = %d, want 0", res.Closed)
+	}
+	if got := liveIDsOf(t, conn); len(got) != 4 {
+		t.Errorf("live after sweep = %v, want all 4", got)
 	}
 }
