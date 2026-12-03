@@ -13,9 +13,8 @@ jq -r '.pr' ~/.local/state/codex-review/compare.jsonl | sort | uniq -c | sort -r
       4 <PR 番号>
 ```
 
-件数の多い PR の委譲先 transcript を開くと、どれも先頭の見出しが「既存 PR への対応。新しい PR は作らない」
-の形の再委譲プロンプト（`delegate-to-worktree` 手順 6）で始まっていたので、再委譲のたびに専門レビューが
-走り直していると判断した。委譲先は `implement-and-review` 手順 4 に従って既存 PR に `pr-review-loop` を
+件数の多い PR の transcript を見ると、走っていたのは `delegate-to-worktree` 手順 6 の再委譲（「既存 PR
+の指摘への対応」）で起きた委譲先だった。委譲先は `implement-and-review` 手順 4 に従って既存 PR に `pr-review-loop` を
 呼び、loop はイテレーション 1 として専門レビューを PR 全体へ掛けていた。前の周回でレビュー済みの
 部分にも全観点が掛かり、修正を積むたびに 1 巡目と同じ量の専門レビュー（と codex の枠）を消費する。
 
