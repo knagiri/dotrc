@@ -62,7 +62,7 @@ diff と変更ファイル一覧を書く）が toolkit 側へ渡す範囲が同
   `-c` で定義した permission profile で張る。`--sandbox` が選ぶ旧来の mode は profile より優先され、
   書き込みとネットワークは塞ぐが、ユーザーが読めるものは repo の外も含めて全部読ませる（codex-cli
   0.172.0 で観測）。profile が読み取りを許すのは、システムの dir（codex の `:minimal`）、codex 自身の
-  release dir（`codex-package.json` を持つ dir に限る。無ければ binary 自身の dir）、checkout と
+  release dir（`codex-package.json` を持つ dir に限る。無い場合と、home 以上になる場合は binary 自身の dir）、checkout と
   その git common dir、`<config>`（既定 `~/.claude`）の `CLAUDE.md`・`rules` と観点の plugin dir
   だけで、書き込みは許さずネットワークも切る。`<config>` 全体を許さないのは `.credentials.json` 等が
   あるため。許す dir が home 自身かその祖先になる設定では起動しない。環境変数は
@@ -73,14 +73,20 @@ diff と変更ファイル一覧を書く）が toolkit 側へ渡す範囲が同
   利用者の `$CODEX_HOME/config.toml` に `shell_environment_policy.set` の変数や同名 profile の
   `filesystem` の path があると、`-c` で上書きしても残る（codex-cli 0.172.0 で観測）。codex exec には
   `--ignore-user-config` を渡し、設定はすべて `codex-review` が渡す flag から決める（認証は引き続き
-  `CODEX_HOME` を使う）。preflight の `codex sandbox` にはこの flag が無いので、profile 名を利用者の
-  設定と衝突しにくい固定の名前（`codex-review-dotrc-ro`）にする
+  `CODEX_HOME` を使う）。preflight の `codex sandbox` にはこの flag が無いので、空の scratch
+  `CODEX_HOME` で撃ち、利用者の `config.toml` が merge されない状態で exec と同じ設定を試す。その代償として、
+  利用者の `model` / `model_provider` も読まれず codex 既定のモデルで走る（reasoning effort は `-c` で固定）。
+  認証は `CODEX_HOME` のファイルストアを前提とし、利用者が `config.toml` で keyring 等を選んでいると
+  `codex login status`（設定を読む）は通るが exec は auth で失敗する（表に出る失敗で、黙らない）
 - **sandbox が張れないときは codex exec を撃たずに止まる。** bubblewrap が user namespace を作れない
   環境では、codex exec はコマンドを 1 つも実行できないまま exit 0 で終わり、diff だけを根拠にした
   findings を返す。これを完全なレビューとして扱わないよう、同じ設定の `codex sandbox` を先に撃ち、
   非 0 なら種別 `sandbox`（exit 5）で止める。撃つコマンドは profile の外に置いた scratch file を
   読もうとし、読めたら exit 97 で止まる。sandbox が起動するだけでは profile が効いている証拠に
-  ならず、codex が profile の鍵を無視すれば exec は利用者の既定の sandbox で走るため。preflight
+  ならず、codex が profile の鍵を無視すれば exec は codex 組み込みの既定の sandbox で走るため。
+  続けて checkout・git dir・規約・plugin dir のうち存在するものを読めるか確かめ、読めなければ exit 98 で
+  止める。読める範囲の導出が外れても exec は ENOENT のまま exit 0 で終わり、diff だけのレビューが
+  通るため。scratch file は readable root の外に置く（`TMPDIR` が root の中なら exit 6）。preflight
   が固まった場合（timeout の 124 / 137）も sandbox が張れなかったものとして同じ種別にする。exec 後の
   events に command_execution が無いことや codex の文言から判定しないのは、どちらも codex の
   契約ではないため。
@@ -101,7 +107,7 @@ diff と変更ファイル一覧を書く）が toolkit 側へ渡す範囲が同
 - **失敗を「指摘なし」として出さない。** codex の非 0・timeout・空出力・スキーマ不一致では stdout に
   何も出さず非 0 で終わる。空の findings 配列は、レビューが最後まで走ったときだけ意味を持つ
 - **失敗の種別を stderr の最後の 1 行に出す。** `codex-review: failure: <種別>: <メッセージ>` の形で、
-  枠切れ・認証・モデル・timeout・スキーマ不一致を後から見分けるため。種別はまず構造から決める
+  枠切れ・認証・モデル・timeout・sandbox・スキーマ不一致を後から見分けるため。種別はまず構造から決める
   （timeout の終了ステータス、`--json` events に error / turn.failed があるか）。ただし codex の
   error events はメッセージ文字列しか持たない（codex-cli 0.172.0 で観測）ので、認証・モデル・
   クレジット / 上限の区別はその文言の照合に頼る。文言は codex の契約ではなく変わりうるので、
@@ -136,10 +142,11 @@ diff と変更ファイル一覧を書く）が toolkit 側へ渡す範囲が同
 既知の限界: 読める範囲は絞ったが、checkout と規約は読める。PR の title や diff に仕込まれた指示で
 codex がそれらの中身を findings に書く経路は残り、findings は判定役を経て PR 上の記録へ写りうる。
 git common dir を許すので、linked worktree からは main checkout の `.git`（`config` を含む）も読める。
-codex の release dir は `~/.codex` 配下にありうるので、その dir はコマンドから読めるが、`~/.codex` の
+codex の release dir は `~/.codex` 配下にありうるので、その dir はコマンドから読めるが、readable root
+（checkout・`<config>` の規約・plugin dir）が codex の認証ファイルを含まない限り、`~/.codex` の
 `auth.json` 等は読めない。codex 自身は sandbox の外で自分の認証情報を読むので、この絞り込みの対象ではない。
-`command -v codex` が codex 本体でなく wrapper script に解決される環境では、sandbox が codex を
-起動できず preflight で止まる（黙って広げはしない）。
+`command -v codex` が codex 本体でなく wrapper script に解決され、実体の binary が readable root の外に
+ある環境では、sandbox が codex を起動できず preflight で止まる（黙って広げはしない）。
 禁止事項ファイルの置き場所の制限は硬い境界ではない。呼び出し側が秘密を一時ディレクトリへ
 写してから渡せば通るので、任意のパスをそのまま送れないようにする摩擦に留まる。`~/.claude/jobs` は
 `CLAUDE_CONFIG_DIR` 未設定時の job の既定の置き場で、設定されていれば `/tmp` を使う。

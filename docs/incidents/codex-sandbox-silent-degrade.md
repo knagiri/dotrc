@@ -5,7 +5,8 @@
 `codex-review` は `codex exec --sandbox read-only` で codex を走らせていた。Linux の codex は
 bubblewrap で sandbox を張るが、unprivileged user namespace を AppArmor で制限している環境
 （Ubuntu 24.04 の `kernel.apparmor_restrict_unprivileged_userns = 1`。codex-cli 0.172.0 で観測）
-では bubblewrap が `setting up uid map: Permission denied` で失敗する。この制限下では
+では bubblewrap が `setting up uid map: Permission denied` で失敗する（文言は環境で変わり、AppArmor の
+profile 下で試すと `No permissions to create new namespace` になる）。この制限下では
 `codex sandbox -- true` がそのエラーで非 0 になる。
 
 その状態でも `codex exec` は exit 0 で終わった。events に command_execution の item は 1 件も無く、
@@ -27,7 +28,7 @@ repo のファイルも規約も読めないまま diff だけを根拠に findi
   scratch file を読めたら exit 97）、非 0 なら exec を撃たずに種別 `sandbox`（exit 5）で止める。exec 後の events や codex の文言からの判定は
   codex の契約ではないので使わない
 - sandbox を `-c` で定義した permission profile で張り、読めるものをシステムの dir・codex の
-  release dir・checkout・`<config>`（既定 `~/.claude`）の規約と plugin dir に絞る。`--sandbox` は profile より
+  release dir・checkout とその git common dir・`<config>`（既定 `~/.claude`）の規約と plugin dir に絞る。`--sandbox` は profile より
   優先されるので渡さない
 - コマンドへ渡す環境変数を `shell_environment_policy.inherit="core"` で絞る
 
@@ -44,8 +45,8 @@ repo のファイルも規約も読めないまま diff だけを根拠に findi
 消えず、エラーも出ない。
 
 直し方は、codex exec に `--ignore-user-config` を渡して利用者の `config.toml` を読ませないことにした。
-この flag を持たない `codex sandbox`（preflight）は利用者の設定と merge されうるので、profile 名を
-衝突しにくい固定の名前にした。
+この flag を持たない `codex sandbox`（preflight）は、空の scratch `CODEX_HOME` で撃つことで利用者の
+設定が merge されない状態にした（profile 名は衝突しにくい固定の名前のまま）。
 
 ## 反映先
 
