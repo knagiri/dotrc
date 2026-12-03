@@ -70,6 +70,14 @@ allowed-tools: Bash(claude-worktree *), Bash(claude-stop-bg *), Bash(git worktre
     留める（規約の出所を 1 つに保ち、片方だけ更新されて食い違うのを避けるため）。
   - **担当外の気づきは直さず完了報告に列挙させる。** 他の委譲が並行していると分かって
     いれば、委譲先は自分で直さず報告へ回せる。委譲元が拾って然るべき担当へ渡す。
+- **ユーザーと合意した上位の方針があれば、プロンプトの `## 判断の基準` 節に書く。** 例:「方針は
+  一般則 1 本にし、状況ごとの例外を避ける」。書くのは、委譲先が自分で決めてよい範囲と、その根拠に
+  なる方針。該当が無ければ節ごと省略してよい。委譲先は会話履歴を持たないので、上位方針を渡さないと
+  HOW に無い論点を決める材料が無く、既存の方針から導ける論点まで人間の判断待ちとして返してくる。
+  ADR のように論点のほぼ全部が設計判断の doc では特に多い。
+  この節は `implement-and-review` が実装役へ転記し、判定役へは `pr-review-loop` の `<SCOPE>` 経由で
+  届ける（`implement-and-review` 手順 2・手順 4）。破壊的操作の制約ではないので `## 禁止事項` には混ぜない。
+  実例: dotrc/docs/incidents/delegate-escalates-derivable-decisions.md
 - **add-only 例外**: 「worktree だけ作って」など、明示的に初期タスクを伴わない要求の
   ときに限り `--` 無しで呼ぶ。判断に迷ったら session 起動を選ぶ。
 - 起動後は fire-and-forget。起動成否の二重検証はしない（重複 session・dir 既存・name 検証は
@@ -152,6 +160,9 @@ allowed-tools: Bash(claude-worktree *), Bash(claude-stop-bg *), Bash(git worktre
    <確定した設計。非自明なら --seed した spec / 実装計画を相対パスで指し、
     「これに厳密に従う」と明示する。軽いタスクならここに畳む>
 
+   ## 判断の基準
+   <ユーザーと合意した上位の方針と、委譲先が自分で決めてよい範囲。該当が無ければ節ごと省略（不変条件参照）>
+
    ## 禁止事項
    <スコープ外の破壊的・不可逆・外向きの操作。該当が無ければ節ごと省略（不変条件参照）>
 
@@ -189,6 +200,22 @@ allowed-tools: Bash(claude-worktree *), Bash(claude-stop-bg *), Bash(git worktre
      まま claude-queue の一覧に残る。閉じ忘れた委譲先は、最後のターンが完了報告の SendMessage なので
      委譲元が done になるまで休眠もしない。閉じるのは委譲元の `claude-stop-bg` か、委譲元の done による
      cascade だけ。
+   - **報告に判断待ちが含まれていたら、ユーザーに伝える前に仕分ける**（完了・中断・不足のどれで
+     届いても同じ）。各項目について、判断の基準（委譲時の `## 判断の基準` と会話で合意した方針）と
+     doc・repo の既存の記述から答えが一意に導けるかを見る。線引きは `pr-review-loop` の判定
+     subagent prompt の担当領域の節（`<SCOPE>` の後、禁止事項の前）と同じにする。
+     - 導けるものは、委譲元の推奨する答えと根拠を添えて再委譲の候補にまとめ、ユーザーには一覧で
+       確認だけを求める
+     - ユーザーに選択を求めるのは、妥当な答えが複数あってトレードオフが変わるものだけにする。選択肢は番号
+       だけにせず、中身とトレードオフを書く
+     - follow-up の候補（差分外の事実誤り等）は、切り出すか（`delegate-to-worktree` /
+       `spin-off-session`）を推奨とともに添える
+
+     委譲先の判定は人間不在で行われるので、導けるはずの論点が判断待ちとして混ざって届くことがある。
+     全件をそのまま出すと、ユーザーは即決できる論点にも 1 件ずつ答えることになる。ユーザーが新しい
+     上位方針を示したら、次の再委譲の `## 判断の基準` 節に足す（同じ型の論点が再び判断待ちで
+     返ってくるのを防ぐため）。
+     実例: dotrc/docs/incidents/delegate-escalates-derivable-decisions.md
    - **PR が人の review・merge 待ち**: 閉じたあと、自分の session に
      `claude-queue follow --pr <owner/repo#N> --note "<何を待つか>"` を付ける。PR に新しい review / comment が
      付くか merge / close されると、claude-queue の PR 監視がこの session を resume
