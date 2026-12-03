@@ -13,6 +13,12 @@ codex レビューを並走させ、判定役がどちらの指摘を採用し�
 置き換えたときに何を失い何を得るかのデータを貯める。toolkit 側を外すかはデータを見て人間が判断し、
 別 PR で行う。判定役・修正役の codex 化は対象外である。
 
+同じ判断のために、codex へ渡す prompt の版も比べる。codex の 1 回は重く（input が 1 回あたり
+多くは数百万 token）、5 時間枠が尽きて比較が欠けることがある。規約を全部読ませる今の prompt
+（`baseline`）と、変更ファイルに関わる規約だけを渡す prompt（`scoped`）とで、採用される指摘と
+消費を並べて見る。
+実例: dotrc/docs/incidents/codex-review-reads-all-rules.md
+
 ## 作り方
 
 選んだ全観点を 1 回の `codex exec` で見させる（1 PR 1 回）。観点の選び方は toolkit agent と同じ基準を
@@ -54,9 +60,24 @@ Claude 側の Bash 呼び出し数本の削減だけなので採らない。
   クレジット / 上限の区別はその文言の照合に頼る。文言は codex の契約ではなく変わりうるので、
   照合できないものは `other` に落とし、メッセージの抜粋を必ず残す。終了コードは種別ごとに
   分けない（種別は記録のためのもので、呼び出し側の分岐には使わないため）
-- **規約は codex 自身に読ませる。** cwd の repo の `CLAUDE.md` / `.claude/rules/` と global の
-  `~/.claude/CLAUDE.md` / `~/.claude/rules/` を読むよう指示する。toolkit agent は Claude Code の session
-  内で global の規約も暗黙に読んでいるので、比較の条件を揃えるため（置き換え後の codex にもどのみち要る）
+- **規約の渡し方は 2 版あり、PR 番号の偶奇で振り分ける。** toolkit agent は Claude Code の session
+  内で repo と global の規約を暗黙に読んでいるので、codex にも規約は要る（置き換え後にもどのみち
+  要る）。`baseline`（奇数）は cwd の repo の `CLAUDE.md` / `.claude/rules/` と global の
+  `~/.claude/CLAUDE.md` / `~/.claude/rules/` を読むよう指示する。`scoped`（偶数）は Claude Code が
+  変更ファイルを触ったときに読み込むものに寄せて、変更ファイルの祖先 dir の `CLAUDE.md` /
+  `CLAUDE.local.md` と、`paths` が変更ファイルに一致する rule の本文を prompt に入れ、常時ロードの
+  rule はパスと見出しの一覧だけにする。常時ロードの rule の大半は gh・issue・session の範囲のような
+  agent の振る舞いの規約で、diff のレビュー基準ではないため。global の `~/.claude/CLAUDE.md` は
+  応答言語・簡潔さの指示なので入れない。codex の指示ファイルの仕組み（`AGENTS.md`）には頼らない。
+  CLAUDE.md も `.claude/rules/` も既定では読まれず、fallback に足しても 1 dir 1 ファイルなので
+  `CLAUDE.md` と `CLAUDE.local.md` を両方は読めないため。入れた規約は PR データと同じく乱数 marker で
+  囲み、合計 64 KiB を超えた分はパスだけにする。照合規則・上限・入れるファイルの条件は
+  `bin/codex-review` のヘッダ「Prompt variant」が正典
+- **版は `codex-review` が決め、呼び出し側からは変えられない。** 同じ PR の再実行は同じ版になり、
+  1 PR 1 回の消費も変わらない。環境変数等での上書きを持たないのは、grant の広さを変えず、
+  orchestrator に分岐を増やさないため。版は出力の `variant` に載り、失敗した実行でも stderr の
+  `codex-review: variant: <版>` 行に残る（失敗は stdout に何も出さないので、ここに残さないと
+  枠切れのような失敗を版ごとに数えられない）
 - **独立性の不変条件は codex にも掛かる。** author の意図・HOW・担当領域は渡さない。禁止事項だけは
   制約として原文で渡す（ファイル引数）。その中身は codex へ送られるので、allow 済みのコマンドが任意の
   ローカルファイルを外部へ送る経路にならないよう、受け付けるのは一時ディレクトリ（`/tmp` と
@@ -151,6 +172,17 @@ codex の出力は `pr` と `head_sha` を持ち、`codex-review-tally` は今�
 枠切れのような原因も後から読めないため。codex は 1 PR 1 回なので失敗はほぼ常に全観点の失敗に
 なる。その PR を記録から落とすと失敗の頻度も原因も残らないので、orchestrator は codex が失敗しても
 tally を撃ち、tally は出力が無くても record を書く。
+
+record には版（`codex_variant`）と、codex の `--json` events から数えた `codex_trace`（turn 数・
+実行したコマンド数）も残す。`--summary` の `by_variant` は records・採用 / 不採用の内訳・codex の
+消費・失敗の種別を版ごとに出す。版ができる前の行（`codex_variant` キーが無い行）は全部今の prompt
+だったので `baseline` に数え、版が分からなかった行（`null`）は `unknown` に数える。読んだファイルの
+一覧（`files_read`）は今は常に `null` である。codex の events にはファイル読み取り専用の item が無く、
+読み取りは他のコマンドと同じ `command_execution` になるので、コマンド文字列を推測で解析しない。
+
+版の比較は、両版とも十分な件数がたまったら人間が `--summary` の `by_variant` を見て、版を 1 つに
+戻す（`codex-review` から負けた版を消す）ことで畳む。採用件数で `scoped` が劣らず、消費や枠切れが
+減っていれば `scoped` を残す。
 
 ログは `${XDG_STATE_HOME:-$HOME/.local/state}/codex-review/compare.jsonl` に、`pr-review-loop` の
 1 巡目 1 回につき 1 行で追記する（同じ PR を再実行すれば行が増える）。`codex-review-tally --summary` は

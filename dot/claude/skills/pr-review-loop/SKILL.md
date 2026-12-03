@@ -167,6 +167,8 @@ thread の resolve は reply コメントの投稿とは別物で、`gh-commands
       toolkit agent と codex の終了を待ってから集約する。待たずに進むと遅い側が恒常的に落ち、
       比較が偏るため。この並走は toolkit agent を codex へ置き換えて
       劣化しないかの比較データを貯めるためのもので、設計は `dotrc/docs/design/codex-specialist-review.md`。
+      codex に渡す prompt の版（規約の渡し方）は `codex-review` が PR 番号から決めて出力と stderr に
+      残すので、orchestrator は版を選ばず、呼び方も変えない。
       実例: dotrc/docs/incidents/codex-dir-mktemp-approval-prompt.md
       実例: dotrc/docs/incidents/codex-dir-steps-moved-into-wrapper.md
 
