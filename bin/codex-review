@@ -150,9 +150,10 @@ set -euo pipefail
 # `--disable apps --disable plugins`: with web_search alone, the same search
 # still runs as an MCP tool of the built-in apps server. A search query can carry
 # what codex has read out of the machine and bring outside text in as
-# instructions, which a read-only reviewer does not need. codex's multi-agent mode is not
-# requested (it is not disabled either): under --ephemeral its subagents fail to
-# start while the parent still exits 0 and summarises results that never existed.
+# instructions, which a read-only reviewer does not need. codex's multi-agent
+# mode is not requested (it is not disabled either): under --ephemeral its
+# subagents fail to start while the parent still exits 0 and summarises results
+# that never existed.
 #
 # Limit of that claim: the plugin directory can be redirected by two environment
 # inputs. With CODEX_REVIEW_PLUGIN_ROOT set, a file of the form

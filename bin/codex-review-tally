@@ -90,8 +90,9 @@ set -euo pipefail
 # empty one or one holding only whitespace, kind is "no_stderr" and the excerpt
 # is "". Informational lines (any `codex-review: ` line other than `failure:`,
 # e.g. the variant and conventions lines) are ignored for both: a stderr made of
-# them alone is no_stderr, and they never appear in the excerpt. A codex.stderr that cannot be read, or that jq cannot parse, gives kind
-# "stderr_unreadable" and the excerpt "" (jq's diagnostic goes to stderr).
+# them alone is no_stderr, and they never appear in the excerpt. A codex.stderr
+# that cannot be read, or that jq cannot parse, gives kind "stderr_unreadable"
+# and the excerpt "" (jq's diagnostic goes to stderr).
 # adopted_by_perspective / not_adopted_by_perspective: the same buckets per
 # perspective. An item is counted under every known perspective its specialist
 # origins name (either side). Under a paired perspective it gets the bucket the
