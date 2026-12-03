@@ -39,6 +39,10 @@ PR 上にその記録を残す（判定 subagent prompt の手順 5.5）。直�
 
 `$ARGUMENTS` に PR 番号が入る（例: `/pr-review-loop 42` → `42`）。以降 `<PR>` と表記。
 
+任意で `--since <sha>` を続けられる（例: `/pr-review-loop 42 --since abc123`）。意味は「`<sha>` までは
+前の周回でレビュー済み」で、以降 `<SINCE>` と表記する。効くのは手順 2.a-0.5 の専門レビューの範囲だけで、
+判定役は常に PR 全体を見る。
+
 ## 不変条件（厳守）
 
 - **この skill の終端は「収束」か「停止・報告」の 2 つだけである。** 収束は手順 2 のループを抜け、監査巡（手順 2.e。要るときだけ）と手順 3（遅着 review の再確認）も通った状態を指す。収束しても **merge はしない**（`gh-automerge` は呼ばない。merge は呼び出し側が `pr-automerge` で行う）。収束時の最終メッセージには、収束を判定した HEAD の `head_sha` と `LAST_SEEN` を必ず書く（`pr-automerge` が冒頭のゲートで照合するため）。
@@ -115,6 +119,20 @@ thread の resolve は reply コメントの投稿とは別物で、`gh-commands
       差分は fresh な判定役が見れば足りる）。`/pr-review-toolkit:review-pr` コマンドは使わない。
       判定役と同じ subagent 内から呼ぶと入れ子の dispatch になるうえ、ローカルの未 commit 差分を
       範囲にするので push 済み PR では空になりうる。
+
+      **増分の範囲（`<SINCE>` があるときだけ）**: 専門レビュー（toolkit agent と codex）の範囲を
+      `<SINCE>..<head_sha>`（`head_sha` は手順 0 の値）の差分に絞る。前の周回でレビュー済みの部分に
+      全観点をもう一度掛けると、同じ PR に修正を積むたびに 1 巡目と同じ量の専門レビューが走るため。
+      増分の外への影響は、PR 全体を見る判定役が拾う。まず `git fetch origin` で PR の branch を
+      取り込んでから、次で分岐する。
+      - `<SINCE>` が `head_sha` と同じ（新しい commit が無い）: 専門レビューを丸ごと skip し、
+        最終サマリにそう書く（`codex-review-tally` も撃たない）
+      - `git merge-base --is-ancestor <SINCE> <head_sha>` が成り立たない（force push 等で祖先でない、
+        またはローカルに無い）: 増分を諦めて以下を従来どおり PR 全体で行い、理由を最終サマリに書く
+      - 成り立つ: 以下の「選び方」は `git diff <SINCE> <head_sha>`（`--name-only` も同じ範囲）で行い、
+        toolkit agent の prompt の「レビュー範囲」を「`git diff <SINCE> <head_sha>` の差分を対象にする。
+        checkout は PR の branch で、両 commit はローカルにある」に替え、`codex-review` に
+        `--since <SINCE>` を渡す
 
       **選び方**: `gh pr diff <PR> --name-only` と `gh pr diff <PR>` で変更内容を見て、`review-pr`
       コマンドの "Determine Applicable Reviews" に倣って選ぶ。
