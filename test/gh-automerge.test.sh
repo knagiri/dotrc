@@ -346,8 +346,10 @@ mkdiff_for settings_managed etc/managed-settings.json
 mkdiff_for mysettings dot/mysettings.json
 
 # A body of about 2.8MB: awk stops at the closing `---`, so a pipe into it is hit by SIGPIPE
-# once the unread rest no longer fits in the pipe buffer plus awk's own read-ahead (between
-# 300KB and 400KB with mawk 1.3.4). The size keeps a wide margin over that for other awks.
+# once the unread rest no longer fits in the pipe buffer plus awk's own read-ahead (roughly
+# 300KB with mawk 1.3.4 on Linux's default 64KB pipe; near the threshold the outcome is
+# timing-dependent, and the threshold varies with the pipe capacity and the awk). The size is
+# about 10x that, so awks with a larger read-ahead should still be hit.
 mkfix big_body <<EOF
 diff --git a/$skill b/$skill
 index 1111111..2222222 100644
@@ -362,7 +364,7 @@ for s in "$BASE:old" "$HEAD:new"; do
     yes 'body line xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' | head -n 60000
     echo "${s#*:}"; } | put big_body "${s%%:*}" "$skill"
 done
-[ "$(wc -c <"$fix/big_body/files/$BASE/$skill")" -gt 2000000 ] || echo "FAIL: big_body fixture is too small"
+[ "$(wc -c <"$fix/big_body/files/$BASE/$skill")" -gt 2000000 ] || { echo "FAIL: big_body fixture is too small"; fail=1; }
 
 mkfix deleted_skill <<EOF
 diff --git a/$skill b/$skill
@@ -630,8 +632,7 @@ mutant nocompare_reason check_head_404 \
   's/^    reasons+=("\$new: frontmatter could not be compared/    true || reasons+=("$new: frontmatter could not be compared/'
 mutant narrow_settings check_settings_names \
   's/^is_settings() { .*/is_settings() { [[ "${1##*\/}" =~ ^settings\\.json$ ]]; }/'
-# The old shape, a pipe into awk, is hit by SIGPIPE once the body is larger than the pipe buffer
-# plus awk's read-ahead.
+# The old shape, a pipe into awk, is hit by SIGPIPE on big_body (see the fixture's comment).
 mutant pipe_into_awk check_big_body "s/frontmatter <<<\"\\\$c\"/printf '%s' \"\\\$c\" | frontmatter/"
 mutant nodeleted check_deleted_skill \
   's/^  if \[ "\$f_deleted" -eq 1 \] || \[ -z "\$new" \]; then/  if false; then/'
