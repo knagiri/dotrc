@@ -30,7 +30,10 @@ set -euo pipefail
 #                   codex-review applies (bin/lib/codex-review-findings.jq, with
 #                   those perspectives), and `usage` is null or an object whose
 #                   input_tokens / cached_input_tokens / output_tokens, where
-#                   present, are non-negative integers. The perspectives whose
+#                   present, are non-negative integers, `variant` is "baseline"
+#                   or "scoped", and `trace` is null or an object with exactly
+#                   turns and commands (non-negative integers) and files_read
+#                   (null or an array of at most 200 strings). The perspectives whose
 #                   codex review completed are then exactly `perspectives`;
 #                   otherwise there are none. Either file may be missing.
 #
@@ -58,7 +61,12 @@ set -euo pipefail
 #   adopted_by_perspective: {<perspective>: {same}}, not_adopted_by_perspective: {same},
 #   toolkit_only_items: [{summary, severity, specialist_severity}],
 #   codex_only_items: [same], codex_usage: {input_tokens, cached_input_tokens,
-#   output_tokens}}
+#   output_tokens}, codex_variant: "baseline" | "scoped" | null,
+#   codex_trace: {turns, commands, files_read} | null}
+# codex_variant: the prompt variant codex-review used: `variant` of the counted
+# codex.json, else the last `codex-review: variant: <variant>` line of
+# codex.stderr (so a failed run still counts under its variant), else null.
+# codex_trace: `trace` of the counted codex.json, else null.
 # codex_failed: in <toolkit-ok> but not completed on the codex side;
 # toolkit_failed: completed on the codex side but not in <toolkit-ok>. A
 # perspective that failed on both sides is in neither list.
@@ -97,8 +105,12 @@ set -euo pipefail
 # --summary prints the totals over every record (records: line count, prs:
 # distinct (repo, PR) pairs, adopted / not_adopted per bucket and per
 # perspective, toolkit-only and codex-only adopted items per severity, codex
-# failures per kind, codex usage). Records written before a field existed
-# count as having none of it.
+# failures per kind, codex usage) and by_variant: {<variant>: {records,
+# adopted, not_adopted, codex_usage, failures_by_kind}}, the same totals per
+# codex_variant. A record without the codex_variant key was written before the
+# variants existed, when every run used today's baseline prompt, so it counts
+# as "baseline"; one whose codex_variant is null counts as "unknown". Records
+# written before another field existed count as having none of it.
 #
 # Exit codes: 0 ok / 1 bad arguments or input / 2 gh failed (nothing appended) /
 # 3 unexpected failure (jq missing, bin/lib/codex-review-findings.jq missing or
@@ -136,7 +148,14 @@ if [ "${1:-}" = --summary ]; then
      codex_only_by_severity: by_severity("codex_only_items"),
      codex_failures_by_kind: ([.[] | .codex_failure | select(type == "object") | .kind | tostring]
        | group_by(.) | map({key: .[0], value: length}) | from_entries),
-     codex_usage: total("codex_usage")}'; }; then
+     codex_usage: total("codex_usage"),
+     by_variant: (group_by(if has("codex_variant") then (.codex_variant // "unknown") else "baseline" end)
+       | map({key: (.[0] | if has("codex_variant") then (.codex_variant // "unknown") else "baseline" end),
+              value: {records: length, adopted: total("adopted"), not_adopted: total("not_adopted"),
+                codex_usage: total("codex_usage"),
+                failures_by_kind: ([.[] | .codex_failure | select(type == "object") | .kind | tostring]
+                  | group_by(.) | map({key: .[0], value: length}) | from_entries)}})
+       | from_entries)}'; }; then
     echo "codex-review-tally: cannot summarise $log (a line is not a valid record)" >&2; exit 3
   fi
   exit 0
@@ -196,13 +215,19 @@ codex_reason() {
         .value | type == "number" and (isinfinite or isnan | not) and . >= 0 and . == floor));
     def perspectives_ok: type == "array" and length > 0 and all(.[]; type == "string" and IN($known[]))
       and (unique | length) == length;
+    def count_ok: type == "number" and (isinfinite or isnan | not) and . >= 0 and . == floor;
+    def trace_ok: type == "null" or (type == "object" and keys == ["commands", "files_read", "turns"]
+      and (.turns | count_ok) and (.commands | count_ok)
+      and (.files_read | type == "null" or (type == "array" and length <= 200 and all(.[]; type == "string"))));
     if length == 0 then "empty"
     elif length != 1 then "multiple_values"
     else .[0]
       | if type != "object" then "not_object"
         elif .pr != $pr then "pr_mismatch"
         elif .head_sha != $sha then "head_sha_mismatch"
-        elif keys != ["findings", "head_sha", "perspectives", "pr", "usage"]
+        elif keys != ["findings", "head_sha", "perspectives", "pr", "trace", "usage", "variant"]
+          or (.variant | IN("baseline", "scoped") | not)
+          or (.trace | trace_ok | not)
           or (.perspectives | perspectives_ok | not)
           or (.perspectives as $ps | .findings | valid_findings($ps) | not)
           or (.usage | usage_ok | not) then "schema_mismatch"
@@ -244,6 +269,8 @@ if [ "$reason" = ok ]; then
       input_tokens: (.input_tokens // 0), cached_input_tokens: (.cached_input_tokens // 0),
       output_tokens: (.output_tokens // 0)}' "$cfile")"
   excluded=null; failure=null
+  variant_json="$(jq -c '.variant' "$cfile")"
+  trace_json="$(jq -c '.trace' "$cfile")"
 else
   echo "codex-review-tally: codex output excluded: $reason" >&2
   codex_json='[]'
@@ -254,6 +281,10 @@ else
   force=0
   case "$reason" in missing|empty) force=1 ;; esac
   failure="$(codex_failure_json "$codex_dir/codex.stderr" "$force")"
+  trace_json=null
+  # The variant a failed run used, from its stderr (null when it says none).
+  variant_json="$( { grep -E '^codex-review: variant: (baseline|scoped)$' "$codex_dir/codex.stderr" 2>/dev/null || true; } \
+    | tail -n 1 | jq -R -s -c '(capture("variant: (?<v>[a-z]+)") | .v) // null')"
   if [ "$failure" != null ]; then
     echo "codex-review-tally: codex failure: $(jq -r '"\(.kind): \(.excerpt)"' <<<"$failure")" >&2
   fi
@@ -264,7 +295,7 @@ record="$(jq -c \
   --argjson toolkit "$(printf '%s\n' "${toolkit[@]}" | jq -R 'select(length > 0)' | jq -s .)" \
   --argjson codex "$codex_json" \
   --argjson usage "$usage_json" --argjson excluded "$excluded" --argjson failure "$failure" \
-  --argjson known "$known_json" '
+  --argjson known "$known_json" --argjson variant "$variant_json" --argjson trace "$trace_json" '
   def tokens: (.source // "") | split("[,/]"; null) | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0));
   def named($prefix): tokens | map(select(startswith($prefix)) | ltrimstr($prefix) | gsub("^\\s+|\\s+$"; ""));
   def origins($prefix): named($prefix) | map(select(IN($known[])));
@@ -303,7 +334,9 @@ record="$(jq -c \
      not_adopted_by_perspective: ($rest | by_perspective($pairs)),
      toolkit_only_items: ($adopted | items($pairs; "toolkit_only")),
      codex_only_items: ($adopted | items($pairs; "codex_only")),
-     codex_usage: $usage}' "$verdict")" \
+     codex_usage: $usage,
+     codex_variant: $variant,
+     codex_trace: $trace}' "$verdict")" \
   || { echo "codex-review-tally: could not build the record (is the verdict well-formed?)" >&2; exit 3; }
 
 [ -n "$record" ] || { echo "codex-review-tally: could not build the record" >&2; exit 3; }

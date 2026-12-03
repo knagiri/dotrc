@@ -45,6 +45,8 @@ set -euo pipefail
 # Prompt variant: the prompt comes in two versions, chosen by the parity of the
 # PR number (even: scoped, odd: baseline), so re-running a PR gets the same one
 # and nothing outside this script picks or overrides it.
+# Once the PR number is valid, the line `codex-review: variant: <variant>` goes
+# to stderr, before any check that can fail, success or not.
 #   baseline  tells codex to read the repository's CLAUDE.md files and
 #             .claude/rules/, and the global ~/.claude/CLAUDE.md and rules.
 #   scoped    tells codex not to go looking for convention files, and attaches
@@ -236,6 +238,12 @@ if [[ ! "$pr" =~ ^[0-9]+$ ]]; then
   fail 1 usage "PR number must be numeric (got: $pr)"
 fi
 pr=$((10#$pr))  # "042" is not valid JSON for --argjson below
+# The prompt variant, by the parity of the PR number (see "Prompt variant").
+# Said on stderr before anything can fail, so a failed run still tells which
+# variant it was.
+variant=baseline
+[ $((pr % 2)) -eq 0 ] && variant=scoped
+echo "codex-review: variant: $variant" >&2
 # Perspectives: "a,b,c" with no empty element, each supported, none repeated.
 # Names are [a-z-]+ so that a blank cannot make one element match two names below.
 [[ "$plist" =~ ^[a-z-]+(,[a-z-]+)*$ ]] \
@@ -402,9 +410,6 @@ if ! codex login status >/dev/null 2>&1; then
 fi
 [ -d "$root" ] || fail 1 usage "checkout root is not a directory: $root"
 
-# 3.5. The prompt variant, by the parity of the PR number (see "Prompt variant").
-variant=baseline
-[ $((pr % 2)) -eq 0 ] && variant=scoped
 
 # glob_to_ere <glob>: an anchored ERE with the meaning of a Claude Code `paths`
 # glob (see "Prompt variant").

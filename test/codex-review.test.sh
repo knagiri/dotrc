@@ -739,6 +739,10 @@ run_repo() {
   popd >/dev/null || exit 1
 }
 has() { grep -qF -- "$1" "$work/stdin"; }
+# A failed run still says its variant on stderr.
+GH_FAIL=1 run 43 code-reviewer
+[ "$rc" = 2 ] && grep -qxF 'codex-review: variant: baseline' "$work/stderr" && kind_is gh \
+  && ok "a failed run says its variant on stderr" || ng "variant line on failure"
 run_repo 43
 [ "$rc" = 0 ] && jq -e '.variant == "baseline"' "$out" >/dev/null \
   && has "Read the repository's CLAUDE.md files" && ! has ROOT_CLAUDE && ! has MATCH_DIR_BODY \
