@@ -686,10 +686,14 @@ evs="$(printf '%s\n' \
   '{"type":"item.completed","item":{"id":"i1","type":"command_execution","command":"sed -n 1,5p x","aggregated_output":"","exit_code":0,"status":"completed"}}' \
   '{"type":"item.completed","item":{"id":"i2","type":"agent_message","text":"done"}}' \
   '{"type":"item.completed","item":{"id":"i3","type":"reasoning","text":"r"}}' \
+  '{"type":"item.completed","item":"x"}' \
+  '{"type":"turn.completed","usage":{"input_tokens":5,"cached_input_tokens":0,"output_tokens":1}}' \
   'not json' \
   '{"type":"turn.completed","usage":{"input_tokens":1,"cached_input_tokens":0,"output_tokens":1}}')"
 CODEX_STUB_OUT="$good" CODEX_STUB_EVENTS="$evs" run 42 code-reviewer
-[ "$rc" = 0 ] && jq -e '.trace == {"turns": 1, "commands": 2, "files_read": null}' "$out" >/dev/null \
+# Two turns: counted as 2, and usage is the last turn's. An item that is not an
+# object is not a command.
+[ "$rc" = 0 ] && jq -e '.trace == {"turns": 2, "commands": 2, "files_read": null} and .usage.input_tokens == 1' "$out" >/dev/null \
   && ok "trace counts turns and completed command_execution items" || ng "trace counts"
 
 # Prompt variant by PR parity. A fixture checkout holds convention files with
@@ -758,7 +762,7 @@ done
 for m in OTHER_CLAUDE NOMATCH_STAR_BODY NOMATCH_DIR_BODY ALWAYS_BODY GLOBAL_ALWAYS_BODY FM_MARKER SECRET_OUTSIDE; do
   has "$m" && ng "scoped prompt holds $m" || ok "scoped prompt leaves out $m"
 done
-# Root CLAUDE.md comes before the subdirectory one, and all of it sits inside one marker block.
+# Root CLAUDE.md comes before the subdirectory one, and the conventions (including a global rule) sit inside one marker block.
 cm="$(grep -o 'BEGIN-CONVENTIONS-[0-9a-f]*' "$work/stdin" | head -n 1)"
 if [ -n "$cm" ] && [ "$(grep -c "^END-${cm#BEGIN-}\$" "$work/stdin")" = 1 ] \
   && [ "$(grep -n -m1 -xF ROOT_CLAUDE "$work/stdin" | cut -d: -f1)" -lt "$(grep -n -m1 -xF SUB_CLAUDE "$work/stdin" | cut -d: -f1)" ] \
@@ -773,6 +777,113 @@ run_repo 42
   && grep -qF 'listed by path only: .claude/rules/zz-big.md' "$work/stderr" \
   && ok "a convention file past the cap is listed by path and named on stderr" || ng "size cap"
 rm -f "$repo/.claude/rules/zz-big.md"
+
+# run_in <dir> <pr> <diff-file>: run the wrapper in <dir> with that diff.
+run_in() {
+  pushd "$1" >/dev/null || exit 1
+  GH_DIFF_FILE="$3" CODEX_STUB_OUT="$good" run "$2" code-reviewer
+  popd >/dev/null || exit 1
+}
+# A file the PR adds (absent from the checkout), a mode-only change and a deletion:
+# the first two pull their path-scoped rule, the deletion does not.
+rule match-new 'paths:
+  - "newdir/**"' NEWDIR_BODY
+rule match-mode 'paths:
+  - "modeonly/x.sh"' MODEONLY_BODY
+rule match-deleted 'paths:
+  - "deleted/**"' DELETED_BODY
+printf '%s\n' 'diff --git a/newdir/added.sh b/newdir/added.sh' 'new file mode 100644' '--- /dev/null' '+++ b/newdir/added.sh' \
+  '@@ -0,0 +1 @@' '+echo' \
+  'diff --git a/modeonly/x.sh b/modeonly/x.sh' 'old mode 100644' 'new mode 100755' \
+  'diff --git a/deleted/y.sh b/deleted/y.sh' 'deleted file mode 100644' '--- a/deleted/y.sh' '+++ /dev/null' '@@ -1 +0,0 @@' '-echo' >"$work/diff-new"
+run_in "$repo" 42 "$work/diff-new"
+[ "$rc" = 0 ] && has NEWDIR_BODY && has MODEONLY_BODY && ! has DELETED_BODY \
+  && ok "a rule matches a file the PR adds and a mode-only change, not a deletion" || ng "changed files absent from the checkout"
+# Negative globs: `?` does not cross `/`, `.` is a literal dot.
+rule neg-question 'paths: "sub?a.sh"' NEG_QUESTION_BODY
+rule neg-dot 'paths: "sub/a.sh"' NEG_DOT_BODY
+run_in "$repo" 42 "$work/diff-sub"
+[ "$rc" = 0 ] && has MATCH_DIR_BODY && ! has NEG_QUESTION_BODY \
+  && ok "a ? glob does not match across /" || ng "? crosses /"
+printf '%s\n' 'diff --git a/sub/aXsh b/sub/aXsh' '--- a/sub/aXsh' '+++ b/sub/aXsh' '@@ -1 +1 @@' '-a' '+b' >"$work/diff-dot"
+run_in "$repo" 42 "$work/diff-dot"
+[ "$rc" = 0 ] && has MATCH_DIR_BODY && ! has NEG_DOT_BODY \
+  && ok "a . in a glob is not any character" || ng ". matches any character"
+# A block list with a blank line and a comment line between its items stays one list.
+rule blank-list 'paths:
+  - "nomatch/**"
+
+  # a comment
+  - "sub/**"' BLANKLIST_BODY
+run_in "$repo" 42 "$work/diff-sub"
+[ "$rc" = 0 ] && has BLANKLIST_BODY \
+  && ok "a glob after a blank line and a comment in a paths list still counts" || ng "paths list cut at a blank line"
+# A very large always-loaded rule: the heading is read without a pipe, so no SIGPIPE.
+{ printf '## Big heading\n'; yes xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx | head -n 30000; } >"$repo/.claude/rules/zz-huge.md"
+run_in "$repo" 42 "$work/diff-sub"
+[ "$rc" = 0 ] && has 'zz-huge.md -- Big heading' \
+  && ok "a huge always-loaded rule is listed with its heading" || ng "huge always rule"
+rm -f "$repo/.claude/rules/zz-huge.md"
+# An empty paths and an invalid glob: listed, named on stderr, never inlined.
+rule bad-glob 'paths: "sub/{a.sh"' "$(printf '## Bad heading\nBADGLOB_BODY')"
+rule empty-paths 'paths: []' "$(printf '## Empty heading\nEMPTYPATHS_BODY')"
+run_in "$repo" 42 "$work/diff-sub"
+[ "$rc" = 0 ] && has 'bad-glob.md -- Bad heading' && has 'empty-paths.md -- Empty heading' \
+  && ! has BADGLOB_BODY && ! has EMPTYPATHS_BODY \
+  && grep -qF 'invalid glob' "$work/stderr" && grep -qF 'empty-paths.md has a paths key with no usable glob' "$work/stderr" \
+  && ok "an invalid glob and an empty paths list the rule and say so on stderr" || ng "bad glob / empty paths"
+rm -f "$repo/.claude/rules/bad-glob.md" "$repo/.claude/rules/empty-paths.md"
+# A quoted path in the diff is skipped, and stderr says so.
+printf '%s\n' 'diff --git "a/sp\303\251.sh" "b/sp\303\251.sh"' '--- "a/sp\303\251.sh"' '+++ "b/sp\303\251.sh"' '@@ -1 +1 @@' '-a' '+b' >"$work/diff-quoted"
+run_in "$repo" 42 "$work/diff-quoted"
+[ "$rc" = 0 ] && grep -qF 'skipped quoted path' "$work/stderr" \
+  && ok "a quoted diff path is skipped with a stderr line" || ng "quoted path"
+# A real .claude/CLAUDE.md in the checkout root is attached.
+printf 'DOTCLAUDE_MARKER\n' >"$repo/.claude/CLAUDE.md"
+run_in "$repo" 42 "$work/diff-sub"
+[ "$rc" = 0 ] && has DOTCLAUDE_MARKER && ok ".claude/CLAUDE.md is attached" || ng ".claude/CLAUDE.md"
+rm -f "$repo/.claude/CLAUDE.md"
+# A rule that is a symlink out of its rules dir is not attached.
+printf 'LEAK_RULE_MARKER\n' >"$work/leak-outside.md"
+ln -s "$work/leak-outside.md" "$repo/.claude/rules/leak.md"
+run_in "$repo" 42 "$work/diff-sub"
+[ "$rc" = 0 ] && ! has LEAK_RULE_MARKER && ok "a rule symlinked out of the rules dir is not attached" || ng "rule symlink leak"
+rm -f "$repo/.claude/rules/leak.md"
+# .claude/rules itself a symlink out of the checkout: none of its rules is attached.
+repo2="$work/repo2"; mkdir -p "$repo2/.claude" "$work/extrules"
+git -C "$repo2" init -q
+printf -- '---\npaths:\n  - "**"\n---\nEXT_RULE_MARKER\n' >"$work/extrules/ext.md"
+ln -s "$work/extrules" "$repo2/.claude/rules"
+run_in "$repo2" 42 "$work/diff-sub"
+[ "$rc" = 0 ] && ! has EXT_RULE_MARKER && grep -qF 'resolves outside the checkout' "$work/stderr" \
+  && ok "a .claude/rules symlinked out of the checkout is skipped" || ng "rules dir symlink leak"
+# An unreadable rules dir fails the run instead of passing as a smaller scan.
+mkdir -p "$repo/.claude/rules/locked"; chmod 000 "$repo/.claude/rules/locked"
+if [ -r "$repo/.claude/rules/locked" ]; then
+  echo "skip: a chmod 000 dir is readable (running as root?); unreadable rules dir case not run"
+else
+  run_in "$repo" 42 "$work/diff-sub"
+  [ "$rc" = 6 ] && ! codex_ran && kind_is setup && ok "an unreadable rules dir stops the run (exit 6)" || ng "unreadable rules dir"
+fi
+chmod 755 "$repo/.claude/rules/locked"; rmdir "$repo/.claude/rules/locked"
 rm -rf "$HOME/.claude/rules"
+# A global rules dir that is a symlink as a whole still gets its matching rules attached.
+mkdir -p "$work/realglobal" "$HOME/.claude"
+printf -- '---\npaths:\n  - "**/sub/*.sh"\n---\nGSYM_BODY\n' >"$work/realglobal/gsym.md"
+ln -s "$work/realglobal" "$HOME/.claude/rules"
+run_in "$repo" 42 "$work/diff-sub"
+[ "$rc" = 0 ] && has GSYM_BODY && ok "a symlinked global rules dir is scanned" || ng "symlinked global rules dir"
+rm -f "$HOME/.claude/rules"
+# No convention file at all: stderr says what is missing and the prompt says none applies.
+repo3="$work/repo3"; mkdir -p "$repo3"; git -C "$repo3" init -q
+run_in "$repo3" 42 "$work/diff-sub"
+[ "$rc" = 0 ] && grep -qF 'no global rules dir' "$work/stderr" \
+  && grep -qF 'conventions: 0 inlined, 0 listed, 0 left out' "$work/stderr" && has 'No convention file applies' \
+  && ok "an empty convention set is reported on stderr and in the prompt" || ng "empty conventions"
+
+# trace is null when codex's events hold no turn.completed event.
+CODEX_STUB_OUT="$good" CODEX_STUB_EVENTS='{"type":"thread.started"}' run 42 code-reviewer
+[ "$rc" = 0 ] && jq -e '.trace == null' "$out" >/dev/null && grep -qF 'trace is null' "$work/stderr" \
+  && ok "trace is null when no turn.completed event was read" || ng "trace null without turns"
 
 exit "$fail"

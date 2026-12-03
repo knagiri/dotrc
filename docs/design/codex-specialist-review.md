@@ -68,10 +68,12 @@ Claude 側の Bash 呼び出し数本の削減だけなので採らない。
   `CLAUDE.local.md` と、`paths` が変更ファイルに一致する rule の本文を prompt に入れ、常時ロードの
   rule はパスと見出しの一覧だけにする。常時ロードの rule の大半は gh・issue・session の範囲のような
   agent の振る舞いの規約で、diff のレビュー基準ではないため。global の `~/.claude/CLAUDE.md` は
-  応答言語・簡潔さの指示なので入れない。codex の指示ファイルの仕組み（`AGENTS.md`）には頼らない。
-  CLAUDE.md も `.claude/rules/` も既定では読まれず、fallback に足しても 1 dir 1 ファイルなので
+  agent の振る舞いの指示であって diff のレビュー基準ではないので入れない。codex の指示ファイルの
+  仕組み（`AGENTS.md`）には頼らない。codex-cli 0.172.0 時点で CLAUDE.md も `.claude/rules/` も
+  既定では読まれず、fallback に足しても 1 dir 1 ファイルなので
   `CLAUDE.md` と `CLAUDE.local.md` を両方は読めないため。入れた規約は PR データと同じく乱数 marker で
-  囲み、合計 64 KiB を超えた分はパスだけにする。照合規則・上限・入れるファイルの条件は
+  囲み、上限 64 KiB は inline する本文の合計にかかる（パス・見出しの一覧は数えない）。超えた分は
+  パスだけにする。照合規則・上限・入れるファイルの条件は
   `bin/codex-review` のヘッダ「Prompt variant」が正典
 - **版は `codex-review` が決め、呼び出し側からは変えられない。** 同じ PR の再実行は同じ版になり、
   1 PR 1 回の消費も変わらない。環境変数等での上書きを持たないのは、grant の広さを変えず、
@@ -175,8 +177,8 @@ tally を撃ち、tally は出力が無くても record を書く。
 
 record には版（`codex_variant`）と、codex の `--json` events から数えた `codex_trace`（turn 数・
 実行したコマンド数）も残す。`--summary` の `by_variant` は records・採用 / 不採用の内訳・codex の
-消費・失敗の種別を版ごとに出す。版ができる前の行（`codex_variant` キーが無い行）は全部今の prompt
-だったので `baseline` に数え、版が分からなかった行（`null`）は `unknown` に数える。読んだファイルの
+消費・失敗の種別を版ごとに出す。版ができる前の行（`codex_variant` キーが無い行）は版が分かれる前の
+prompt（baseline 版と同じもの）だったので `baseline` に数え、版が分からなかった行（`null`）は `unknown` に数える。読んだファイルの
 一覧（`files_read`）は今は常に `null` である。codex の events にはファイル読み取り専用の item が無く、
 読み取りは他のコマンドと同じ `command_execution` になるので、コマンド文字列を推測で解析しない。
 

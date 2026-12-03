@@ -33,7 +33,8 @@ set -euo pipefail
 #                   present, are non-negative integers, `variant` is "baseline"
 #                   or "scoped", and `trace` is null or an object with exactly
 #                   turns and commands (non-negative integers) and files_read
-#                   (null or an array of at most 200 strings). The perspectives whose
+#                   (null or an array of at most 200 strings; the cap keeps one
+#                   ledger line small). The perspectives whose
 #                   codex review completed are then exactly `perspectives`;
 #                   otherwise there are none. Either file may be missing.
 #
@@ -108,7 +109,7 @@ set -euo pipefail
 # failures per kind, codex usage) and by_variant: {<variant>: {records,
 # adopted, not_adopted, codex_usage, failures_by_kind}}, the same totals per
 # codex_variant. A record without the codex_variant key was written before the
-# variants existed, when every run used today's baseline prompt, so it counts
+# variants existed, when every run used the same prompt as the baseline variant, so it counts
 # as "baseline"; one whose codex_variant is null counts as "unknown". Records
 # written before another field existed count as having none of it.
 #
@@ -216,6 +217,7 @@ codex_reason() {
     def perspectives_ok: type == "array" and length > 0 and all(.[]; type == "string" and IN($known[]))
       and (unique | length) == length;
     def count_ok: type == "number" and (isinfinite or isnan | not) and . >= 0 and . == floor;
+    # 200 bounds the size of one record line, nothing more.
     def trace_ok: type == "null" or (type == "object" and keys == ["commands", "files_read", "turns"]
       and (.turns | count_ok) and (.commands | count_ok)
       and (.files_read | type == "null" or (type == "array" and length <= 200 and all(.[]; type == "string"))));

@@ -262,6 +262,14 @@ run 42 "$verdict" code-reviewer "$fd2"
 last_rec
 check '.codex_excluded == "head_sha_mismatch" and .codex_failure == {"kind": "other", "excerpt": "boom"}' \
   && ok "an excluded output with a failure line on stderr records the failure" || ng "excluded with failure line: $rec"
+# An excluded codex.json (its variant is not trusted) takes the variant from stderr.
+fd3="$work/out-excluded-variant"; rm -rf "$fd3"; mkdir -p "$fd3"
+jq -c '.head_sha = "ffff"' <<<"{$hdr,\"findings\":[],\"usage\":null,$vt}" >"$fd3/codex.json"
+printf '%s\n' 'codex-review: variant: baseline' >"$fd3/codex.stderr"
+run 42 "$verdict" code-reviewer "$fd3"
+last_rec
+check '.codex_excluded == "head_sha_mismatch" and .codex_variant == "baseline" and .codex_trace == null' \
+  && ok "an excluded codex.json takes its variant from stderr" || ng "excluded variant from stderr: $rec"
 # A well-formed finding with line null and usage null is counted.
 okd="$work/ok-null"; mkdir -p "$okd"
 printf '%s\n' "{$hdr,\"findings\":[$(jq -c '.line = null' <<<"$fnd")],\"usage\":null,$vt}" >"$okd/codex.json"
@@ -391,7 +399,8 @@ run --summary
 [ "$rc" = 0 ] && jq -e '.records == 5 and .prs == 4' "$work/stdout" >/dev/null \
   && ok "--summary counts records and distinct PRs separately" || ng "--summary records vs prs"
 # A record whose codex_variant is null counts as unknown, not as baseline.
-run 46 "$verdict" code-reviewer "$work/fail-no variant line"
+ud46="$work/fail-unknown-variant"; mkdir -p "$ud46"; : >"$ud46/codex.json"; printf '%s\n' "$quota_err" >"$ud46/codex.stderr"
+run 46 "$verdict" code-reviewer "$ud46"
 run --summary
 [ "$rc" = 0 ] && jq -e '.by_variant.unknown.records == 1 and .by_variant.baseline.records == 2' "$work/stdout" >/dev/null \
   && ok "--summary counts a null codex_variant as unknown" || ng "--summary unknown: $(jq -c .by_variant "$work/stdout")"

@@ -25,7 +25,7 @@ cd dot/claude/rules && for f in *.md; do if head -5 "$f" | rg -q '^paths:'; then
 → always 12 本 計 53,399 bytes / scoped 6 本 計 55,606 bytes
 ```
 
-codex 自身の指示ファイルの仕組みでは代わりにならない。codex CLI 0.172.0 は project の指示ファイルを
+codex 自身の指示ファイルの仕組みでは代わりにならない。codex-cli 0.172.0 時点で、codex は project の指示ファイルを
 git root から cwd へ下りながら dir ごとに最大 1 ファイル（`AGENTS.override.md` → `AGENTS.md` →
 `project_doc_fallback_filenames`）読み、`CLAUDE.md` も `.claude/rules/` も既定では読まない。fallback に
 `CLAUDE.md` と `CLAUDE.local.md` を並べても、1 dir 1 ファイルなので両方は読まれない
