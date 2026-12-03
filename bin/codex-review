@@ -145,7 +145,12 @@ set -euo pipefail
 # checkout and the session leaves no rollout files behind; no caller flag
 # reaches codex. The read-only sandbox has no network, so the PR is fetched here
 # on the host and handed to codex as data: its title, base branch, head commit
-# and diff, never its body. codex's multi-agent mode is not
+# and diff, never its body. Web search is on by default and does not go through
+# the sandbox, so it is turned off with `-c web_search="disabled"` together with
+# `--disable apps --disable plugins`: with web_search alone, the same search
+# still runs as an MCP tool of the built-in apps server. A search query can carry
+# what codex has read out of the machine and bring outside text in as
+# instructions, which a read-only reviewer does not need. codex's multi-agent mode is not
 # requested (it is not disabled either): under --ephemeral its subagents fail to
 # start while the parent still exits 0 and summarises results that never existed.
 #
@@ -729,6 +734,7 @@ started=$SECONDS
 ( cd "$root" && timeout -k 30 "$timeout_s" codex exec \
     --sandbox read-only --ephemeral --json \
     -c 'model_reasoning_effort="high"' \
+    -c 'web_search="disabled"' --disable apps --disable plugins \
     --output-schema "$schema" -o "$out" - <"$tmp/prompt" >"$tmp/events" 2>"$tmp/codex.err" ) || rc=$?
 cat "$tmp/codex.err" >&2
 # timeout_note: the error message codex printed before the timeout, if any.

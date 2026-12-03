@@ -39,6 +39,11 @@ git root から cwd へ下りながら dir ごとに最大 1 ファイル（`AGE
 `codex-review-tally` は版と codex の events から数えた turn 数・コマンド数を record に残し、
 `--summary` で版ごとに集計する。どちらの版を残すかは件数がたまってから人間が決める。
 
+あわせて、read-only の reviewer なのに web 検索が開いていたので塞いだ。sandbox を read-only に
+しても codex の web 検索は既定で使え、検索設定を切っても組み込みの apps 経由の MCP ツールで同じ
+検索が通った。apps と plugins も切ると web 系のツールは消え、codex は sandbox 内の `curl` を試して
+名前解決に失敗した。検索のクエリは読んだ内容を外へ出す経路にも、外部の指示の入口にもなる。
+
 ## 反映先
 
 - `bin/codex-review`（ヘッダ「Prompt variant」）/ `bin/codex-review-tally`

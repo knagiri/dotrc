@@ -47,6 +47,11 @@ Claude 側の Bash 呼び出し数本の削減だけなので採らない。
   gh を叩けないため。gh の失敗は空の diff と取り違えないよう非 0 で止める。渡すのは title・base
   branch・head commit・diff だけで、PR 本文は渡さない。本文は第三者が書けるテキストで、レビューには
   要らず、仕込まれた指示に codex が従う入口を 1 つ減らせるため
+- **web 検索を塞ぐ。** codex の web 検索は既定で有効で、sandbox のネットワーク遮断を経ずに通る。
+  検索のクエリは codex が読んだ内容を外へ出す経路にも、外部のテキストを指示として持ち込む入口にも
+  なり、diff を読むレビューには要らない。`-c web_search="disabled"` だけでは組み込みの apps の MCP
+  ツール経由で同じ検索が通る（codex-cli 0.172.0 で観測）ので、`--disable apps --disable plugins` も
+  合わせて渡す
 - **取得中の push・retarget を検出する。** head commit と base branch を diff の取得の前後で読み、
   どちらかが食い違えば止める。食い違ったまま head commit を付けると、`codex-review-tally` が別の版
   同士を比べうるため。保証は「取得の前後で観測した値が同じ」までで、diff がその sha のものである

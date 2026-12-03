@@ -356,6 +356,13 @@ if grep -A1 -xF '[--sandbox]' "$work/args" | grep -qxF '[read-only]' \
   ok "codex runs with --sandbox read-only --ephemeral --output-schema -o"
 else ng "codex argv: $(tr '\n' ' ' <"$work/args")"; fi
 grep -qF 'multi_agent' "$work/args" && ng "multi-agent flag passed" || ok "no multi-agent flag"
+# Web search is off on every path: the setting, and the apps/plugins that offer
+# it again as an MCP tool.
+if grep -A1 -xF '[-c]' "$work/args" | grep -qxF '[web_search="disabled"]' \
+  && grep -A1 -xF '[--disable]' "$work/args" | grep -qxF '[apps]' \
+  && grep -A1 -xF '[--disable]' "$work/args" | grep -qxF '[plugins]'; then
+  ok "codex runs with web search, apps and plugins disabled"
+else ng "web search not disabled: $(tr '\n' ' ' <"$work/args")"; fi
 if grep -qF 'BODY_OF_1.0.10' "$work/stdin" && ! grep -qF 'BODY_OF_1.0.9' "$work/stdin" \
   && ! grep -qF 'FRONTMATTER_MARKER' "$work/stdin"; then
   ok "prompt carries the newest definition body without frontmatter"
