@@ -436,15 +436,14 @@ else ng "codex argv: $(tr '\n' ' ' <"$work/args")"; fi
 # The sandbox settings: each is the value right after a -c.
 sb_settings() { grep -A1 -xF '[-c]' "$1" | grep -E '^\[(default_permissions|permissions\.|shell_environment_policy)' | sort; }
 sb_exec="$(sb_settings "$work/args")"
-fs_line="$(grep -E '^\[permissions\.codex-review\.filesystem=' <<<"$sb_exec")"
+fs_line="$(grep -E '^\[permissions\.codex-review-dotrc-ro\.filesystem=' <<<"$sb_exec")"
 root_real="$(readlink -f "$(git rev-parse --show-toplevel)")"
 gdir_real="$(git rev-parse --path-format=absolute --git-common-dir)"
-if grep -qxF '[default_permissions="codex-review"]' <<<"$sb_exec" \
+if grep -qxF '[default_permissions="codex-review-dotrc-ro"]' <<<"$sb_exec" \
   && grep -qxF '[shell_environment_policy.inherit="core"]' <<<"$sb_exec" \
-  && grep -qxF '[shell_environment_policy.set={}]' <<<"$sb_exec" \
   && grep -qF "\"$gdir_real\"=\"read\"" <<<"$fs_line" \
   && grep -qF "\"$HOME/.claude/CLAUDE.md\"=\"read\"" <<<"$fs_line" \
-  && grep -qxF '[permissions.codex-review.network.enabled=false]' <<<"$sb_exec" \
+  && grep -qxF '[permissions.codex-review-dotrc-ro.network.enabled=false]' <<<"$sb_exec" \
   && grep -qF '":minimal"="read"' <<<"$fs_line" \
   && grep -qF "\"$root_real\"=\"read\"" <<<"$fs_line" \
   && grep -qF "\"$(readlink -f "$plugins")/1.0.10\"=\"read\"" <<<"$fs_line" \
@@ -461,6 +460,10 @@ if [ "$(grep -xE '\[(sandbox|exec)\]' "$work/args" | tr '\n' ' ')" = "[sandbox] 
   ok "the sandbox preflight runs before codex exec with the same settings, in the same cwd, on a canary"
 else ng "preflight argv: $(tr '\n' ' ' <"$work/sbargs")"; fi
 grep -qF 'multi_agent' "$work/args" && ng "multi-agent flag passed" || ok "no multi-agent flag"
+# The user's config.toml is not loaded by codex exec: a -c table is merged into
+# the user's table of the same name, so a key set there would survive.
+grep -qxF '[--ignore-user-config]' "$work/args" \
+  && ok "codex exec runs with --ignore-user-config" || ng "no --ignore-user-config: $(tr '\n' ' ' <"$work/args")"
 # Web search is off on every path: the setting, and the apps/plugins that offer
 # it again as an MCP tool.
 if grep -A1 -xF '[-c]' "$work/args" | grep -qxF '[web_search="disabled"]' \

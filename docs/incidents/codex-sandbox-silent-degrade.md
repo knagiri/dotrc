@@ -31,6 +31,22 @@ repo のファイルも規約も読めないまま diff だけを根拠に findi
   優先されるので渡さない
 - コマンドへ渡す環境変数を `shell_environment_policy.inherit="core"` で絞る
 
+## `-c` の上書きでは利用者の設定が残る
+
+最初は利用者の codex 設定の `set` 表が変数を足すのを `-c 'shell_environment_policy.set={}'` で
+塞ぐつもりだったが、効かなかった。`-c` は表を丸ごと置き換えるのではなく鍵ごとに merge するので、
+空の表を渡しても利用者の `config.toml` にある `set` の鍵はそのまま残る。同じ仕組みで、利用者の
+設定に同名の `[permissions.<profile>.filesystem]` があると、その path が `-c` で渡した profile に
+足されて読める範囲が広がる（いずれも scratch の `CODEX_HOME` に置いた設定で観測。codex-cli 0.172.0）。
+
+一般に、設定ファイルの上に CLI で値を重ねる仕組みでは、「上書き」が表単位の置換か鍵単位の merge かを
+確かめるまで、CLI 側の値で設定を固定できたとみなさない。merge なら、空や狭い値を渡しても元の鍵は
+消えず、エラーも出ない。
+
+直し方は、codex exec に `--ignore-user-config` を渡して利用者の `config.toml` を読ませないことにした。
+この flag を持たない `codex sandbox`（preflight）は利用者の設定と merge されうるので、profile 名を
+衝突しにくい固定の名前にした。
+
 ## 反映先
 
 - `bin/codex-review`（ヘッダ「Sandbox」）

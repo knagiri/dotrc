@@ -67,9 +67,14 @@ diff と変更ファイル一覧を書く）が toolkit 側へ渡す範囲が同
   だけで、書き込みは許さずネットワークも切る。`<config>` 全体を許さないのは `.credentials.json` 等が
   あるため。許す dir が home 自身かその祖先になる設定では起動しない。環境変数は
   `shell_environment_policy.inherit="core"` で HOME・PATH・LANG 等に絞り、session の token や
-  socket（`CLAUDE_CODE_*`・`TMUX`・`SSH_*` 等）をコマンドへ渡さない。`shell_environment_policy.set={}`
-  も固定し、利用者の codex 設定の `set` 表が変数を足せないようにする。許す範囲の正典は
+  socket（`CLAUDE_CODE_*`・`TMUX`・`SSH_*` 等）をコマンドへ渡さない。許す範囲の正典は
   `bin/codex-review` のヘッダ「Sandbox」
+- **利用者の codex 設定を exec に読ませない。** `-c` は表を置き換えず鍵ごとに merge するので、
+  利用者の `$CODEX_HOME/config.toml` に `shell_environment_policy.set` の変数や同名 profile の
+  `filesystem` の path があると、`-c` で上書きしても残る（codex-cli 0.172.0 で観測）。codex exec には
+  `--ignore-user-config` を渡し、設定はすべて `codex-review` が渡す flag から決める（認証は引き続き
+  `CODEX_HOME` を使う）。preflight の `codex sandbox` にはこの flag が無いので、profile 名を利用者の
+  設定と衝突しにくい固定の名前（`codex-review-dotrc-ro`）にする
 - **sandbox が張れないときは codex exec を撃たずに止まる。** bubblewrap が user namespace を作れない
   環境では、codex exec はコマンドを 1 つも実行できないまま exit 0 で終わり、diff だけを根拠にした
   findings を返す。これを完全なレビューとして扱わないよう、同じ設定の `codex sandbox` を先に撃ち、

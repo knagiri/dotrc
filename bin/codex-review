@@ -196,10 +196,17 @@ set -euo pipefail
 # A failure stopped by `set -e` prints no such line.
 #
 # Sandbox: codex exec runs under a permissions profile of its own, given with
-# -c (`default_permissions` and `[permissions.codex-review]`), instead of
-# `--sandbox read-only`: that flag selects the legacy sandbox mode, which takes
+# -c (`default_permissions` and `[permissions.codex-review-dotrc-ro]`), instead
+# of `--sandbox read-only`: that flag selects the legacy sandbox mode, which takes
 # precedence over a profile and lets commands read everything the user can
-# (observed with codex-cli 0.172.0). The profile grants read and nothing else:
+# (observed with codex-cli 0.172.0). codex exec gets `--ignore-user-config`, so
+# $CODEX_HOME/config.toml is not loaded and every setting comes from the flags
+# here: a -c table is merged key by key into the same table of the user's config
+# rather than replacing it, so a key the user set there (an env variable under
+# `shell_environment_policy.set`, a path under the profile's `filesystem`) would
+# otherwise survive the override. `codex sandbox` has no such flag, so the
+# profile's name is one a user's config is unlikely to hold. The profile grants
+# read and nothing else:
 #   - codex's `:minimal` set (/bin, /etc, /lib*, /sbin, /usr, /dev, /proc),
 #   - the dir two levels above the resolved codex binary (its release dir, which
 #     the sandbox re-executes codex from and which holds its bundled rg) if it
@@ -216,11 +223,9 @@ set -euo pipefail
 # <config>), /tmp and other users' dirs cannot be read; nothing can be written;
 # the profile's network is off. Commands get only codex's `core` environment
 # (`shell_environment_policy.inherit="core"`: HOME, LANG, LOGNAME, PATH, SHELL,
-# USER and the like, plus codex's own CODEX_* variables), and
-# `shell_environment_policy.set={}` is pinned so a `set` table in the user's
-# codex config cannot add variables; tokens and sockets in this script's
-# environment do not reach them. A PATH entry under the home is unreadable, so
-# commands resolve to the system ones (or the bundled rg).
+# USER and the like, plus codex's own CODEX_* variables); tokens and sockets in
+# this script's environment do not reach them. A PATH entry under the home is
+# unreadable, so commands resolve to the system ones (or the bundled rg).
 # Before codex exec, `codex sandbox` runs, under `timeout -k 10 60` in the
 # checkout with the same settings, a command that tries to read a scratch file
 # outside the profile: exit 0 is the sandbox up with the profile in effect; exit
@@ -653,14 +658,15 @@ fs_table="$(jq -n -r '$ARGS.positional | map(select(length > 0)) | unique
   | "{\":minimal\"=\"read\", " + (map(tojson + "=\"read\"") | join(", ")) + "}"' \
   --args "${readable[@]}")" \
   || fail 6 setup "cannot build the sandbox's filesystem table"
-# set={} keeps a `set` table in the user's codex config from adding variables to
-# the core-only environment.
+# The profile's name is fixed and unusual: the preflight's `codex sandbox` still
+# loads the user's config, and a profile of the same name there would be merged
+# into this one (see "Sandbox").
+profile=codex-review-dotrc-ro
 sandbox_cfg=(
-  -c 'default_permissions="codex-review"'
-  -c "permissions.codex-review.filesystem=$fs_table"
-  -c 'permissions.codex-review.network.enabled=false'
+  -c "default_permissions=\"$profile\""
+  -c "permissions.$profile.filesystem=$fs_table"
+  -c "permissions.$profile.network.enabled=false"
   -c 'shell_environment_policy.inherit="core"'
-  -c 'shell_environment_policy.set={}'
 )
 # Preflight: without it, a sandbox that cannot be set up leaves codex exec at
 # exit 0 with every command refused, and a review of the diff alone would pass
@@ -993,7 +999,7 @@ started=$SECONDS
 # codex's stderr goes to a file first (for the failure line) and is passed on
 # to ours right after the run.
 ( cd "$root" && timeout -k 30 "$timeout_s" codex exec \
-    --ephemeral --json "${sandbox_cfg[@]}" \
+    --ephemeral --ignore-user-config --json "${sandbox_cfg[@]}" \
     -c 'model_reasoning_effort="high"' \
     -c 'web_search="disabled"' --disable apps --disable plugins \
     --output-schema "$schema" -o "$out" - <"$tmp/prompt" >"$tmp/events" 2>"$tmp/codex.err" ) || rc=$?
