@@ -45,12 +45,15 @@ ng() { echo "FAIL: $1 (rc=$rc stdout=$(cat "$work/stdout" 2>/dev/null) stderr=$(
 
 sha=0123456789abcdef0123456789abcdef01234567
 # cx_out <dir> <pr> <sha> <perspectives "a,b"> <input> <cached> <output>: a
-# codex-review success output (no findings) as <dir>/codex.json.
+# codex-review success output (no findings) as <dir>/codex.json, with the
+# variant of the PR's parity and a trace of 1 turn and 3 commands.
 cx_out() {
   mkdir -p "$1"
   jq -cn --argjson pr "$2" --arg sha "$3" --arg ps "$4" --argjson i "$5" --argjson c "$6" --argjson o "$7" \
     '{pr: $pr, head_sha: $sha, perspectives: ($ps | split(",")), findings: [],
-      usage: {input_tokens: $i, cached_input_tokens: $c, output_tokens: $o}}' >"$1/codex.json"
+      usage: {input_tokens: $i, cached_input_tokens: $c, output_tokens: $o},
+      variant: (if $pr % 2 == 0 then "scoped" else "baseline" end),
+      trace: {turns: 1, commands: 3, files_read: null}}' >"$1/codex.json"
 }
 # codex ran code-reviewer and comment-analyzer; the toolkit side (below) completed
 # code-reviewer and pr-test-analyzer.
@@ -114,6 +117,8 @@ check '.adopted_by_perspective == {
     "comment-analyzer": {"toolkit_only": 0, "codex_only": 0, "both": 0, "unpaired": 1}}
   and .not_adopted_by_perspective == {"code-reviewer": {"toolkit_only": 0, "codex_only": 1, "both": 1, "unpaired": 0}}' \
   && ok "adopted and not-adopted items are counted per perspective" || ng "by perspective: $rec"
+check '.codex_variant == "scoped" and .codex_trace == {"turns": 1, "commands": 3, "files_read": null}' \
+  && ok "a counted output gives the record its variant and trace" || ng "variant / trace: $rec"
 
 # Argument and input errors.
 run 42 "$verdict" code-simplifier "$cdir"
@@ -166,6 +171,11 @@ grep -qF 'codex failure: no_stderr' "$work/stderr" && ok "the failure kind is al
 # The save is always `2>`, so an empty stderr file is the likelier case.
 fail_case "an empty stderr file" empty "" '.codex_failure == {"kind": "no_stderr", "excerpt": ""}'
 fail_case "a whitespace-only stderr file" none "$(printf ' \n\n')" '.codex_failure == {"kind": "no_stderr", "excerpt": ""}'
+# Informational stderr lines (variant, conventions) do not count as output.
+fail_case "only a variant line" none "$(printf '%s\n' 'codex-review: variant: scoped')" '.codex_failure == {"kind": "no_stderr", "excerpt": ""}'
+fail_case "variant line mixed with a codex error" empty \
+  "$(printf '%s\n' 'codex-review: variant: scoped' 'codex-review: conventions: 3 rules' 'jq: error: boom')" \
+  '.codex_failure == {"kind": "unclassified", "excerpt": "jq: error: boom"}'
 # The excerpt of a failure line is cut at 400 characters, keeping the start.
 fail_case "a long failure line keeps its head" empty "$(printf 'codex-review: failure: other: HEAD%0500d\n' 0)" \
   '.codex_failure.kind == "other" and (.codex_failure.excerpt | length) == 400 and (.codex_failure.excerpt | startswith("HEAD0"))'
@@ -180,6 +190,13 @@ else
     && ok "an unreadable codex.stderr is kind stderr_unreadable" || ng "unreadable stderr: $rec"
 fi
 chmod 644 "$ud/codex.stderr"
+# A failed run takes its variant from codex-review's stderr, the last such line;
+# without one (or with an unknown value) it is null. Its trace is null.
+fail_case "the variant from stderr" empty \
+  "$(printf '%s\n' 'codex-review: variant: baseline' 'codex-review: variant: scoped' "$quota_err")" \
+  '.codex_variant == "scoped" and .codex_trace == null and .codex_failure.kind == "quota"'
+fail_case "no variant line" empty "$quota_err" '.codex_variant == null and .codex_trace == null'
+fail_case "an unknown variant value" empty "$(printf '%s\n' 'codex-review: variant: other' "$quota_err")" '.codex_variant == null'
 # Every specialist finding is unpaired when codex failed.
 fail_case "findings are unpaired" none "$quota_err" '.adopted == {"toolkit_only": 0, "codex_only": 0, "both": 0, "unpaired": 6}'
 
@@ -198,41 +215,69 @@ out_case() {
     && grep -qF "codex output excluded: $2" "$work/stderr" \
     && ok "codex output with $1 is $2 (codex_failure: $want)" || ng "$1: $rec"
 }
+# vt: the variant and trace keys of a valid output, so that each case below
+# breaks only the part it names.
+vt='"variant":"scoped","trace":null'
 hdr='"pr":42,"head_sha":"'"$sha"'","perspectives":["code-reviewer"]'
 fnd='{"perspective":"code-reviewer","title":"t","detail":"d","severity_label":"L","file":"x","line":1,"confidence":0.5}'
-out_case "another PR" pr_mismatch "$(jq -c '.pr = 41' <<<"{$hdr,\"findings\":[],\"usage\":null}")"
-out_case "another head commit" head_sha_mismatch "$(jq -c '.head_sha = "ffff"' <<<"{$hdr,\"findings\":[],\"usage\":null}")"
-out_case "no pr" pr_mismatch "{\"head_sha\":\"$sha\",\"perspectives\":[\"code-reviewer\"],\"findings\":[],\"usage\":null}"
+out_case "another PR" pr_mismatch "$(jq -c '.pr = 41' <<<"{$hdr,\"findings\":[],\"usage\":null,$vt}")"
+out_case "another head commit" head_sha_mismatch "$(jq -c '.head_sha = "ffff"' <<<"{$hdr,\"findings\":[],\"usage\":null,$vt}")"
+out_case "no pr" pr_mismatch "{\"head_sha\":\"$sha\",\"perspectives\":[\"code-reviewer\"],\"findings\":[],\"usage\":null,$vt}"
 out_case "non-JSON content" invalid_json 'not json at all'
 out_case "only whitespace" empty ' '
 out_case "a non-object value" not_object '[]'
-out_case "two JSON values" multiple_values "{\"x\":1}{$hdr,\"findings\":[],\"usage\":null}"
-out_case "two valid objects" multiple_values "{$hdr,\"findings\":[],\"usage\":null}{$hdr,\"findings\":[],\"usage\":null}"
-out_case "the per-perspective format" schema_mismatch "{\"perspective\":\"code-reviewer\",\"pr\":42,\"head_sha\":\"$sha\",\"findings\":[],\"usage\":null}"
-out_case "no perspectives" schema_mismatch "{\"pr\":42,\"head_sha\":\"$sha\",\"perspectives\":[],\"findings\":[],\"usage\":null}"
-out_case "an unknown perspective" schema_mismatch "{\"pr\":42,\"head_sha\":\"$sha\",\"perspectives\":[\"code-simplifier\"],\"findings\":[],\"usage\":null}"
-out_case "a repeated perspective" schema_mismatch "{\"pr\":42,\"head_sha\":\"$sha\",\"perspectives\":[\"code-reviewer\",\"code-reviewer\"],\"findings\":[],\"usage\":null}"
-out_case "a finding under an unlisted perspective" schema_mismatch "{$hdr,\"findings\":[$(jq -c '.perspective = "pr-test-analyzer"' <<<"$fnd")],\"usage\":null}"
-out_case "a finding without a perspective" schema_mismatch "{$hdr,\"findings\":[$(jq -c 'del(.perspective)' <<<"$fnd")],\"usage\":null}"
-out_case "non-array findings" schema_mismatch "{$hdr,\"findings\":\"x\",\"usage\":null}"
-out_case "a finding with an extra key" schema_mismatch "{$hdr,\"findings\":[$(jq -c '. + {extra: 1}' <<<"$fnd")],\"usage\":null}"
-out_case "a non-integer line" schema_mismatch "{$hdr,\"findings\":[$(jq -c '.line = 1.5' <<<"$fnd")],\"usage\":null}"
-out_case "an extra top-level key" schema_mismatch "{$hdr,\"findings\":[$fnd],\"usage\":null,\"extra\":1}"
-out_case "no usage key" schema_mismatch "{$hdr,\"findings\":[$fnd]}"
-out_case "a string usage" schema_mismatch "{$hdr,\"findings\":[$fnd],\"usage\":\"x\"}"
-out_case "a string token count in usage" schema_mismatch "{$hdr,\"findings\":[$fnd],\"usage\":{\"input_tokens\":\"10\"}}"
-out_case "a negative token count in usage" schema_mismatch "{$hdr,\"findings\":[$fnd],\"usage\":{\"output_tokens\":-1}}"
+out_case "two JSON values" multiple_values "{\"x\":1}{$hdr,\"findings\":[],\"usage\":null,$vt}"
+out_case "two valid objects" multiple_values "{$hdr,\"findings\":[],\"usage\":null,$vt}{$hdr,\"findings\":[],\"usage\":null,$vt}"
+out_case "the per-perspective format" schema_mismatch "{\"perspective\":\"code-reviewer\",\"pr\":42,\"head_sha\":\"$sha\",\"findings\":[],\"usage\":null,$vt}"
+out_case "no perspectives" schema_mismatch "{\"pr\":42,\"head_sha\":\"$sha\",\"perspectives\":[],\"findings\":[],\"usage\":null,$vt}"
+out_case "an unknown perspective" schema_mismatch "{\"pr\":42,\"head_sha\":\"$sha\",\"perspectives\":[\"code-simplifier\"],\"findings\":[],\"usage\":null,$vt}"
+out_case "a repeated perspective" schema_mismatch "{\"pr\":42,\"head_sha\":\"$sha\",\"perspectives\":[\"code-reviewer\",\"code-reviewer\"],\"findings\":[],\"usage\":null,$vt}"
+out_case "a finding under an unlisted perspective" schema_mismatch "{$hdr,\"findings\":[$(jq -c '.perspective = "pr-test-analyzer"' <<<"$fnd")],\"usage\":null,$vt}"
+out_case "a finding without a perspective" schema_mismatch "{$hdr,\"findings\":[$(jq -c 'del(.perspective)' <<<"$fnd")],\"usage\":null,$vt}"
+out_case "non-array findings" schema_mismatch "{$hdr,\"findings\":\"x\",\"usage\":null,$vt}"
+out_case "a finding with an extra key" schema_mismatch "{$hdr,\"findings\":[$(jq -c '. + {extra: 1}' <<<"$fnd")],\"usage\":null,$vt}"
+out_case "a non-integer line" schema_mismatch "{$hdr,\"findings\":[$(jq -c '.line = 1.5' <<<"$fnd")],\"usage\":null,$vt}"
+out_case "an extra top-level key" schema_mismatch "{$hdr,\"findings\":[$fnd],\"usage\":null,$vt,\"extra\":1}"
+out_case "no usage key" schema_mismatch "{$hdr,\"findings\":[$fnd],$vt}"
+out_case "a string usage" schema_mismatch "{$hdr,\"findings\":[$fnd],\"usage\":\"x\",$vt}"
+out_case "a string token count in usage" schema_mismatch "{$hdr,\"findings\":[$fnd],\"usage\":{\"input_tokens\":\"10\"},$vt}"
+out_case "a negative token count in usage" schema_mismatch "{$hdr,\"findings\":[$fnd],\"usage\":{\"output_tokens\":-1},$vt}"
+# variant and trace: present, a known variant, and a trace of the documented shape.
+vok="{$hdr,\"findings\":[],\"usage\":null"
+out_case "no variant key" schema_mismatch "$vok,\"trace\":null}"
+out_case "no trace key" schema_mismatch "$vok,\"variant\":\"scoped\"}"
+out_case "an unknown variant" schema_mismatch "$vok,\"variant\":\"wide\",\"trace\":null}"
+out_case "a trace with an extra key" schema_mismatch "$vok,\"variant\":\"scoped\",\"trace\":{\"turns\":1,\"commands\":0,\"files_read\":null,\"x\":1}}"
+out_case "a negative turn count" schema_mismatch "$vok,\"variant\":\"scoped\",\"trace\":{\"turns\":-1,\"commands\":0,\"files_read\":null}}"
+out_case "a fractional command count" schema_mismatch "$vok,\"variant\":\"scoped\",\"trace\":{\"turns\":1,\"commands\":0.5,\"files_read\":null}}"
+out_case "a string files_read" schema_mismatch "$vok,\"variant\":\"scoped\",\"trace\":{\"turns\":1,\"commands\":0,\"files_read\":\"x\"}}"
+out_case "files_read over 200 paths" schema_mismatch \
+  "$vok,\"variant\":\"scoped\",\"trace\":{\"turns\":1,\"commands\":0,\"files_read\":$(jq -cn '[range(201) | tostring]')}}"
+okt="$work/ok-trace"; mkdir -p "$okt"
+printf '%s\n' "$vok,\"variant\":\"baseline\",\"trace\":{\"turns\":2,\"commands\":0,\"files_read\":$(jq -cn '[range(200) | tostring]')}}" >"$okt/codex.json"
+run 42 "$verdict" code-reviewer "$okt"
+last_rec
+[ "$rc" = 0 ] && check '.codex_excluded == null and .codex_variant == "baseline" and .codex_trace.turns == 2 and (.codex_trace.files_read | length) == 200' \
+  && ok "a trace with 200 paths in files_read is counted" || ng "valid trace: $rec"
 # The same exclusion with a failure line on stderr is a codex failure.
 fd2="$work/out-with-failure"; rm -rf "$fd2"; mkdir -p "$fd2"
-jq -c '.head_sha = "ffff"' <<<"{$hdr,\"findings\":[],\"usage\":null}" >"$fd2/codex.json"
+jq -c '.head_sha = "ffff"' <<<"{$hdr,\"findings\":[],\"usage\":null,$vt}" >"$fd2/codex.json"
 printf '%s\n' 'codex-review: failure: other: boom' >"$fd2/codex.stderr"
 run 42 "$verdict" code-reviewer "$fd2"
 last_rec
 check '.codex_excluded == "head_sha_mismatch" and .codex_failure == {"kind": "other", "excerpt": "boom"}' \
   && ok "an excluded output with a failure line on stderr records the failure" || ng "excluded with failure line: $rec"
+# An excluded codex.json (its variant is not trusted) takes the variant from stderr.
+fd3="$work/out-excluded-variant"; rm -rf "$fd3"; mkdir -p "$fd3"
+jq -c '.head_sha = "ffff"' <<<"{$hdr,\"findings\":[],\"usage\":null,$vt}" >"$fd3/codex.json"
+printf '%s\n' 'codex-review: variant: baseline' >"$fd3/codex.stderr"
+run 42 "$verdict" code-reviewer "$fd3"
+last_rec
+check '.codex_excluded == "head_sha_mismatch" and .codex_variant == "baseline" and .codex_trace == null' \
+  && ok "an excluded codex.json takes its variant from stderr" || ng "excluded variant from stderr: $rec"
 # A well-formed finding with line null and usage null is counted.
 okd="$work/ok-null"; mkdir -p "$okd"
-printf '%s\n' "{$hdr,\"findings\":[$(jq -c '.line = null' <<<"$fnd")],\"usage\":null}" >"$okd/codex.json"
+printf '%s\n' "{$hdr,\"findings\":[$(jq -c '.line = null' <<<"$fnd")],\"usage\":null,$vt}" >"$okd/codex.json"
 run 42 "$verdict" code-reviewer "$okd"
 last_rec
 [ "$rc" = 0 ] && check '.pairs == ["code-reviewer"] and .codex_excluded == null' \
@@ -329,7 +374,7 @@ rm -rf "$XDG_STATE_HOME"
 cdir43="$work/codex43"; cx_out "$cdir43" 43 "$sha" code-reviewer,comment-analyzer 100 40 7
 run 42 "$verdict" code-reviewer,pr-test-analyzer "$cdir"
 run 43 "$verdict" code-reviewer,pr-test-analyzer "$cdir43"
-fdir="$work/fail-sum"; mkdir -p "$fdir"; printf '%s\n' "$quota_err" >"$fdir/codex.stderr"
+fdir="$work/fail-sum"; mkdir -p "$fdir"; printf '%s\n' 'codex-review: variant: scoped' "$quota_err" >"$fdir/codex.stderr"
 run 44 "$verdict" code-reviewer "$fdir"
 printf '%s\n' '{"repo":"example-org/example-repo","pr":45,"adopted":{"both":1},"codex_excluded":{"code-reviewer":"missing"}}' >>"$log"
 run --summary
@@ -342,11 +387,28 @@ if [ "$rc" = 0 ] && jq -e '.records == 4 and .prs == 4 and .adopted.both == 3 an
     and .codex_failures_by_kind == {"quota": 1}' "$work/stdout" >/dev/null; then
   ok "--summary totals the records, per perspective and per failure kind"
 else ng "--summary"; fi
+# by_variant: 42 (scoped, counted) and 44 (scoped from stderr, quota failure);
+# 43 (baseline) and the line without codex_variant, which counts as baseline.
+if [ "$rc" = 0 ] && jq -e '(.by_variant | keys) == ["baseline", "scoped"]
+    and .by_variant.scoped.records == 2 and .by_variant.baseline.records == 2
+    and .by_variant.scoped.failures_by_kind == {"quota": 1} and .by_variant.baseline.failures_by_kind == {}
+    and .by_variant.baseline.adopted.both == 2 and .by_variant.scoped.adopted.both == 1
+    and .by_variant.scoped.adopted.unpaired == 8 and .by_variant.scoped.not_adopted.codex_only == 1
+    and .by_variant.scoped.codex_usage.output_tokens == 7 and .by_variant.baseline.codex_usage.output_tokens == 7' \
+    "$work/stdout" >/dev/null; then
+  ok "--summary splits the totals by variant, old lines as baseline"
+else ng "--summary by_variant: $(jq -c .by_variant "$work/stdout")"; fi
 # Re-running a PR adds a record but not a PR.
 run 42 "$verdict" code-reviewer,pr-test-analyzer "$cdir"
 run --summary
 [ "$rc" = 0 ] && jq -e '.records == 5 and .prs == 4' "$work/stdout" >/dev/null \
   && ok "--summary counts records and distinct PRs separately" || ng "--summary records vs prs"
+# A record whose codex_variant is null counts as unknown, not as baseline.
+ud46="$work/fail-unknown-variant"; mkdir -p "$ud46"; : >"$ud46/codex.json"; printf '%s\n' "$quota_err" >"$ud46/codex.stderr"
+run 46 "$verdict" code-reviewer "$ud46"
+run --summary
+[ "$rc" = 0 ] && jq -e '.by_variant.unknown.records == 1 and .by_variant.baseline.records == 2' "$work/stdout" >/dev/null \
+  && ok "--summary counts a null codex_variant as unknown" || ng "--summary unknown: $(jq -c .by_variant "$work/stdout")"
 # A broken log line is a distinct failure, not a jq exit code.
 printf 'garbage\n' >>"$log"
 run --summary
