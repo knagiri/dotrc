@@ -152,10 +152,12 @@ set -euo pipefail
 #     has an entry but is not a readable regular file or does not yield exactly
 #     one usable user-scope install
 #   4 codex is not installed or not logged in
-#   5 codex failed: non-zero exit, timeout, empty or schema-violating output
-#     (including more than one JSON value)
+#   5 codex failed: the sandbox preflight failed (codex exec is then not run),
+#     non-zero exit, timeout, empty or schema-violating output (including more
+#     than one JSON value)
 #   6 jq is missing, bin/lib/codex-review-findings.jq does not compile, the
-#     narrowed output schema could not be built, the scratch dir (or the
+#     narrowed output schema could not be built, a readable root of the sandbox
+#     would be the home or one of its ancestors, the scratch dir (or the
 #     --new-dir dir) could not be created, or (scoped variant) a rules dir
 #     could not be scanned
 #   7 --since could not be used: the PR head, <sha> or origin/<base> is not in
@@ -172,8 +174,10 @@ set -euo pipefail
 # one line
 #   codex-review: failure: <kind>: <message>
 # where <kind> is usage (exit 1), gh (2), definition (3), not_installed or
-# auth (4), setup (6), since (7), or for exit 5 one of timeout, auth, model, quota,
-# schema or other. For exit 5 the kind comes first from what is structured:
+# auth (4), setup (6), since (7), or for exit 5 one of sandbox, timeout, auth,
+# model, quota, schema or other. sandbox is the preflight's failure (see
+# "Sandbox"); the last non-blank line of its output is appended after
+# " -- codex: ". For the rest of exit 5 the kind comes first from what is structured:
 # the timeout's exit status, and whether codex's --json events hold an error
 # or turn.failed event. Those events carry only a free-text message (observed
 # with codex-cli 0.172.0), so auth / model / quota are told apart by matching
@@ -188,10 +192,41 @@ set -euo pipefail
 # is flattened to one line, so the failure line is always one line.
 # A failure stopped by `set -e` prints no such line.
 #
-# Why it is safe to allowlist (`Bash(codex-review *)`): codex always runs with
-# `--sandbox read-only --ephemeral`, so the commands it runs cannot write to the
-# checkout and the session leaves no rollout files behind; no caller flag
-# reaches codex. The read-only sandbox has no network, so the PR is fetched here
+# Sandbox: codex exec runs under a permissions profile of its own, given with
+# -c (`default_permissions` and `[permissions.codex-review]`), instead of
+# `--sandbox read-only`: that flag selects the legacy sandbox mode, which takes
+# precedence over a profile and lets commands read everything the user can
+# (observed with codex-cli 0.172.0). The profile grants read and nothing else:
+#   - codex's `:minimal` set (/bin, /etc, /lib*, /sbin, /usr, /dev, /proc),
+#   - the dir two levels above the resolved codex binary (its release dir, which
+#     the sandbox re-executes codex from and which holds its bundled rg), or the
+#     binary's own dir if that one would be the home or above (the binary is
+#     `command -v codex` resolved with readlink -f; when that is a wrapper
+#     script rather than codex itself, the sandbox cannot start codex and the
+#     preflight below fails),
+#   - the checkout root and its git common dir (a linked worktree's objects),
+#   - <config>/CLAUDE.md, <config>/rules and the perspectives' plugin dir, each
+#     as given and as resolved.
+# Any of these that is the home dir or an ancestor of it stops the run (exit 6).
+# The rest of the home (~/.ssh, ~/.config, ~/.codex/auth.json, the rest of
+# <config>), /tmp and other users' dirs cannot be read; nothing can be written;
+# the profile's network is off. Commands get only codex's `core` environment
+# (`shell_environment_policy.inherit="core"`: HOME, LANG, LOGNAME, PATH, SHELL,
+# USER and the like, plus codex's own CODEX_* variables), so tokens and sockets
+# in this script's environment do not reach them. A PATH entry under the home
+# is unreadable, so commands resolve to the system ones (or the bundled rg).
+# Before codex exec, `codex sandbox` runs `true` in the checkout with the same
+# settings; a non-zero exit stops the run with kind sandbox (exit 5) and codex
+# exec is not started. Without that preflight a sandbox that cannot be set up
+# (bubblewrap refused a user namespace, for one) leaves codex exec at exit 0
+# with every command refused, and a review of the diff alone passes as a full
+# one. The preflight is the only check: codex's own message about such a
+# failure is free text, not a contract.
+#
+# Why it is safe to allowlist (`Bash(codex-review *)`): codex always runs under
+# that read-only profile with `--ephemeral`, so the commands it runs cannot write
+# to the checkout and the session leaves no rollout files behind; no caller flag
+# reaches codex. The sandbox has no network, so the PR is fetched here
 # on the host and handed to codex as data: its title, base branch, head commit
 # and diff, never its body. Web search is on by default and does not go through
 # the sandbox, so it is turned off with `-c web_search="disabled"` together with
@@ -212,7 +247,8 @@ set -euo pipefail
 # can be sent. A caller that controls the environment can ship such a file
 # through either. The scoped variant also sends local files: only convention
 # files under the checkout root and rules under <config>/rules/ (see "Prompt
-# variant"), so CLAUDE_CONFIG_DIR can also choose which rules go. The prohibitions
+# variant"), so CLAUDE_CONFIG_DIR can also choose which rules go. For the same
+# reason those two inputs choose dirs the sandbox may read (see "Sandbox"). The prohibitions
 # roots are not read from the environment, but that is not the same as being
 # unaffected by it (see CLAUDE_CONFIG_DIR below).
 #
@@ -568,6 +604,51 @@ if ! codex login status >/dev/null 2>&1; then
 fi
 [ -d "$root" ] || fail 1 usage "checkout root is not a directory: $root"
 
+# 3b. The sandbox codex's commands run in (see "Sandbox"). The same settings go
+# to the preflight and to codex exec, so the preflight tries the sandbox the
+# review will get.
+home_real="$(readlink -f "$HOME")"
+# exposes_home <dir>: true iff <dir> is $HOME or one of its ancestors (or /).
+exposes_home() { case "$home_real/" in "${1%/}"/*) return 0 ;; esac; return 1; }
+codex_real="$(readlink -f "$(command -v codex)")"
+codex_pkg="$(dirname "$(dirname "$codex_real")")"
+exposes_home "$codex_pkg" && codex_pkg="$(dirname "$codex_real")"
+readable=("$codex_pkg" "$root")
+# A linked worktree's objects and refs live in the main checkout's .git.
+if gdir="$(git -C "$root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; then
+  readable+=("$gdir")
+fi
+# The conventions the prompt points at, and the perspectives' definitions; each
+# by its own path and by where it resolves (these are often symlinks).
+for f in "$config_dir/CLAUDE.md" "$config_dir/rules" "$def_dir"; do
+  readable+=("$f")
+  f="$(readlink -f "$f" 2>/dev/null)" && [ -n "$f" ] && readable+=("$f")
+done
+for f in "${readable[@]}"; do
+  ! exposes_home "$f" \
+    || fail 6 setup "a readable root of the sandbox would make the whole home readable: $f"
+done
+# One TOML inline table; jq's JSON strings are valid TOML basic strings.
+fs_table="$(printf '%s\n' "${readable[@]}" | jq -R -s -r '
+  split("\n") | map(select(length > 0)) | unique
+  | "{\":minimal\"=\"read\", " + (map(tojson + "=\"read\"") | join(", ")) + "}"')" \
+  || fail 6 setup "cannot build the sandbox's filesystem table"
+sandbox_cfg=(
+  -c 'default_permissions="codex-review"'
+  -c "permissions.codex-review.filesystem=$fs_table"
+  -c 'permissions.codex-review.network.enabled=false'
+  -c 'shell_environment_policy.inherit="core"'
+)
+# Preflight: without it, a sandbox that cannot be set up leaves codex exec at
+# exit 0 with every command refused, and a review of the diff alone would pass
+# as a full one.
+pre_rc=0
+( cd "$root" && timeout -k 10 60 codex sandbox "${sandbox_cfg[@]}" -- true ) >"$tmp/preflight.out" 2>&1 || pre_rc=$?
+if [ "$pre_rc" != 0 ]; then
+  cat "$tmp/preflight.out" >&2
+  x="$(grep -v '^[[:space:]]*$' "$tmp/preflight.out" | tail -n 1 | tr '\n\r\t' '   ')" || x=""
+  fail 5 sandbox "the sandbox preflight (codex sandbox -- true) exited $pre_rc; codex exec was not run${x:+ -- codex: ${x:0:300}}"
+fi
 
 # glob_to_ere <glob>: an anchored ERE with the meaning of a Claude Code `paths`
 # glob (see "Prompt variant").
@@ -754,9 +835,9 @@ build_conventions() {
 if [ "$variant" = scoped ]; then build_conventions "$tmp/conv"; fi
 
 # 4. Build the prompt. The PR body is left out: anyone can write it, the review
-# does not need it, and codex can read host files even in its read-only sandbox,
-# so an instruction planted there could steer secrets into the model input or
-# the findings. Untrusted text that remains (the title and the diff) sits between
+# does not need it, and codex can still read the checkout and the conventions
+# in its sandbox (see "Sandbox"), so an instruction planted there could steer
+# what it reads into the model input or the findings. Untrusted text that remains (the title and the diff) sits between
 # markers with a random suffix, so the data cannot fake the end of its block.
 marker="DATA-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
 conv_marker="CONVENTIONS-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
@@ -881,7 +962,7 @@ started=$SECONDS
 # codex's stderr goes to a file first (for the failure line) and is passed on
 # to ours right after the run.
 ( cd "$root" && timeout -k 30 "$timeout_s" codex exec \
-    --sandbox read-only --ephemeral --json \
+    --ephemeral --json "${sandbox_cfg[@]}" \
     -c 'model_reasoning_effort="high"' \
     -c 'web_search="disabled"' --disable apps --disable plugins \
     --output-schema "$schema" -o "$out" - <"$tmp/prompt" >"$tmp/events" 2>"$tmp/codex.err" ) || rc=$?

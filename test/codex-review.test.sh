@@ -77,6 +77,15 @@ STUB
 cat >"$stub/codex" <<'STUB'
 #!/usr/bin/env bash
 if [ "$1 ${2:-}" = "login status" ]; then exit "${CODEX_STUB_LOGIN_RC:-0}"; fi
+# `sandbox` (the preflight) appends its argv to $CODEX_SANDBOX_ARGS and a
+# "[sandbox]" line to $CODEX_ARGS (so the order of the two calls shows), prints
+# CODEX_STUB_SANDBOX_ERR to stderr and exits CODEX_STUB_SANDBOX_RC.
+if [ "$1" = sandbox ]; then
+  printf '[%s]\n' "$@" >>"${CODEX_SANDBOX_ARGS:-/dev/null}"
+  echo '[sandbox]' >>"$CODEX_ARGS"
+  [ -n "${CODEX_STUB_SANDBOX_ERR:-}" ] && printf '%s\n' "$CODEX_STUB_SANDBOX_ERR" >&2
+  exit "${CODEX_STUB_SANDBOX_RC:-0}"
+fi
 [ "$1" = exec ] || { echo "unexpected codex call: $*" >&2; exit 99; }
 printf '[%s]\n' "$@" >>"$CODEX_ARGS"
 pwd >>"$CODEX_PWD"
@@ -117,9 +126,10 @@ good='{"findings":[{"perspective":"code-reviewer","title":"t1","detail":"d1","se
 
 # run <args...>: runs the wrapper with fresh logs; sets rc, out (stdout file).
 run() {
-  : >"$work/args"; : >"$work/pwd"; rm -f "$work/stdin" "$work/schema"
+  : >"$work/args"; : >"$work/pwd"; : >"$work/sbargs"; rm -f "$work/stdin" "$work/schema"
   out="$work/stdout"
   env CODEX_ARGS="$work/args" CODEX_STDIN="$work/stdin" CODEX_PWD="$work/pwd" CODEX_SCHEMA="$work/schema" \
+    CODEX_SANDBOX_ARGS="$work/sbargs" \
     CODEX_REVIEW_PLUGIN_ROOT="$plugins" PATH="$stub:$PATH" \
     timeout 60 "$bin" "$@" >"$out" 2>"$work/stderr"  # a regression that blocks (e.g. on a FIFO) fails instead of hanging
   rc=$?
@@ -348,18 +358,60 @@ CODEX_STUB_OUT="$good" CODEX_STUB_SLEEP=5 CODEX_REVIEW_TIMEOUT=1 CODEX_STUB_ERRO
   && ok "a timeout is kind timeout whatever the events say, and keeps codex's message" || ng "timeout kind"
 CODEX_STUB_LOGIN_RC=1 run 42 code-reviewer
 [ "$rc" = 4 ] && kind_is auth && ok "a failed login status is kind auth" || ng "login kind"
+# A sandbox that cannot be set up stops the run before codex exec: exec would
+# exit 0 with every command refused and pass a diff-only review as a full one.
+CODEX_STUB_OUT="$good" CODEX_STUB_SANDBOX_RC=1 \
+  CODEX_STUB_SANDBOX_ERR="$(printf '%s\n' 'bwrap: setting up uid map: Permission denied' '')" run 42 code-reviewer
+[ "$rc" = 5 ] && kind_is sandbox && [ ! -s "$out" ] && ! codex_ran && grep -qxF '[sandbox]' "$work/args" \
+  && tail -n 1 "$work/stderr" | grep -qF -- '-- codex: bwrap: setting up uid map: Permission denied' \
+  && ok "a failed sandbox preflight is kind sandbox, exit 5, and codex exec is not run" || ng "sandbox preflight failure"
+# A readable root that is the home (or above) would open all of it: here the
+# codex binary's dirs are the home, so the run stops before any codex call.
+HOME="$stub" CODEX_STUB_OUT="$good" run 42 code-reviewer
+[ "$rc" = 6 ] && kind_is setup && ! grep -qxF '[sandbox]' "$work/args" && ! codex_ran \
+  && ok "a codex binary dir at the home stops the run (exit 6)" || ng "home as codex dir"
+# ... and so does any other readable root at the home (here the plugin dir).
+HOME="$plugins/1.0.10" CODEX_STUB_OUT="$good" run 42 code-reviewer
+[ "$rc" = 6 ] && kind_is setup && ! grep -qxF '[sandbox]' "$work/args" && ! codex_ran \
+  && ok "a plugin dir at the home stops the run (exit 6)" || ng "home as plugin dir"
+# The release dir (two levels up) at the home falls back to the binary's own dir.
+HOME="$work" CODEX_STUB_OUT="$good" run 42 code-reviewer
+[ "$rc" = 0 ] && grep -qF "\"$(readlink -f "$stub")\"=\"read\"" "$work/args" \
+  && ! grep -qF "\"$(readlink -f "$work")\"=\"read\"" "$work/args" \
+  && ok "a codex release dir at the home falls back to the binary's dir" || ng "codex dir fallback"
 GH_FAIL=1 run 42 code-reviewer
 [ "$rc" = 2 ] && kind_is gh && ok "a gh failure is kind gh" || ng "gh kind"
 # A success prints no failure line.
 CODEX_STUB_OUT="$good" run 42 code-reviewer
 [ "$rc" = 0 ] && ! grep -qF 'failure:' "$work/stderr" && ok "a success prints no failure line" || ng "failure line on success"
-# --sandbox must be immediately followed by read-only, not merely both present.
-if grep -A1 -xF '[--sandbox]' "$work/args" | grep -qxF '[read-only]' \
+# No --sandbox flag: it would select the legacy mode, which overrides the profile.
+if ! grep -qxF '[--sandbox]' "$work/args" \
   && grep -qxF '[--ephemeral]' "$work/args" \
   && grep -qxF '[--output-schema]' "$work/args" \
   && grep -qxF '[-o]' "$work/args"; then
-  ok "codex runs with --sandbox read-only --ephemeral --output-schema -o"
+  ok "codex runs with --ephemeral --output-schema -o and without --sandbox"
 else ng "codex argv: $(tr '\n' ' ' <"$work/args")"; fi
+# The sandbox settings: each is the value right after a -c.
+sb_settings() { grep -A1 -xF '[-c]' "$1" | grep -E '^\[(default_permissions|permissions\.|shell_environment_policy)' | sort; }
+sb_exec="$(sb_settings "$work/args")"
+fs_line="$(grep -E '^\[permissions\.codex-review\.filesystem=' <<<"$sb_exec")"
+root_real="$(readlink -f "$(git rev-parse --show-toplevel)")"
+if grep -qxF '[default_permissions="codex-review"]' <<<"$sb_exec" \
+  && grep -qxF '[shell_environment_policy.inherit="core"]' <<<"$sb_exec" \
+  && grep -qxF '[permissions.codex-review.network.enabled=false]' <<<"$sb_exec" \
+  && grep -qF '":minimal"="read"' <<<"$fs_line" \
+  && grep -qF "\"$root_real\"=\"read\"" <<<"$fs_line" \
+  && grep -qF "\"$(readlink -f "$plugins")/1.0.10\"=\"read\"" <<<"$fs_line" \
+  && grep -qF "\"$HOME/.claude/rules\"=\"read\"" <<<"$fs_line" \
+  && ! grep -qE "\"($HOME|/)\"=" <<<"$fs_line" && ! grep -qF '"write"' <<<"$fs_line"; then
+  ok "codex exec gets the read-only profile, the core environment and no network"
+else ng "sandbox settings: $sb_exec"; fi
+# The preflight ran first, with the same settings, on `true`.
+if [ "$(grep -xE '\[(sandbox|exec)\]' "$work/args" | tr '\n' ' ')" = "[sandbox] [exec] " ] \
+  && [ "$(sb_settings "$work/sbargs")" = "$sb_exec" ] \
+  && [ "$(tail -n 2 "$work/sbargs" | tr '\n' ' ')" = "[--] [true] " ]; then
+  ok "the sandbox preflight runs before codex exec with the same settings"
+else ng "preflight argv: $(tr '\n' ' ' <"$work/sbargs")"; fi
 grep -qF 'multi_agent' "$work/args" && ng "multi-agent flag passed" || ok "no multi-agent flag"
 # Web search is off on every path: the setting, and the apps/plugins that offer
 # it again as an MCP tool.

@@ -161,6 +161,9 @@ quota_err="$(printf '%s\n' 'Reading additional input from stdin...' 'codex-revie
 fail_case "quota, no stdout file" none "$quota_err" \
   '.codex_excluded == "missing" and .codex_failure == {"kind": "quota", "excerpt": "codex exec exited 1 -- codex: out of credits"}'
 fail_case "quota, empty stdout file" empty "$quota_err" '.codex_excluded == "empty" and .codex_failure.kind == "quota"'
+fail_case "sandbox preflight" none \
+  "$(printf '%s\n' 'bwrap: setting up uid map: Permission denied' 'codex-review: failure: sandbox: the sandbox preflight (codex sandbox -- true) exited 1; codex exec was not run')" \
+  '.codex_failure.kind == "sandbox"'
 fail_case "two failure lines, the last wins" empty \
   "$(printf '%s\n' 'codex-review: failure: auth: first' 'noise' 'codex-review: failure: timeout: codex timed out after 900s')" \
   '.codex_failure == {"kind": "timeout", "excerpt": "codex timed out after 900s"}'
