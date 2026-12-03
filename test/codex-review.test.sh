@@ -77,6 +77,33 @@ STUB
 cat >"$stub/codex" <<'STUB'
 #!/usr/bin/env bash
 if [ "$1 ${2:-}" = "login status" ]; then exit "${CODEX_STUB_LOGIN_RC:-0}"; fi
+# `sandbox` (the preflight) appends its argv to $CODEX_SANDBOX_ARGS, its cwd to
+# $CODEX_SANDBOX_PWD and a "[sandbox]" line to $CODEX_ARGS (so the order of the
+# two calls shows), prints CODEX_STUB_SANDBOX_ERR to stderr and exits
+# CODEX_STUB_SANDBOX_RC. It also records its CODEX_HOME (and whether that is an
+# empty dir) in $CODEX_SANDBOX_HOME. It runs the command after `--` only with
+# CODEX_STUB_SANDBOX_EXEC=1: then every path argument that matches the
+# regex CODEX_STUB_SANDBOX_HIDE is replaced by that path under /nonexistent-hidden (a
+# profile that hides it), and the command's own exit status is the stub's.
+if [ "$1" = sandbox ]; then
+  printf '[%s]\n' "$@" >>"${CODEX_SANDBOX_ARGS:-/dev/null}"
+  pwd >>"${CODEX_SANDBOX_PWD:-/dev/null}"
+  echo '[sandbox]' >>"$CODEX_ARGS"
+  if [ -d "${CODEX_HOME:-}" ] && [ -z "$(ls -A "$CODEX_HOME")" ]; then e=empty; else e=other; fi
+  printf '%s %s\n' "${CODEX_HOME-unset}" "$e" >>"${CODEX_SANDBOX_HOME:-/dev/null}"
+  [ -n "${CODEX_STUB_SANDBOX_ERR:-}" ] && printf '%s\n' "$CODEX_STUB_SANDBOX_ERR" >&2
+  if [ "${CODEX_STUB_SANDBOX_EXEC:-0}" = 1 ]; then
+    while [ "$1" != -- ]; do shift; done
+    shift
+    cmd=()
+    for a in "$@"; do
+      if [ "${#cmd[@]}" -ge 4 ] && [ -n "${CODEX_STUB_SANDBOX_HIDE:-}" ] && [[ "$a" =~ $CODEX_STUB_SANDBOX_HIDE ]]; then a="/nonexistent-hidden$a"; fi
+      cmd+=("$a")
+    done
+    "${cmd[@]}"; exit $?
+  fi
+  exit "${CODEX_STUB_SANDBOX_RC:-0}"
+fi
 [ "$1" = exec ] || { echo "unexpected codex call: $*" >&2; exit 99; }
 printf '[%s]\n' "$@" >>"$CODEX_ARGS"
 pwd >>"$CODEX_PWD"
@@ -117,9 +144,10 @@ good='{"findings":[{"perspective":"code-reviewer","title":"t1","detail":"d1","se
 
 # run <args...>: runs the wrapper with fresh logs; sets rc, out (stdout file).
 run() {
-  : >"$work/args"; : >"$work/pwd"; rm -f "$work/stdin" "$work/schema"
+  : >"$work/args"; : >"$work/pwd"; : >"$work/sbargs"; : >"$work/sbpwd"; rm -f "$work/stdin" "$work/schema" "$work/sbhome"
   out="$work/stdout"
   env CODEX_ARGS="$work/args" CODEX_STDIN="$work/stdin" CODEX_PWD="$work/pwd" CODEX_SCHEMA="$work/schema" \
+    CODEX_SANDBOX_ARGS="$work/sbargs" CODEX_SANDBOX_PWD="$work/sbpwd" CODEX_SANDBOX_HOME="$work/sbhome" \
     CODEX_REVIEW_PLUGIN_ROOT="$plugins" PATH="$stub:$PATH" \
     timeout 60 "$bin" "$@" >"$out" 2>"$work/stderr"  # a regression that blocks (e.g. on a FIFO) fails instead of hanging
   rc=$?
@@ -348,19 +376,197 @@ CODEX_STUB_OUT="$good" CODEX_STUB_SLEEP=5 CODEX_REVIEW_TIMEOUT=1 CODEX_STUB_ERRO
   && ok "a timeout is kind timeout whatever the events say, and keeps codex's message" || ng "timeout kind"
 CODEX_STUB_LOGIN_RC=1 run 42 code-reviewer
 [ "$rc" = 4 ] && kind_is auth && ok "a failed login status is kind auth" || ng "login kind"
+# A sandbox that cannot be set up stops the run before codex exec: exec would
+# exit 0 with every command refused and pass a diff-only review as a full one.
+CODEX_STUB_OUT="$good" CODEX_STUB_SANDBOX_RC=1 \
+  CODEX_STUB_SANDBOX_ERR="$(printf '%s\n' 'bwrap: setting up uid map: Permission denied' '')" run 42 code-reviewer
+[ "$rc" = 5 ] && kind_is sandbox && [ ! -s "$out" ] && ! codex_ran && grep -qxF '[sandbox]' "$work/args" \
+  && tail -n 1 "$work/stderr" | grep -qF -- '-- codex: bwrap: setting up uid map: Permission denied' \
+  && ok "a failed sandbox preflight is kind sandbox, exit 5, and codex exec is not run" || ng "sandbox preflight failure"
+# A hung preflight (timeout's status 124) is kind sandbox too, and exec is not run.
+CODEX_STUB_OUT="$good" CODEX_STUB_SANDBOX_RC=124 run 42 code-reviewer
+[ "$rc" = 5 ] && kind_is sandbox && ! codex_ran && tail -n 1 "$work/stderr" | grep -qF 'timed out after 60s (exit 124' \
+  && ok "a preflight that exits 124 is kind sandbox and codex exec is not run" || ng "preflight 124"
+# No output from the preflight: the failure line has no " -- codex:" suffix.
+CODEX_STUB_OUT="$good" CODEX_STUB_SANDBOX_RC=1 run 42 code-reviewer
+[ "$rc" = 5 ] && kind_is sandbox && tail -n 1 "$work/stderr" | grep -q 'was not run$' \
+  && ! tail -n 1 "$work/stderr" | grep -qF -- ' -- codex:' \
+  && ok "an empty preflight output leaves no codex excerpt" || ng "empty preflight output"
+# A long last line is cut to 300 characters; the whole output goes to stderr first.
+CODEX_STUB_OUT="$good" CODEX_STUB_SANDBOX_RC=1 \
+  CODEX_STUB_SANDBOX_ERR="$(printf 'first-line\nsecond-line\n%0400d' 0)" run 42 code-reviewer
+last="$(tail -n 1 "$work/stderr")"; excerpt="${last##* -- codex: }"
+[ "$rc" = 5 ] && [ "${#excerpt}" = 300 ] && [[ "$excerpt" == 000* ]] \
+  && grep -qxF 'first-line' "$work/stderr" && grep -qxF 'second-line' "$work/stderr" \
+  && [ "$(grep -nxF 'second-line' "$work/stderr" | cut -d: -f1)" -lt "$(wc -l <"$work/stderr")" ] \
+  && ok "the preflight excerpt is cut to 300 characters and its whole output is forwarded to stderr" || ng "preflight excerpt: $last"
+# Exit 97 is the preflight command finding a file outside the profile readable.
+CODEX_STUB_OUT="$good" CODEX_STUB_SANDBOX_RC=97 run 42 code-reviewer
+[ "$rc" = 5 ] && kind_is sandbox && ! codex_ran && tail -n 1 "$work/stderr" | grep -qF 'profile is not in effect' \
+  && ok "a readable canary (preflight exit 97) is kind sandbox, with its own message" || ng "preflight canary"
+# `codex sandbox` has no --ignore-user-config: it runs with an empty scratch
+# CODEX_HOME, never the user's, so the user's config.toml is not merged in.
+mkdir -p "$work/userhome"; printf 'x\n' >"$work/userhome/config.toml"
+CODEX_HOME="$work/userhome" CODEX_STUB_OUT="$good" run 42 code-reviewer
+read -r sbh_path sbh_state <"$work/sbhome"
+[ "$rc" = 0 ] && [[ "$sbh_path" == /* ]] && [ "$sbh_path" != "$work/userhome" ] && [ "$sbh_state" = empty ] \
+  && ok "the preflight runs with an empty scratch CODEX_HOME, not the user's" || ng "preflight CODEX_HOME: $(cat "$work/sbhome")"
+# The preflight command really runs (the stub executes it after `--`): a
+# canary that is readable means the profile is not in effect ...
+CODEX_STUB_SANDBOX_EXEC=1 CODEX_STUB_OUT="$good" run 42 code-reviewer
+[ "$rc" = 5 ] && kind_is sandbox && ! codex_ran && tail -n 1 "$work/stderr" | grep -qF 'profile is not in effect' \
+  && ok "the preflight command exits 97 on a readable canary (kind sandbox, exec not run)" || ng "preflight command, canary readable"
+# ... a canary the profile hides and readable inputs let the run go on ...
+CODEX_STUB_SANDBOX_EXEC=1 CODEX_STUB_SANDBOX_HIDE='/canary$' CODEX_STUB_OUT="$good" run 42 code-reviewer
+[ "$rc" = 0 ] && codex_ran \
+  && ok "the preflight command passes when the canary is hidden and the inputs are readable" || ng "preflight command, canary hidden"
+# ... and an input the sandbox cannot read (here the plugin dir) stops the run.
+CODEX_STUB_SANDBOX_EXEC=1 CODEX_STUB_SANDBOX_HIDE='/canary$|/1\.0\.10$' CODEX_STUB_OUT="$good" run 42 code-reviewer
+[ "$rc" = 5 ] && kind_is sandbox && ! codex_ran && grep -qF "not readable in the sandbox: /nonexistent-hidden$(readlink -f "$plugins")/1.0.10" "$work/stderr" \
+  && tail -n 1 "$work/stderr" | grep -qF 'exited 98' \
+  && ok "an input the sandbox cannot read (preflight exit 98) is kind sandbox and names the path" || ng "preflight command, input hidden"
+# The scratch dir (the canary's place) inside a readable root would make the
+# canary readable under a working profile: refused before the preflight.
+TMPDIR="$plugins/1.0.10" CODEX_STUB_OUT="$good" run 42 code-reviewer
+[ "$rc" = 6 ] && kind_is setup && ! codex_ran && grep -qF 'is inside a readable root' "$work/stderr" \
+  && ok "a scratch dir inside a readable root stops the run (exit 6)" || ng "tmp inside readable root"
+# A readable root that is not absolute ("~" is the home to codex) stops the run.
+# shellcheck disable=SC2088 # the literal "~" is the point
+for cfgdir in '~' '~/.claude'; do
+  CLAUDE_CONFIG_DIR="$cfgdir" CODEX_STUB_OUT="$good" run 42 code-reviewer
+  [ "$rc" = 6 ] && kind_is setup && ! codex_ran && grep -qF 'is not an absolute path' "$work/stderr" \
+    && ok "CLAUDE_CONFIG_DIR '$cfgdir' (not absolute) stops the run (exit 6)" || ng "non-absolute config dir $cfgdir"
+done
+# A HOME that cannot be resolved is a setup failure with a failure line.
+HOME=/nonexistent-dir/a/b CODEX_STUB_OUT="$good" run 42 code-reviewer
+[ "$rc" = 6 ] && kind_is setup && grep -qF 'cannot resolve HOME' "$work/stderr" \
+  && ok "an unresolvable HOME is kind setup" || ng "unresolvable HOME"
+# A dir whose path only starts like the home's (/x/h vs /x/h2) is not the home or above.
+HOME="$plugins/1.0.10x" CODEX_STUB_OUT="$good" run 42 code-reviewer
+[ "$rc" = 0 ] && codex_ran \
+  && ok "a readable root sharing only a name prefix with the home is accepted" || ng "home prefix negative"
+# The preflight's failure lines: a timeout (124 / 137) says so, a plain failure names the codex dir.
+for trc in 124 137; do
+  CODEX_STUB_OUT="$good" CODEX_STUB_SANDBOX_RC=$trc run 42 code-reviewer
+  [ "$rc" = 5 ] && kind_is sandbox && ! codex_ran && tail -n 1 "$work/stderr" | grep -qF "timed out after 60s (exit $trc" \
+    && ok "a preflight that exits $trc says it timed out" || ng "preflight timeout message $trc"
+done
+CODEX_STUB_OUT="$good" CODEX_STUB_SANDBOX_RC=1 run 42 code-reviewer
+tail -n 1 "$work/stderr" | grep -qF "(codex dir $(readlink -f "$stub"))" \
+  && ok "a failed preflight names the codex dir" || ng "preflight names codex dir"
+# A carriage return in the preflight's last line does not reach the failure line.
+CODEX_STUB_OUT="$good" CODEX_STUB_SANDBOX_RC=1 CODEX_STUB_SANDBOX_ERR="$(printf 'abc\r')" run 42 code-reviewer
+[ "$rc" = 5 ] && kind_is sandbox && tail -n 1 "$work/stderr" | grep -qF -- '-- codex: abc' \
+  && ! tail -n 1 "$work/stderr" | grep -q $'\r' \
+  && ok "a carriage return in the preflight output stays out of the failure line" || ng "preflight CR"
+# The preflight runs under `timeout -k 10 60` (a recording stand-in for timeout, which still runs the command).
+tostub="$work/tostub"; mkdir -p "$tostub"
+cat >"$tostub/timeout" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$TIMEOUT_LOG"
+exec "$TIMEOUT_REAL" "$@"
+STUB
+chmod +x "$tostub/timeout"
+: >"$work/timeout.log"
+TIMEOUT_LOG="$work/timeout.log" TIMEOUT_REAL="$(command -v timeout)" PATH="$tostub:$PATH" CODEX_STUB_OUT="$good" run 42 code-reviewer
+[ "$rc" = 0 ] && grep -q '^-k 10 60 codex sandbox ' "$work/timeout.log" \
+  && ok "the preflight runs under timeout -k 10 60" || ng "preflight timeout: $(cat "$work/timeout.log")"
+# Outside a git checkout the git common dir is not added and the run goes on.
+mkdir -p "$work/nogit"
+pushd "$work/nogit" >/dev/null || exit 1
+CODEX_STUB_OUT="$good" run 42 code-reviewer
+popd >/dev/null || exit 1
+[ "$rc" = 0 ] && codex_ran && ! grep -qF '.git"' "$work/args" && grep -qF "\"$work/nogit\"=\"read\"" "$work/args" \
+  && ok "a cwd outside git runs without a git common dir" || ng "cwd outside git"
+# In a main checkout and in a linked worktree of it, the main .git is a readable
+# root as an absolute path (a relative one would be refused, or mean another dir).
+mainrepo="$work/mainrepo"; git init -q "$mainrepo" 2>/dev/null
+git -C "$mainrepo" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m init
+git -C "$mainrepo" worktree add -q -b linked-b "$work/linked" 2>/dev/null
+for wt in "$mainrepo" "$work/linked"; do
+  pushd "$wt" >/dev/null || exit 1
+  CODEX_STUB_OUT="$good" run 42 code-reviewer
+  popd >/dev/null || exit 1
+  [ "$rc" = 0 ] && grep -qF "\"$mainrepo/.git\"=\"read\"" "$work/args" \
+    && ok "the main .git is an absolute readable root from $(basename "$wt")" || ng "git common dir from $wt"
+done
+# A readable root that is the home (or above) would open all of it: here the
+# codex binary's dirs are the home, so the run stops before any codex call.
+HOME="$stub" CODEX_STUB_OUT="$good" run 42 code-reviewer
+[ "$rc" = 6 ] && kind_is setup && ! grep -qxF '[sandbox]' "$work/args" && ! codex_ran \
+  && ok "a codex binary dir at the home stops the run (exit 6)" || ng "home as codex dir"
+# ... and so does any other readable root at the home (here the plugin dir).
+HOME="$plugins/1.0.10" CODEX_STUB_OUT="$good" run 42 code-reviewer
+[ "$rc" = 6 ] && kind_is setup && ! grep -qxF '[sandbox]' "$work/args" && ! codex_ran \
+  && ok "a plugin dir at the home stops the run (exit 6)" || ng "home as plugin dir"
+# The two-levels-up dir is the release dir only with codex-package.json in it:
+# without the marker (the stub sits in $work/stub) the binary's own dir is used.
+CODEX_STUB_OUT="$good" run 42 code-reviewer
+[ "$rc" = 0 ] && grep -qF "\"$(readlink -f "$stub")\"=\"read\"" "$work/args" \
+  && ! grep -qF "\"$(readlink -f "$work")\"=\"read\"" "$work/args" \
+  && ok "a binary without a release-dir marker readable only as its own dir" || ng "no marker, binary dir"
+: >"$work/codex-package.json"
+CODEX_STUB_OUT="$good" run 42 code-reviewer
+[ "$rc" = 0 ] && grep -qF "\"$(readlink -f "$work")\"=\"read\"" "$work/args" \
+  && ok "with the marker the release dir two levels up is readable" || ng "marker, release dir"
+# The release dir (two levels up) at the home falls back to the binary's own dir.
+HOME="$work" CODEX_STUB_OUT="$good" run 42 code-reviewer
+[ "$rc" = 0 ] && grep -qF "\"$(readlink -f "$stub")\"=\"read\"" "$work/args" \
+  && ! grep -qF "\"$(readlink -f "$work")\"=\"read\"" "$work/args" \
+  && ok "a codex release dir at the home falls back to the binary's dir" || ng "codex dir fallback"
+rm -f "$work/codex-package.json"
+# HOME as a symlink to the plugin dir, the plugin dir given as the link (so only
+# its resolved form matches the resolved HOME): the run still stops.
+ln -s "$plugins/1.0.10" "$work/homelink"; mkdir -p "$work/cfg-hl/plugins"
+jq -n --arg p "$work/homelink" '{plugins: {"pr-review-toolkit@claude-plugins-official": [{scope: "user", installPath: $p}]}}' >"$work/cfg-hl/plugins/installed_plugins.json"
+HOME="$work/homelink" CLAUDE_CONFIG_DIR="$work/cfg-hl" CODEX_STUB_OUT="$good" run 42 code-reviewer
+[ "$rc" = 6 ] && kind_is setup && ! codex_ran \
+  && ok "a plugin dir that is a symlink to the home stops the run (exit 6)" || ng "symlinked home"
+rm -rf "$work/homelink" "$work/cfg-hl"
 GH_FAIL=1 run 42 code-reviewer
 [ "$rc" = 2 ] && kind_is gh && ok "a gh failure is kind gh" || ng "gh kind"
 # A success prints no failure line.
 CODEX_STUB_OUT="$good" run 42 code-reviewer
 [ "$rc" = 0 ] && ! grep -qF 'failure:' "$work/stderr" && ok "a success prints no failure line" || ng "failure line on success"
-# --sandbox must be immediately followed by read-only, not merely both present.
-if grep -A1 -xF '[--sandbox]' "$work/args" | grep -qxF '[read-only]' \
+# No --sandbox flag: it would select the legacy mode, which overrides the profile.
+if ! grep -qxF '[--sandbox]' "$work/args" \
   && grep -qxF '[--ephemeral]' "$work/args" \
   && grep -qxF '[--output-schema]' "$work/args" \
   && grep -qxF '[-o]' "$work/args"; then
-  ok "codex runs with --sandbox read-only --ephemeral --output-schema -o"
+  ok "codex runs with --ephemeral --output-schema -o and without --sandbox"
 else ng "codex argv: $(tr '\n' ' ' <"$work/args")"; fi
+# The sandbox settings: each is the value right after a -c.
+sb_settings() { grep -A1 -xF '[-c]' "$1" | grep -E '^\[(default_permissions|permissions\.|shell_environment_policy)' | sort; }
+sb_exec="$(sb_settings "$work/args")"
+fs_line="$(grep -E '^\[permissions\.codex-review-dotrc-ro\.filesystem=' <<<"$sb_exec")"
+root_real="$(readlink -f "$(git rev-parse --show-toplevel)")"
+gdir_real="$(git rev-parse --path-format=absolute --git-common-dir)"
+if grep -qxF '[default_permissions="codex-review-dotrc-ro"]' <<<"$sb_exec" \
+  && grep -qxF '[shell_environment_policy.inherit="core"]' <<<"$sb_exec" \
+  && grep -qF "\"$gdir_real\"=\"read\"" <<<"$fs_line" \
+  && grep -qF "\"$HOME/.claude/CLAUDE.md\"=\"read\"" <<<"$fs_line" \
+  && grep -qxF '[permissions.codex-review-dotrc-ro.network.enabled=false]' <<<"$sb_exec" \
+  && grep -qF '":minimal"="read"' <<<"$fs_line" \
+  && grep -qF "\"$root_real\"=\"read\"" <<<"$fs_line" \
+  && grep -qF "\"$(readlink -f "$plugins")/1.0.10\"=\"read\"" <<<"$fs_line" \
+  && grep -qF "\"$HOME/.claude/rules\"=\"read\"" <<<"$fs_line" \
+  && ! grep -qE "\"($HOME|/)\"=" <<<"$fs_line" && ! grep -qF '"write"' <<<"$fs_line"; then
+  ok "codex exec gets the read-only profile, the core environment and no network"
+else ng "sandbox settings: $sb_exec"; fi
+# The preflight ran first, with the same settings and cwd, on the canary command.
+if [ "$(grep -xE '\[(sandbox|exec)\]' "$work/args" | tr '\n' ' ')" = "[sandbox] [exec] " ] \
+  && [ "$(sb_settings "$work/sbargs")" = "$sb_exec" ] \
+  && [ "$(grep -A3 -xF '[--]' "$work/sbargs" | head -n 3 | tr '\n' ' ')" = "[--] [sh] [-c] " ] \
+  && [ "$(grep -A4 -xF '[--]' "$work/sbargs" | tail -n 1)" = "[sh]" ] \
+  && [[ "$(grep -A5 -xF '[--]' "$work/sbargs" | tail -n 1)" == "["*"/canary]" ]] \
+  && [ "$(cat "$work/sbpwd")" = "$(cat "$work/pwd")" ]; then
+  ok "the sandbox preflight runs before codex exec with the same settings, in the same cwd, on a canary"
+else ng "preflight argv: $(tr '\n' ' ' <"$work/sbargs")"; fi
 grep -qF 'multi_agent' "$work/args" && ng "multi-agent flag passed" || ok "no multi-agent flag"
+# The user's config.toml is not loaded by codex exec: a -c table is merged into
+# the user's table of the same name, so a key set there would survive.
+grep -qxF '[--ignore-user-config]' "$work/args" \
+  && ok "codex exec runs with --ignore-user-config" || ng "no --ignore-user-config: $(tr '\n' ' ' <"$work/args")"
 # Web search is off on every path: the setting, and the apps/plugins that offer
 # it again as an MCP tool.
 if grep -A1 -xF '[-c]' "$work/args" | grep -qxF '[web_search="disabled"]' \
@@ -578,6 +784,20 @@ env -u CODEX_REVIEW_PLUGIN_ROOT CLAUDE_CONFIG_DIR="$cfg" CODEX_ARGS="$work/args"
 rc=$?
 [ "$rc" = 0 ] && grep -qF 'BODY_OF_1.0.9' "$work/stdin" && ! grep -qF 'BODY_OF_HOME' "$work/stdin" \
   && ok "the default plugin cache is under CLAUDE_CONFIG_DIR, not ~/.claude" || ng "CLAUDE_CONFIG_DIR plugin cache"
+# The baseline prompt names the conventions under <config>, the dir the sandbox
+# lets codex read, not a hard-coded ~/.claude.
+CLAUDE_CONFIG_DIR="$cfg" CODEX_STUB_OUT="$good" run 43 code-reviewer
+# shellcheck disable=SC2088  # the literal ~/.claude must not appear (no expansion intended)
+[ "$rc" = 0 ] && grep -qF "$cfg/CLAUDE.md" "$work/stdin" && grep -qF "$cfg/rules/" "$work/stdin" \
+  && ! grep -qF '~/.claude' "$work/stdin" \
+  && ok "the baseline prompt points at CLAUDE_CONFIG_DIR's conventions" || ng "baseline prompt config dir"
+# A config dir name with a newline and a double quote is one key of the table,
+# not several (a split key could name a dir that was never checked).
+weird="$work/cfg"$'\n'"q\"x"
+CLAUDE_CONFIG_DIR="$weird" CODEX_STUB_OUT="$good" run 42 code-reviewer
+[ "$rc" = 0 ] && grep -qF "\"$work/cfg\\nq\\\"x/CLAUDE.md\"=\"read\"" "$work/args" \
+  && ! grep -qF ', "q' "$work/args" && ! grep -qF "\"$work/cfg\"=\"read\"" "$work/args" \
+  && ok "a newline and a quote in a readable path stay inside one escaped key" || ng "newline path: $(grep filesystem "$work/args")"
 # Do not leak the ~/.claude fixtures into later cases.
 rm -rf "$HOME/.claude/plugins" "$home_inst"
 
@@ -885,6 +1105,9 @@ printf -- '---\npaths:\n  - "**/sub/*.sh"\n---\nGSYM_BODY\n' >"$work/realglobal/
 ln -s "$work/realglobal" "$HOME/.claude/rules"
 run_in "$repo" 42 "$work/diff-sub"
 [ "$rc" = 0 ] && has GSYM_BODY && ok "a symlinked global rules dir is scanned" || ng "symlinked global rules dir"
+# ... and the sandbox may read the dir it resolves to, not only the link.
+grep -qF "\"$(readlink -f "$work/realglobal")\"=\"read\"" "$work/args" \
+  && ok "the resolved target of a symlinked rules dir is readable in the sandbox" || ng "resolved rules dir not readable"
 rm -f "$HOME/.claude/rules"
 # No convention file at all: stderr says what is missing and the prompt says none applies.
 repo3="$work/repo3"; mkdir -p "$repo3"; git -C "$repo3" init -q
