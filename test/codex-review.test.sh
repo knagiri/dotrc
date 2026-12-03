@@ -21,7 +21,9 @@ nocodex="$work/nocodex"; mkdir -p "$nocodex"
 # GH_FAIL=1 makes every call fail; GH_FAIL_DIFF=1 only `pr diff`; GH_VIEW_NOSHA=1
 # makes `pr view` print metadata without headRefOid; GH_DIFF_FILE=<file> makes
 # `pr diff` print that file; GH_VIEW_NULL=1 makes
-# `pr view` print `null`. The three modes below take a state file: `pr diff`
+# `pr view` print `null`; GH_HEAD_SHA=<sha> sets the headRefOid it reports (default
+# abc); GH_VIEW_MOVE_2ND=<file> reports "moved" from the second `pr view` on (for
+# a run that makes no `pr diff` call). The three modes below take a state file: `pr diff`
 # creates it, and every `pr view` after that sees the change, so only a view
 # that follows the diff is affected (a view moved before or after the diff
 # changes the outcome). GH_VIEW_MOVE=<file> reports headRefOid "moved",
@@ -38,11 +40,15 @@ if [ "$1 $2" = "pr diff" ]; then
     [ -n "$f" ] && : >"$f"
   done
 fi
-sha=abc; base=main
+sha="${GH_HEAD_SHA:-abc}"; base=main
 if [ "$1 $2" = "pr view" ]; then
   [ -n "${GH_VIEW_MOVE:-}" ] && [ -e "$GH_VIEW_MOVE" ] && sha=moved
   [ -n "${GH_BASE_MOVE:-}" ] && [ -e "$GH_BASE_MOVE" ] && base=other
   [ -n "${GH_VIEW_FAIL_AFTER:-}" ] && [ -e "$GH_VIEW_FAIL_AFTER" ] && { echo "HTTP 502" >&2; exit 1; }
+  # GH_VIEW_MOVE_2ND=<file>: the first `pr view` creates it, every later one reports "moved".
+  if [ -n "${GH_VIEW_MOVE_2ND:-}" ]; then
+    if [ -e "$GH_VIEW_MOVE_2ND" ]; then sha=moved; else : >"$GH_VIEW_MOVE_2ND"; fi
+  fi
 fi
 case "$1 $2" in
   "pr diff") if [ -n "${GH_DIFF_FILE:-}" ]; then cat "$GH_DIFF_FILE"
@@ -230,7 +236,7 @@ if [ "$rc" = 0 ] \
   && jq -e '.usage == {"input_tokens":10,"cached_input_tokens":4,"output_tokens":2}' "$out" >/dev/null; then
   ok "success prints perspectives, findings and usage"
 else ng "success output"; fi
-[ "$(jq -r 'keys | join(",")' "$out")" = "findings,head_sha,perspectives,pr,trace,usage,variant" ] \
+[ "$(jq -r 'keys | join(",")' "$out")" = "findings,head_sha,perspectives,pr,since,trace,usage,variant" ] \
   && ok "success output has exactly the documented keys" || ng "output keys"
 
 # Several perspectives go into one codex exec: one run, every definition under its
@@ -892,5 +898,94 @@ run_in "$repo3" 42 "$work/diff-sub"
 CODEX_STUB_OUT="$good" CODEX_STUB_EVENTS='{"type":"thread.started"}' run 42 code-reviewer
 [ "$rc" = 0 ] && jq -e '.trace == null' "$out" >/dev/null && grep -qF 'trace is null' "$work/stderr" \
   && ok "trace is null when no turn.completed event was read" || ng "trace null without turns"
+
+# --since: an incremental review. The checkout is a fixture repo: c1 holds
+# base/x.sh, c2 adds inc/y.sh, and a side commit branches off c1 (not an
+# ancestor of c2). Two rules are scoped to base/ and inc/, so the prompt shows
+# which diff the changed files were read from.
+srepo="$work/srepo"; mkdir -p "$srepo/base" "$srepo/.claude/rules" "$srepo/inc"
+git -C "$srepo" init -q -b main
+git_c() { git -C "$srepo" -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false "$@"; }
+printf -- '---\npaths:\n  - "inc/**"\n---\nINC_BODY\n' >"$srepo/.claude/rules/inc.md"
+printf -- '---\npaths:\n  - "base/**"\n---\nBASE_BODY\n' >"$srepo/.claude/rules/base.md"
+printf 'echo BASE_LINE\n' >"$srepo/base/x.sh"
+git_c add -A && git_c commit -q -m c1
+c1="$(git -C "$srepo" rev-parse HEAD)"
+printf 'echo INC_LINE\n' >"$srepo/inc/y.sh"
+git_c add -A && git_c commit -q -m c2
+c2="$(git -C "$srepo" rev-parse HEAD)"
+git_c switch -q -c side "$c1"
+printf 'echo SIDE\n' >"$srepo/side.sh"
+git_c add -A && git_c commit -q -m side
+side="$(git -C "$srepo" rev-parse HEAD)"
+git_c switch -q main
+# run_since <args...>: the wrapper in the fixture checkout, the PR head being c2.
+run_since() {
+  pushd "$srepo" >/dev/null || exit 1
+  GH_HEAD_SHA="$c2" CODEX_STUB_OUT="$good" run "$@"
+  popd >/dev/null || exit 1
+}
+run_since 42 code-reviewer --since "$c1"
+if [ "$rc" = 0 ] && jq -e --arg c1 "$c1" --arg c2 "$c2" '.since == $c1 and .head_sha == $c2 and .variant == "scoped"' "$out" >/dev/null \
+  && has INC_LINE && ! has BASE_LINE && has INC_BODY && ! has BASE_BODY \
+  && has "it holds only what changed after commit $c1" \
+  && grep -qxF "codex-review: since: $c1" "$work/stderr"; then
+  ok "--since reviews the local diff since that commit: its files pick the rules, since is in the output and on stderr"
+else ng "--since ancestor: $(cat "$work/stdin")"; fi
+run_since 43 code-reviewer --since "$c1"
+[ "$rc" = 0 ] && jq -e '.variant == "baseline" and .since != null' "$out" >/dev/null && has INC_LINE && ! has BASE_LINE \
+  && ok "--since also narrows the diff of the baseline variant" || ng "--since baseline"
+# Without --since the whole PR diff (from gh) is used and since is null.
+run_since 42 code-reviewer
+[ "$rc" = 0 ] && jq -e '.since == null' "$out" >/dev/null && grep -qxF 'codex-review: since: none' "$work/stderr" \
+  && ! has 'it holds only what changed' && ok "without --since the output has since null and stderr says none" || ng "no --since"
+# An abbreviated commit id is resolved to the full one in the output.
+run_since 42 code-reviewer --since "${c1:0:8}"
+[ "$rc" = 0 ] && jq -e --arg c1 "$c1" '.since == $c1' "$out" >/dev/null \
+  && ok "an abbreviated --since is output as the full commit id" || ng "abbreviated since"
+# The diff is local: gh pr diff failing does not matter, and a path-prefix config cannot hide the changed files.
+git -C "$srepo" config diff.noprefix true
+GH_FAIL_DIFF=1 run_since 42 code-reviewer --since "$c1"
+git -C "$srepo" config --unset diff.noprefix
+[ "$rc" = 0 ] && has INC_BODY && ok "--since does not call gh pr diff and ignores diff.noprefix" || ng "local diff"
+# Argument placement: before the positionals, and next to a prohibitions file.
+run_since --since "$c1" 42 code-reviewer
+[ "$rc" = 0 ] && jq -e '.since != null and .pr == 42' "$out" >/dev/null && ok "--since may come before the positionals" || ng "since first"
+run_since 42 code-reviewer "$work/prohib" --since "$c1"
+[ "$rc" = 0 ] && has PROHIBITION_MARKER && jq -e '.since != null' "$out" >/dev/null \
+  && ok "--since coexists with a prohibitions file" || ng "since with prohibitions"
+pushd "$srepo" >/dev/null || exit 1
+CODEX_STUB_OUT="$good" run --new-dir
+popd >/dev/null || exit 1
+[ "$rc" = 0 ] && [ -d "$(cat "$out")" ] && ok "--new-dir is unaffected" || ng "--new-dir"
+# since_fail <name> <exit> <kind> <args...>: a --since failure that never starts codex.
+since_fail() {
+  local name="$1" want_rc="$2" want_kind="$3"; shift 3
+  run_since "$@"
+  [ "$rc" = "$want_rc" ] && ! codex_ran && [ ! -s "$out" ] && kind_is "$want_kind" \
+    && ok "$name exits $want_rc ($want_kind) without running codex" || ng "$name"
+}
+since_fail "a --since that is not an ancestor of the head" 7 since 42 code-reviewer --since "$side"
+since_fail "a --since missing from the checkout" 7 since 42 code-reviewer --since dddddddddddddddddddddddddddddddddddddddd
+pushd "$srepo" >/dev/null || exit 1
+GH_HEAD_SHA=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee CODEX_STUB_OUT="$good" run 42 code-reviewer --since "$c1"
+popd >/dev/null || exit 1
+unset GH_HEAD_SHA
+[ "$rc" = 7 ] && ! codex_ran && kind_is since && grep -qF 'not in the local checkout' "$work/stderr" \
+  && ok "a PR head missing from the checkout exits 7 (since) without fetching or running codex" || ng "head not local"
+since_fail "--since equal to the head (empty diff)" 1 usage 42 code-reviewer --since "$c2"
+since_fail "a --since too short" 1 usage 42 code-reviewer --since abc12
+since_fail "a --since that is not hex" 1 usage 42 code-reviewer --since zzzzzzz
+since_fail "a --since that starts with a dash" 1 usage 42 code-reviewer --since -abcdef1
+since_fail "a --since that looks like an option" 1 usage 42 code-reviewer --since --output=x
+since_fail "a --since without a value" 1 usage 42 code-reviewer --since
+since_fail "--since given twice" 1 usage 42 code-reviewer --since "$c1" --since "$c1"
+# A head that moved during the fetch is still refused with --since.
+rm -f "$work/moved"
+pushd "$srepo" >/dev/null || exit 1
+GH_HEAD_SHA="$c2" GH_VIEW_MOVE_2ND="$work/moved" CODEX_STUB_OUT="$good" run 42 code-reviewer --since "$c1"
+popd >/dev/null || exit 1
+[ "$rc" = 2 ] && ! codex_ran && grep -qF 'PR head or base moved during fetch' "$work/stderr" \
+  && ok "the head check around the fetch still applies with --since" || ng "head moved with since"
 
 exit "$fail"

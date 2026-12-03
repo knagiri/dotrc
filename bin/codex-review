@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# codex-review <PR#> <perspective>[,<perspective>...] [<prohibitions-file>] --
+# codex-review <PR#> <perspective>[,<perspective>...] [<prohibitions-file>] [--since <sha>] --
 # run one codex review of a pull request covering every given specialist
 # perspective, and print its findings.
 # codex-review --new-dir -- create a fresh scratch dir and print its path.
@@ -41,6 +41,22 @@ set -euo pipefail
 # instead; so it is without CLAUDE_JOB_DIR. Nothing removes a dir under /tmp. A
 # job's tmp/ that resolves elsewhere under the roots (a symlink) is not removed
 # with the job either. Exit 6 if no dir could be made.
+#
+# --since <sha> (optional, once, anywhere among the arguments) limits the review
+# to what changed after <sha>. The diff is then `git diff <sha> <head>` made in
+# the checkout (with fixed a/ b/ prefixes) instead of `gh pr diff`, and the
+# prompt says it is the part of the PR after <sha>. <sha> is 7 to 40 hex digits
+# (anything else, including a value starting with "-", is bad arguments, exit
+# 1) and is resolved to a full commit id in the checkout. Nothing is fetched:
+# <sha> and the PR head must both be commits of the local checkout, and <sha>
+# must be an ancestor of the head (`git merge-base --is-ancestor`; the head
+# itself counts), else exit 7 and codex is not started. An empty diff (<sha> is
+# the head, or the commits in between cancel out) is bad arguments (exit 1): no
+# empty review is sent to codex. The head is still read before and after as
+# without --since. Once the PR number is valid, the line
+# `codex-review: since: <sha as given>|none` goes to stderr, next to the
+# variant line. Changed files for the scoped variant are read from this diff's
+# headers like from any other.
 #
 # Prompt variant: the prompt comes in two versions, chosen by the parity of the
 # PR number (even: scoped, odd: baseline), so re-running a PR gets the same one
@@ -85,8 +101,9 @@ set -euo pipefail
 #    "findings": [{"perspective", "title", "detail", "severity_label", "file", "line", "confidence"}],
 #    "usage": {"input_tokens", "cached_input_tokens", "output_tokens"} | null,
 #    "variant": "baseline" | "scoped",
-#    "trace": {"turns", "commands", "files_read"} | null}
-# pr and head_sha say which PR state was reviewed, so a stale output can be told
+#    "trace": {"turns", "commands", "files_read"} | null,
+#    "since": "<full commit id of --since>" | null}
+# since is null without --since (the whole PR was reviewed). pr and head_sha say which PR state was reviewed, so a stale output can be told
 # from a current one. perspectives is the requested list in the given order.
 # findings follow bin/lib/codex-review-schema.json, and each finding's
 # perspective is one of perspectives. usage is codex's token count from the last
@@ -114,17 +131,20 @@ set -euo pipefail
 #     narrowed output schema could not be built, the scratch dir (or the
 #     --new-dir dir) could not be created, or (scoped variant) a rules dir
 #     could not be scanned
+#   7 --since could not be used: the PR head or <sha> is not a commit of the
+#     local checkout (or <sha> is ambiguous), <sha> is not an ancestor of the
+#     head, or git diff failed
 # Any other unexpected failure of a helper command (cp, find, ...) stops the
 # script under `set -e` with that command's status; read stderr, not the code.
 # Every failure prints nothing on stdout, so a failed review can never be read
 # as "no findings". Nothing is retried: an auth or quota failure would only fail
 # again.
 #
-# Failure kind: every failure this script detects (exit 1-6) ends stderr with
+# Failure kind: every failure this script detects (exit 1-7) ends stderr with
 # one line
 #   codex-review: failure: <kind>: <message>
 # where <kind> is usage (exit 1), gh (2), definition (3), not_installed or
-# auth (4), setup (6), or for exit 5 one of timeout, auth, model, quota,
+# auth (4), setup (6), since (7), or for exit 5 one of timeout, auth, model, quota,
 # schema or other. For exit 5 the kind comes first from what is structured:
 # the timeout's exit status, and whether codex's --json events hold an error
 # or turn.failed event. Those events carry only a free-text message (observed
@@ -193,7 +213,7 @@ fail() {
   exit "$1"
 }
 usage() {
-  echo "usage: codex-review <PR-number> <perspective>[,<perspective>...] [<prohibitions-file>]" >&2
+  echo "usage: codex-review <PR-number> <perspective>[,<perspective>...] [<prohibitions-file>] [--since <sha>]" >&2
   echo "       codex-review --new-dir" >&2
   echo "  perspective: ${perspectives// / | }" >&2
   [ "${1:-1}" = 0 ] && exit 0
@@ -245,6 +265,20 @@ if [ "${1:-}" = --new-dir ]; then
   exit 0
 fi
 
+# --since <sha> may stand anywhere among the arguments; what is left are the
+# positionals. Its value is checked below, once the PR number is.
+since="" has_since=0
+posargs=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --since)
+      [ "$has_since" = 0 ] || fail 1 usage "--since given twice"
+      [ $# -ge 2 ] || fail 1 usage "--since needs a commit"
+      since="$2"; has_since=1; shift 2 ;;
+    *) posargs+=("$1"); shift ;;
+  esac
+done
+set -- "${posargs[@]+"${posargs[@]}"}"
 [ $# -eq 2 ] || [ $# -eq 3 ] || usage 1
 pr="$1"; plist="$2"; prohib="${3:-}"
 if [[ ! "$pr" =~ ^[0-9]+$ ]]; then
@@ -257,6 +291,15 @@ pr=$((10#$pr))  # "042" is not valid JSON for --argjson below
 variant=baseline
 [ $((pr % 2)) -eq 0 ] && variant=scoped
 echo "codex-review: variant: $variant" >&2
+# --since: a hex commit id of 7 to 40 digits, so a value that starts with "-"
+# can never reach git as an option. Said on stderr like the variant.
+if [ "$has_since" = 1 ]; then
+  [[ "$since" =~ ^[0-9a-fA-F]{7,40}$ ]] \
+    || fail 1 usage "--since must be a commit id of 7 to 40 hex digits (got: $since)"
+  echo "codex-review: since: $since" >&2
+else
+  echo "codex-review: since: none" >&2
+fi
 # Perspectives: "a,b,c" with no empty element, each supported, none repeated.
 # Names are [a-z-]+ so that a blank cannot make one element match two names below.
 [[ "$plist" =~ ^[a-z-]+(,[a-z-]+)*$ ]] \
@@ -341,7 +384,25 @@ view_meta() {
 view_meta "$tmp/meta" title,baseRefName,headRefOid \
   || fail 2 gh "gh pr view $pr failed"
 head_sha="$(jq -r .headRefOid "$tmp/meta")"
-if ! gh_mise pr diff "$pr" >"$tmp/diff"; then
+since_full=""
+if [ "$has_since" = 1 ]; then
+  # The diff is made locally, from commits already in the checkout; nothing is
+  # fetched, so a commit that is not there is a failure, not a reason to go to
+  # the network.
+  git -C "$root" rev-parse --verify --quiet --end-of-options "$head_sha^{commit}" >/dev/null 2>&1 \
+    || fail 7 since "the PR head $head_sha is not in the local checkout (nothing is fetched)"
+  since_full="$(git -C "$root" rev-parse --verify --quiet --end-of-options "$since^{commit}" 2>/dev/null)" \
+    || fail 7 since "--since commit $since is not in the local checkout (or is ambiguous)"
+  git -C "$root" merge-base --is-ancestor --end-of-options "$since_full" "$head_sha" >/dev/null 2>&1 \
+    || fail 7 since "--since commit $since_full is not an ancestor of the PR head $head_sha"
+  # The prefixes are fixed so that diff.noprefix and the like cannot change the
+  # path headers the changed-file list is read from.
+  git -C "$root" diff --no-color --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ \
+      --end-of-options "$since_full" "$head_sha" >"$tmp/diff" \
+    || fail 7 since "git diff $since_full $head_sha failed"
+  [ -s "$tmp/diff" ] \
+    || fail 1 usage "the diff from --since $since_full to the PR head $head_sha is empty; nothing to review"
+elif ! gh_mise pr diff "$pr" >"$tmp/diff"; then
   fail 2 gh "gh pr diff $pr failed"
 fi
 view_meta "$tmp/meta2" headRefOid,baseRefName \
@@ -629,6 +690,9 @@ The working tree may hold unrelated changes or none at all. You may read files
 in the repository (your working directory) to understand the context of the diff.
 
 EOF
+  if [ "$has_since" = 1 ]; then
+    printf 'The attached diff is not the whole PR: it holds only what changed after commit %s, up to the head commit. Review that part; the rest of the PR was reviewed before.\n\n' "$since_full"
+  fi
   if [ "$variant" = scoped ]; then
     printf '## Conventions\n\n'
     printf 'The conventions that apply to the changed files are attached below: the CLAUDE.md files on their paths in full, the rules whose `paths` match a changed file in full, and the other rules by path and heading only. Do not go looking for other convention files. Open a listed file only if it bears on the diff.\n\n'
@@ -786,6 +850,6 @@ trace_json="$(jq -R -c 'fromjson? | select(type == "object")' "$tmp/events" | jq
 [ "$trace_json" != null ] || echo "codex-review: no turn.completed event in codex events; trace is null" >&2
 
 jq -c --argjson ps "$req_json" --argjson pr "$pr" --arg sha "$head_sha" --argjson usage "$usage_json" \
-  --arg variant "$variant" --argjson trace "$trace_json" \
+  --arg variant "$variant" --argjson trace "$trace_json" --arg since "$since_full" \
   '{pr: $pr, head_sha: $sha, perspectives: $ps, findings: .findings, usage: $usage,
-    variant: $variant, trace: $trace}' "$out"
+    variant: $variant, trace: $trace, since: (if $since == "" then null else $since end)}' "$out"

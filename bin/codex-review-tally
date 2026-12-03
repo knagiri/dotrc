@@ -31,7 +31,8 @@ set -euo pipefail
 #                   those perspectives), and `usage` is null or an object whose
 #                   input_tokens / cached_input_tokens / output_tokens, where
 #                   present, are non-negative integers, `variant` is "baseline"
-#                   or "scoped", and `trace` is null or an object with exactly
+#                   or "scoped", `since` is null or a commit id (7 to 40 hex
+#                   digits), and `trace` is null or an object with exactly
 #                   turns and commands (non-negative integers) and files_read
 #                   (null or an array of at most 200 strings; the cap keeps one
 #                   ledger line small). The perspectives whose
@@ -63,7 +64,11 @@ set -euo pipefail
 #   toolkit_only_items: [{summary, severity, specialist_severity}],
 #   codex_only_items: [same], codex_usage: {input_tokens, cached_input_tokens,
 #   output_tokens}, codex_variant: "baseline" | "scoped" | null,
-#   codex_trace: {turns, commands, files_read} | null}
+#   codex_trace: {turns, commands, files_read} | null,
+#   codex_scope: "full" | "incremental" | null}
+# codex_scope: "incremental" if `since` of the counted codex.json is non-null,
+# "full" if it is null; else from the last `codex-review: since: <sha|none>` line
+# of codex.stderr (a sha is incremental, none is full), else null.
 # codex_variant: the prompt variant codex-review used: `variant` of the counted
 # codex.json, else the last `codex-review: variant: <variant>` line of
 # codex.stderr (so a failed run still counts under its variant), else null.
@@ -115,6 +120,10 @@ set -euo pipefail
 # variants existed, when every run used the same prompt as the baseline variant, so it counts
 # as "baseline"; one whose codex_variant is null counts as "unknown". Records
 # written before another field existed count as having none of it.
+# by_scope: {<scope>: <number of records>} by codex_scope; the comparison totals
+# above still cover every record. A record without the codex_scope key was
+# written when every review was of the whole PR and counts as "full"; one whose
+# codex_scope is null counts as "unknown".
 #
 # Exit codes: 0 ok / 1 bad arguments or input / 2 gh failed (nothing appended) /
 # 3 unexpected failure (jq missing, bin/lib/codex-review-findings.jq missing or
@@ -159,6 +168,9 @@ if [ "${1:-}" = --summary ]; then
                 codex_usage: total("codex_usage"),
                 failures_by_kind: ([.[] | .codex_failure | select(type == "object") | .kind | tostring]
                   | group_by(.) | map({key: .[0], value: length}) | from_entries)}})
+       | from_entries),
+     by_scope: (group_by(if has("codex_scope") then (.codex_scope // "unknown") else "full" end)
+       | map({key: (.[0] | if has("codex_scope") then (.codex_scope // "unknown") else "full" end), value: length})
        | from_entries)}'; }; then
     echo "codex-review-tally: cannot summarise $log (a line is not a valid record)" >&2; exit 3
   fi
@@ -230,8 +242,9 @@ codex_reason() {
       | if type != "object" then "not_object"
         elif .pr != $pr then "pr_mismatch"
         elif .head_sha != $sha then "head_sha_mismatch"
-        elif keys != ["findings", "head_sha", "perspectives", "pr", "trace", "usage", "variant"]
+        elif keys != ["findings", "head_sha", "perspectives", "pr", "since", "trace", "usage", "variant"]
           or (.variant | IN("baseline", "scoped") | not)
+          or (.since | type == "null" or (type == "string" and test("^[0-9a-fA-F]{7,40}$")) | not)
           or (.trace | trace_ok | not)
           or (.perspectives | perspectives_ok | not)
           or (.perspectives as $ps | .findings | valid_findings($ps) | not)
@@ -281,6 +294,7 @@ if [ "$reason" = ok ]; then
   excluded=null; failure=null
   variant_json="$(jq -c '.variant' "$cfile")"
   trace_json="$(jq -c '.trace' "$cfile")"
+  scope_json="$(jq -c 'if .since == null then "full" else "incremental" end' "$cfile")"
 else
   echo "codex-review-tally: codex output excluded: $reason" >&2
   codex_json='[]'
@@ -295,6 +309,9 @@ else
   # The variant a failed run used, from its stderr (null when it says none).
   variant_json="$( { grep -E '^codex-review: variant: (baseline|scoped)$' "$codex_dir/codex.stderr" 2>/dev/null || true; } \
     | tail -n 1 | jq -R -s -c '(capture("variant: (?<v>[a-z]+)") | .v) // null')"
+  # The scope a failed run had, from the since line of its stderr (null when it says none).
+  scope_json="$( { grep -E '^codex-review: since: ([0-9a-fA-F]{7,40}|none)$' "$codex_dir/codex.stderr" 2>/dev/null || true; } \
+    | tail -n 1 | jq -R -s -c 'if test("since: none") then "full" elif test("since: [0-9a-fA-F]") then "incremental" else null end')"
   if [ "$failure" != null ]; then
     echo "codex-review-tally: codex failure: $(jq -r '"\(.kind): \(.excerpt)"' <<<"$failure")" >&2
   fi
@@ -305,7 +322,7 @@ record="$(jq -c \
   --argjson toolkit "$(printf '%s\n' "${toolkit[@]}" | jq -R 'select(length > 0)' | jq -s .)" \
   --argjson codex "$codex_json" \
   --argjson usage "$usage_json" --argjson excluded "$excluded" --argjson failure "$failure" \
-  --argjson known "$known_json" --argjson variant "$variant_json" --argjson trace "$trace_json" '
+  --argjson known "$known_json" --argjson variant "$variant_json" --argjson trace "$trace_json" --argjson scope "$scope_json" '
   def tokens: (.source // "") | split("[,/]"; null) | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0));
   def named($prefix): tokens | map(select(startswith($prefix)) | ltrimstr($prefix) | gsub("^\\s+|\\s+$"; ""));
   def origins($prefix): named($prefix) | map(select(IN($known[])));
@@ -346,7 +363,8 @@ record="$(jq -c \
      codex_only_items: ($adopted | items($pairs; "codex_only")),
      codex_usage: $usage,
      codex_variant: $variant,
-     codex_trace: $trace}' "$verdict")" \
+     codex_trace: $trace,
+     codex_scope: $scope}' "$verdict")" \
   || { echo "codex-review-tally: could not build the record (is the verdict well-formed?)" >&2; exit 3; }
 
 [ -n "$record" ] || { echo "codex-review-tally: could not build the record" >&2; exit 3; }

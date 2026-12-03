@@ -44,13 +44,14 @@ ok() { echo "ok: $1"; }
 ng() { echo "FAIL: $1 (rc=$rc stdout=$(cat "$work/stdout" 2>/dev/null) stderr=$(cat "$work/stderr" 2>/dev/null))"; fail=1; }
 
 sha=0123456789abcdef0123456789abcdef01234567
-# cx_out <dir> <pr> <sha> <perspectives "a,b"> <input> <cached> <output>: a
+# cx_out <dir> <pr> <sha> <perspectives "a,b"> <input> <cached> <output> [<since>]: a
 # codex-review success output (no findings) as <dir>/codex.json, with the
-# variant of the PR's parity and a trace of 1 turn and 3 commands.
+# variant of the PR's parity, a trace of 1 turn and 3 commands, and since null
+# unless given.
 cx_out() {
   mkdir -p "$1"
-  jq -cn --argjson pr "$2" --arg sha "$3" --arg ps "$4" --argjson i "$5" --argjson c "$6" --argjson o "$7" \
-    '{pr: $pr, head_sha: $sha, perspectives: ($ps | split(",")), findings: [],
+  jq -cn --argjson pr "$2" --arg sha "$3" --arg ps "$4" --argjson i "$5" --argjson c "$6" --argjson o "$7" --arg since "${8:-}" \
+    '{pr: $pr, head_sha: $sha, perspectives: ($ps | split(",")), findings: [], since: (if $since == "" then null else $since end),
       usage: {input_tokens: $i, cached_input_tokens: $c, output_tokens: $o},
       variant: (if $pr % 2 == 0 then "scoped" else "baseline" end),
       trace: {turns: 1, commands: 3, files_read: null}}' >"$1/codex.json"
@@ -117,6 +118,7 @@ check '.adopted_by_perspective == {
     "comment-analyzer": {"toolkit_only": 0, "codex_only": 0, "both": 0, "unpaired": 1}}
   and .not_adopted_by_perspective == {"code-reviewer": {"toolkit_only": 0, "codex_only": 1, "both": 1, "unpaired": 0}}' \
   && ok "adopted and not-adopted items are counted per perspective" || ng "by perspective: $rec"
+check '.codex_scope == "full"' && ok "a counted output with since null is full" || ng "full scope: $rec"
 check '.codex_variant == "scoped" and .codex_trace == {"turns": 1, "commands": 3, "files_read": null}' \
   && ok "a counted output gives the record its variant and trace" || ng "variant / trace: $rec"
 
@@ -197,6 +199,15 @@ fail_case "the variant from stderr" empty \
   '.codex_variant == "scoped" and .codex_trace == null and .codex_failure.kind == "quota"'
 fail_case "no variant line" empty "$quota_err" '.codex_variant == null and .codex_trace == null'
 fail_case "an unknown variant value" empty "$(printf '%s\n' 'codex-review: variant: other' "$quota_err")" '.codex_variant == null'
+# A failed run takes its scope from the last `codex-review: since:` line.
+fail_case "a since sha on stderr" empty "$(printf '%s\n' 'codex-review: since: none' "codex-review: since: $sha" "$quota_err")" \
+  '.codex_scope == "incremental"'
+fail_case "since none on stderr" empty "$(printf '%s\n' "codex-review: since: $sha" 'codex-review: since: none' "$quota_err")" \
+  '.codex_scope == "full"'
+fail_case "no since line" empty "$quota_err" '.codex_scope == null'
+fail_case "an unknown since value" empty "$(printf '%s\n' 'codex-review: since: later' "$quota_err")" '.codex_scope == null'
+fail_case "only a since line" none "$(printf '%s\n' "codex-review: since: $sha")" \
+  '.codex_scope == "incremental" and .codex_failure == {"kind": "no_stderr", "excerpt": ""}'
 # Every specialist finding is unpaired when codex failed.
 fail_case "findings are unpaired" none "$quota_err" '.adopted == {"toolkit_only": 0, "codex_only": 0, "both": 0, "unpaired": 6}'
 
@@ -217,7 +228,7 @@ out_case() {
 }
 # vt: the variant and trace keys of a valid output, so that each case below
 # breaks only the part it names.
-vt='"variant":"scoped","trace":null'
+vt='"variant":"scoped","trace":null,"since":null'
 hdr='"pr":42,"head_sha":"'"$sha"'","perspectives":["code-reviewer"]'
 fnd='{"perspective":"code-reviewer","title":"t","detail":"d","severity_label":"L","file":"x","line":1,"confidence":0.5}'
 out_case "another PR" pr_mismatch "$(jq -c '.pr = 41' <<<"{$hdr,\"findings\":[],\"usage\":null,$vt}")"
@@ -242,8 +253,13 @@ out_case "no usage key" schema_mismatch "{$hdr,\"findings\":[$fnd],$vt}"
 out_case "a string usage" schema_mismatch "{$hdr,\"findings\":[$fnd],\"usage\":\"x\",$vt}"
 out_case "a string token count in usage" schema_mismatch "{$hdr,\"findings\":[$fnd],\"usage\":{\"input_tokens\":\"10\"},$vt}"
 out_case "a negative token count in usage" schema_mismatch "{$hdr,\"findings\":[$fnd],\"usage\":{\"output_tokens\":-1},$vt}"
+# since: present, and null or a commit id.
+out_case "no since key" schema_mismatch "{$hdr,\"findings\":[],\"usage\":null,\"variant\":\"scoped\",\"trace\":null}"
+out_case "a since that is not hex" schema_mismatch "{$hdr,\"findings\":[],\"usage\":null,\"variant\":\"scoped\",\"trace\":null,\"since\":\"zzzzzzz\"}"
+out_case "a numeric since" schema_mismatch "{$hdr,\"findings\":[],\"usage\":null,\"variant\":\"scoped\",\"trace\":null,\"since\":1234567}"
+out_case "a since too short" schema_mismatch "{$hdr,\"findings\":[],\"usage\":null,\"variant\":\"scoped\",\"trace\":null,\"since\":\"abc12\"}"
 # variant and trace: present, a known variant, and a trace of the documented shape.
-vok="{$hdr,\"findings\":[],\"usage\":null"
+vok="{$hdr,\"findings\":[],\"usage\":null,\"since\":null"
 out_case "no variant key" schema_mismatch "$vok,\"trace\":null}"
 out_case "no trace key" schema_mismatch "$vok,\"variant\":\"scoped\"}"
 out_case "an unknown variant" schema_mismatch "$vok,\"variant\":\"wide\",\"trace\":null}"
@@ -267,6 +283,20 @@ run 42 "$verdict" code-reviewer "$fd2"
 last_rec
 check '.codex_excluded == "head_sha_mismatch" and .codex_failure == {"kind": "other", "excerpt": "boom"}' \
   && ok "an excluded output with a failure line on stderr records the failure" || ng "excluded with failure line: $rec"
+# A counted output with a since is incremental, the same output without is full.
+cdi="$work/codex-incr"; cx_out "$cdi" 42 "$sha" code-reviewer 1 1 1 "${sha:0:12}"
+run 42 "$verdict" code-reviewer "$cdi"
+last_rec
+[ "$rc" = 0 ] && check '.codex_scope == "incremental" and .codex_excluded == null and .pairs == ["code-reviewer"]' \
+  && ok "a counted output with a since is incremental" || ng "incremental scope: $rec"
+# An excluded codex.json (its since is not trusted) takes the scope from stderr.
+fd4="$work/out-excluded-scope"; rm -rf "$fd4"; mkdir -p "$fd4"
+jq -c '.head_sha = "ffff" | .since = null' "$cdi/codex.json" >"$fd4/codex.json"
+printf '%s\n' "codex-review: since: $sha" >"$fd4/codex.stderr"
+run 42 "$verdict" code-reviewer "$fd4"
+last_rec
+check '.codex_excluded == "head_sha_mismatch" and .codex_scope == "incremental"' \
+  && ok "an excluded codex.json takes its scope from stderr" || ng "excluded scope from stderr: $rec"
 # An excluded codex.json (its variant is not trusted) takes the variant from stderr.
 fd3="$work/out-excluded-variant"; rm -rf "$fd3"; mkdir -p "$fd3"
 jq -c '.head_sha = "ffff"' <<<"{$hdr,\"findings\":[],\"usage\":null,$vt}" >"$fd3/codex.json"
@@ -409,13 +439,20 @@ run 46 "$verdict" code-reviewer "$ud46"
 run --summary
 [ "$rc" = 0 ] && jq -e '.by_variant.unknown.records == 1 and .by_variant.baseline.records == 2' "$work/stdout" >/dev/null \
   && ok "--summary counts a null codex_variant as unknown" || ng "--summary unknown: $(jq -c .by_variant "$work/stdout")"
+# by_scope counts records by codex_scope: the line without the key as full, null as
+# unknown (44 and 46 say nothing about since); the comparison totals are unchanged.
+cdi47="$work/codex47"; cx_out "$cdi47" 47 "$sha" code-reviewer 1 1 1 "$sha"
+run 47 "$verdict" code-reviewer "$cdi47"
+run --summary
+[ "$rc" = 0 ] && jq -e '.by_scope == {"full": 4, "incremental": 1, "unknown": 2} and .records == 7 and .adopted.both == 5' "$work/stdout" >/dev/null \
+  && ok "--summary counts records by scope, old lines as full, null as unknown" || ng "--summary by_scope: $(jq -c .by_scope "$work/stdout")"
 # A broken log line is a distinct failure, not a jq exit code.
 printf 'garbage\n' >>"$log"
 run --summary
 [ "$rc" = 3 ] && ok "--summary over a broken log line exits 3" || ng "--summary broken log"
 rm -rf "$XDG_STATE_HOME"
 run --summary
-[ "$rc" = 0 ] && jq -e '.records == 0 and .prs == 0 and .adopted_by_perspective == {} and .codex_failures_by_kind == {}' "$work/stdout" >/dev/null \
+[ "$rc" = 0 ] && jq -e '.records == 0 and .prs == 0 and .adopted_by_perspective == {} and .codex_failures_by_kind == {} and .by_scope == {}' "$work/stdout" >/dev/null \
   && ok "--summary with no log reports zero" || ng "--summary empty"
 
 exit "$fail"
