@@ -221,6 +221,17 @@ prompt の担当領域の節）。
    手動の merge ボタンはこれでは防げない。
    実例: dotrc/docs/incidents/automerge-fired-during-followup-review.md
 
+   同じく**最初の push より前に** `gh pr view <N> --json headRefOid --jq .headRefOid` でその PR の
+   head を記録し、`pr-review-loop` に `--since <記録した sha>` を付けて呼ぶ。専門レビューをこの周回の
+   増分に絞れる（無いと、修正を積むたびに 1 巡目と同じ量の専門レビューが PR 全体に走る）。push の
+   後に取ると自分の commit を含んでしまい、増分が空になる。
+   **前提**: push 前の head が前の周回でレビュー済みであること、つまり前の周回の `pr-review-loop` が
+   その head で収束したこと。委譲プロンプトや PR 上の情報で確かめられないとき、前の周回が収束せず
+   停止していた・修正役の最終 commit が判定されていない・別主体が push した形跡があるときは、
+   `--since` を付けず全体レビューにする（未レビューの commit が専門レビューから黙って抜けるため）。
+   head の取得が失敗・空のときも `--since` を付けずに呼び、その理由を最終サマリに書く。
+   実例: dotrc/docs/incidents/rereview-reruns-specialist-review.md
+
    このループで修正 commit が入ると、手順 3 で確定させた実測値は無効になる。測り直しは
    `pr-automerge` 手順 2 が `gh-automerge` の直前に行い、PR 本文との食い違いは
    `gh-pr-edit-body` で直して、直した箇所を最終サマリに載せる。戻った時点では既に

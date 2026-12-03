@@ -38,6 +38,21 @@ codex 内部の multi-agent で観点を分ける案は、`--ephemeral` 下で s
 `--ephemeral` を外すと rollout の後片付けが要り、subagent の出力にスキーマも強制できない。得るものが
 Claude 側の Bash 呼び出し数本の削減だけなので採らない。
 
+既存 PR に修正を積んで loop を回し直すとき（`pr-review-loop` に `--since <sha>` が渡されたとき）は、
+toolkit も codex も範囲を「`<sha>` の後に PR が足した分」に絞る。前の周回でレビュー済みの部分に全観点を
+掛け直すと、修正を積むたびに codex の枠を 1 巡目と同じだけ消費するため。増分の外への影響は PR 全体を
+見る判定役が拾う。
+増分は `git diff <sha> <head>` ではない。再委譲は base を PR へ merge するので、その diff には base 側の
+無関係な変更が混ざり、PR 全体より大きくなりうる。増分は `<sha>` に今回取り込んだ base を merge した
+tree（`git merge-tree --write-tree <sha> <merge-base(head, origin/<base>)>`）と head の差分で、PR 側の
+新しい commit と衝突解消だけが残る。base の merge が無ければ `<sha>` の tree そのものになる。この計算は
+`codex-review` の 1 箇所にあり、`--since` が codex に渡す diff と、`--increment`（codex を起動せず増分の
+diff と変更ファイル一覧を書く）が toolkit 側へ渡す範囲が同じになる。祖先でない・commit や
+`origin/<base>` がローカルに無い・merge が衝突するときは全体へ黙って広げず非 0（exit 7）で止まり、
+全体へ戻すかは呼び出し側が決める。増分が空のときは `--increment` が専用の終了コード（8）で返し、
+呼び出し側が専門レビューを skip する。
+実例: dotrc/docs/incidents/rereview-reruns-specialist-review.md
+
 ## `codex-review` の形
 
 - **read-only・ephemeral に固定し、フラグを素通ししない。** grant（`Bash(codex-review *)`）の広さを
@@ -186,6 +201,11 @@ record には版（`codex_variant`）と、codex の `--json` events から数�
 prompt（baseline 版と同じもの）だったので `baseline` に数え、版が分からなかった行（`null`）は `unknown` に数える。読んだファイルの
 一覧（`files_read`）は今は常に `null` である。codex の events にはファイル読み取り専用の item が無く、
 読み取りは他のコマンドと同じ `command_execution` になるので、コマンド文字列を推測で解析しない。
+
+record には範囲（`codex_scope`。`--since` 付きなら `incremental`、無ければ `full`）も残し、
+`--summary` の `by_scope` に件数の内訳を出す。採用 / 不採用の比較は範囲を分けずに全 record で数える。
+範囲は toolkit と codex で揃っているので、同じ範囲どうしの比較であることは変わらないため。範囲が
+できる前の行は `full` に、範囲が分からなかった行（`null`）は `unknown` に数える。
 
 版の比較は、両版とも十分な件数がたまったら人間が `--summary` の `by_variant` を見て、版を 1 つに
 戻す（`codex-review` から負けた版を消す）ことで畳む。採用件数で `scoped` が劣らず、消費や枠切れが

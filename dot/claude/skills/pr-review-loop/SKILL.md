@@ -39,6 +39,10 @@ PR 上にその記録を残す（判定 subagent prompt の手順 5.5）。直�
 
 `$ARGUMENTS` に PR 番号が入る（例: `/pr-review-loop 42` → `42`）。以降 `<PR>` と表記。
 
+任意で `--since <sha>` を続けられる（例: `/pr-review-loop 42 --since 0123456789abcdef0123456789abcdef01234567`）。
+意味は「`<sha>` までは前の周回でレビュー済み」で、以降 `<SINCE>` と表記する。`<SINCE>` は 7〜40 桁の
+commit id。効くのは手順 2.a-0.5 の専門レビューの範囲だけで、判定役は常に PR 全体を見る。
+
 ## 不変条件（厳守）
 
 - **この skill の終端は「収束」か「停止・報告」の 2 つだけである。** 収束は手順 2 のループを抜け、監査巡（手順 2.e。要るときだけ）と手順 3（遅着 review の再確認）も通った状態を指す。収束しても **merge はしない**（`gh-automerge` は呼ばない。merge は呼び出し側が `pr-automerge` で行う）。収束時の最終メッセージには、収束を判定した HEAD の `head_sha` と `LAST_SEEN` を必ず書く（`pr-automerge` が冒頭のゲートで照合するため）。
@@ -116,7 +120,33 @@ thread の resolve は reply コメントの投稿とは別物で、`gh-commands
       判定役と同じ subagent 内から呼ぶと入れ子の dispatch になるうえ、ローカルの未 commit 差分を
       範囲にするので push 済み PR では空になりうる。
 
-      **選び方**: `gh pr diff <PR> --name-only` と `gh pr diff <PR>` で変更内容を見て、`review-pr`
+      **増分の範囲（`<SINCE>` があるときだけ）**: 専門レビュー（toolkit agent と codex）の範囲を
+      「`<SINCE>` の後に PR が足した分」に絞る。前の周回でレビュー済みの部分に全観点をもう一度掛けると、
+      同じ PR に修正を積むたびに 1 巡目と同じ量の専門レビューが走るため。増分の外への影響は、PR 全体を
+      見る判定役が拾う。増分は 2 点間の diff ではない: 再委譲は base を PR へ merge するので
+      （`implement-and-review` 手順 1・3）、`<SINCE>..<head_sha>` の素の diff には base 側の無関係な
+      変更が混ざる。増分の計算（`<SINCE>` に取り込み済みの base を merge した tree との差分）は
+      `codex-review --increment` の 1 箇所に置き、toolkit も codex も同じ範囲を使う。
+      手順:
+      1. `<CODEX_DIR>` を先に作る（下の「codex の並走」。`codex-review --new-dir`）
+      2. `git fetch origin` を実行する。非 0 なら「fetch 失敗のため全体レビュー」として、以下を従来
+         どおり PR 全体で行い、その理由を最終サマリに書く（次の分岐の理由と取り違えない）
+      3. `git rev-parse --verify <SINCE>^{commit}` で完全な sha に解決する（解決できなければ
+         「ローカルに無い」として全体レビュー）。以降はこの sha を使う
+      4. `codex-review --increment <PR> <SINCE> <CODEX_DIR>` を実行し、終了コードで分岐する
+         - 0: `<CODEX_DIR>/increment.diff`（増分の diff）と `<CODEX_DIR>/increment.files`（変更ファイル
+           一覧）ができている。以下の「選び方」はこの 2 ファイルで行い、toolkit agent の prompt の
+           「レビュー範囲」を「`<CODEX_DIR>/increment.diff` の差分を対象にする（PR 全体ではなく、
+           前の周回の後に足された部分。ファイルを Read する）」に替え、`codex-review` に
+           `--since <SINCE>` を渡す
+         - 8: 増分が空（`<SINCE>` が head と同じ、または commit が打ち消し合った）。専門レビューを
+           丸ごと skip し、最終サマリにそう書く（`codex-review-tally` も撃たない）
+         - 7: 増分を作れない（祖先でない・ローカルに無い・base との merge が衝突する等）。全体レビューに
+           戻し、stderr の理由を最終サマリに書く
+         - それ以外: 全体レビューに戻し、終了コードと stderr を最終サマリに書く
+
+      **選び方**: 全体レビューなら `gh pr diff <PR> --name-only` と `gh pr diff <PR>`、増分なら
+      `<CODEX_DIR>/increment.files` と `<CODEX_DIR>/increment.diff` で変更内容を見て、`review-pr`
       コマンドの "Determine Applicable Reviews" に倣って選ぶ。
       - 常に: `pr-review-toolkit:code-reviewer`
       - テスト変更があれば `pr-review-toolkit:pr-test-analyzer`、コメント / doc の追加があれば
@@ -142,8 +172,9 @@ thread の resolve は reply コメントの投稿とは別物で、`gh-commands
 
       **codex の並走**: 選んだ全 agent の観点（agent 名から `pr-review-toolkit:` を外したもの）を `,` で
       つないで、toolkit agent の dispatch と並べて
-      `codex-review <PR> <観点>[,<観点>...] [<prohibitions-file>] > <CODEX_DIR>/codex.json 2> <CODEX_DIR>/codex.stderr`
-      を Bash の `run_in_background` で **1 回だけ**起動する。観点ごとに分けて呼ばない（呼ぶたびに codex が
+      `codex-review <PR> <観点>[,<観点>...] [<prohibitions-file>] [--since <SINCE>] > <CODEX_DIR>/codex.json 2> <CODEX_DIR>/codex.stderr`
+      を Bash の `run_in_background` で **1 回だけ**起動する（`--since` は増分の範囲が成り立つ
+      ときだけ付ける）。観点ごとに分けて呼ばない（呼ぶたびに codex が
       規約やファイルを読み直し、その分だけ codex の枠を消費する）。stderr を保存するのは、失敗の種別
       （`codex-review: failure: <種別>: ...` の行）を `codex-review-tally` が記録に残すため。`<CODEX_DIR>` は
       **実行ごとに `codex-review --new-dir` で新しく作り**、stdout に出たパスをリテラルで使う。固定パスを
