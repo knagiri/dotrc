@@ -477,6 +477,7 @@ thread の resolve は reply コメントの投稿とは別物で、`gh-commands
 > - この PR で直すには変更が不自然なほど大きい
 > - 直すと連鎖して他の箇所の修正が要る
 > - `<SCOPE>` が並行している委譲の担当領域として挙げた範囲に入る
+>
 > 実例: dotrc/docs/incidents/review-fix-scope-beyond-delegation.md
 >
 > doc（designdoc / ADR / spec 等）が成果物の PR では、記述の誤り・楽観的すぎる記述・漏れ（リスク、

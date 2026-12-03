@@ -74,8 +74,7 @@ allowed-tools: Bash(claude-worktree *), Bash(claude-stop-bg *), Bash(git worktre
   一般則 1 本にし、状況ごとの例外を避ける」。書くのは、委譲先が自分で決めてよい範囲と、その根拠に
   なる方針。該当が無ければ節ごと省略してよい。委譲先は会話履歴を持たないので、上位方針を渡さないと
   HOW に無い論点を決める材料が無く、既存の方針から導ける論点まで人間の判断待ちとして返してくる。
-  会話でのみ合意した方針に依存する論点は、方針を渡さないと判断待ちになりうる。ADR のように論点の
-  ほぼ全部が設計判断の doc では特に多い。
+  ADR のように論点のほぼ全部が設計判断の doc では特に多い。
   この節は `implement-and-review` が実装役へ転記し、判定役へは `pr-review-loop` の `<SCOPE>` 経由で
   届ける（`implement-and-review` 手順 2・手順 4）。破壊的操作の制約ではないので `## 禁止事項` には混ぜない。
   実例: dotrc/docs/incidents/delegate-escalates-derivable-decisions.md
