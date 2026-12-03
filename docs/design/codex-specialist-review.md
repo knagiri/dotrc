@@ -62,17 +62,23 @@ diff と変更ファイル一覧を書く）が toolkit 側へ渡す範囲が同
   `-c` で定義した permission profile で張る。`--sandbox` が選ぶ旧来の mode は profile より優先され、
   書き込みとネットワークは塞ぐが、ユーザーが読めるものは repo の外も含めて全部読ませる（codex-cli
   0.172.0 で観測）。profile が読み取りを許すのは、システムの dir（codex の `:minimal`）、codex 自身の
-  release dir、checkout とその git common dir、`~/.claude` の `CLAUDE.md`・`rules`・観点の plugin dir
-  だけで、書き込みは許さずネットワークも切る。`~/.claude` 全体を許さないのは `.credentials.json` 等が
+  release dir（`codex-package.json` を持つ dir に限る。無ければ binary 自身の dir）、checkout と
+  その git common dir、`<config>`（既定 `~/.claude`）の `CLAUDE.md`・`rules` と観点の plugin dir
+  だけで、書き込みは許さずネットワークも切る。`<config>` 全体を許さないのは `.credentials.json` 等が
   あるため。許す dir が home 自身かその祖先になる設定では起動しない。環境変数は
   `shell_environment_policy.inherit="core"` で HOME・PATH・LANG 等に絞り、session の token や
-  socket（`CLAUDE_CODE_*`・`TMUX`・`SSH_*` 等）をコマンドへ渡さない。許す範囲の正典は
+  socket（`CLAUDE_CODE_*`・`TMUX`・`SSH_*` 等）をコマンドへ渡さない。`shell_environment_policy.set={}`
+  も固定し、利用者の codex 設定の `set` 表が変数を足せないようにする。許す範囲の正典は
   `bin/codex-review` のヘッダ「Sandbox」
 - **sandbox が張れないときは codex exec を撃たずに止まる。** bubblewrap が user namespace を作れない
   環境では、codex exec はコマンドを 1 つも実行できないまま exit 0 で終わり、diff だけを根拠にした
-  findings を返す。これを完全なレビューとして扱わないよう、同じ設定の `codex sandbox -- true` を
-  先に撃ち、非 0 なら種別 `sandbox`（exit 5）で止める。exec 後の events に command_execution が
-  無いことや codex の文言から判定しないのは、どちらも codex の契約ではないため
+  findings を返す。これを完全なレビューとして扱わないよう、同じ設定の `codex sandbox` を先に撃ち、
+  非 0 なら種別 `sandbox`（exit 5）で止める。撃つコマンドは profile の外に置いた scratch file を
+  読もうとし、読めたら exit 97 で止まる。sandbox が起動するだけでは profile が効いている証拠に
+  ならず、codex が profile の鍵を無視すれば exec は利用者の既定の sandbox で走るため。preflight
+  が固まった場合（timeout の 124 / 137）も sandbox が張れなかったものとして同じ種別にする。exec 後の
+  events に command_execution が無いことや codex の文言から判定しないのは、どちらも codex の
+  契約ではないため。
   実例: dotrc/docs/incidents/codex-sandbox-silent-degrade.md
 - **PR はホスト側で取得してデータとして渡す。** sandbox にはネットワークが無く、codex から
   gh を叩けないため。gh の失敗は空の diff と取り違えないよう非 0 で止める。渡すのは title・base
@@ -125,7 +131,8 @@ diff と変更ファイル一覧を書く）が toolkit 側へ渡す範囲が同
 既知の限界: 読める範囲は絞ったが、checkout と規約は読める。PR の title や diff に仕込まれた指示で
 codex がそれらの中身を findings に書く経路は残り、findings は判定役を経て PR 上の記録へ写りうる。
 git common dir を許すので、linked worktree からは main checkout の `.git`（`config` を含む）も読める。
-codex 自身が読むもの（`~/.codex` の認証情報等）は sandbox の外なので、この絞り込みの対象ではない。
+codex の release dir は `~/.codex` 配下にありうるので、その dir はコマンドから読めるが、`~/.codex` の
+`auth.json` 等は読めない。codex 自身は sandbox の外で自分の認証情報を読むので、この絞り込みの対象ではない。
 `command -v codex` が codex 本体でなく wrapper script に解決される環境では、sandbox が codex を
 起動できず preflight で止まる（黙って広げはしない）。
 禁止事項ファイルの置き場所の制限は硬い境界ではない。呼び出し側が秘密を一時ディレクトリへ

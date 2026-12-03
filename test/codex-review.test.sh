@@ -77,11 +77,13 @@ STUB
 cat >"$stub/codex" <<'STUB'
 #!/usr/bin/env bash
 if [ "$1 ${2:-}" = "login status" ]; then exit "${CODEX_STUB_LOGIN_RC:-0}"; fi
-# `sandbox` (the preflight) appends its argv to $CODEX_SANDBOX_ARGS and a
-# "[sandbox]" line to $CODEX_ARGS (so the order of the two calls shows), prints
-# CODEX_STUB_SANDBOX_ERR to stderr and exits CODEX_STUB_SANDBOX_RC.
+# `sandbox` (the preflight) appends its argv to $CODEX_SANDBOX_ARGS, its cwd to
+# $CODEX_SANDBOX_PWD and a "[sandbox]" line to $CODEX_ARGS (so the order of the
+# two calls shows), prints CODEX_STUB_SANDBOX_ERR to stderr and exits
+# CODEX_STUB_SANDBOX_RC. It never runs the command after `--`.
 if [ "$1" = sandbox ]; then
   printf '[%s]\n' "$@" >>"${CODEX_SANDBOX_ARGS:-/dev/null}"
+  pwd >>"${CODEX_SANDBOX_PWD:-/dev/null}"
   echo '[sandbox]' >>"$CODEX_ARGS"
   [ -n "${CODEX_STUB_SANDBOX_ERR:-}" ] && printf '%s\n' "$CODEX_STUB_SANDBOX_ERR" >&2
   exit "${CODEX_STUB_SANDBOX_RC:-0}"
@@ -126,10 +128,10 @@ good='{"findings":[{"perspective":"code-reviewer","title":"t1","detail":"d1","se
 
 # run <args...>: runs the wrapper with fresh logs; sets rc, out (stdout file).
 run() {
-  : >"$work/args"; : >"$work/pwd"; : >"$work/sbargs"; rm -f "$work/stdin" "$work/schema"
+  : >"$work/args"; : >"$work/pwd"; : >"$work/sbargs"; : >"$work/sbpwd"; rm -f "$work/stdin" "$work/schema"
   out="$work/stdout"
   env CODEX_ARGS="$work/args" CODEX_STDIN="$work/stdin" CODEX_PWD="$work/pwd" CODEX_SCHEMA="$work/schema" \
-    CODEX_SANDBOX_ARGS="$work/sbargs" \
+    CODEX_SANDBOX_ARGS="$work/sbargs" CODEX_SANDBOX_PWD="$work/sbpwd" \
     CODEX_REVIEW_PLUGIN_ROOT="$plugins" PATH="$stub:$PATH" \
     timeout 60 "$bin" "$@" >"$out" 2>"$work/stderr"  # a regression that blocks (e.g. on a FIFO) fails instead of hanging
   rc=$?
@@ -365,6 +367,27 @@ CODEX_STUB_OUT="$good" CODEX_STUB_SANDBOX_RC=1 \
 [ "$rc" = 5 ] && kind_is sandbox && [ ! -s "$out" ] && ! codex_ran && grep -qxF '[sandbox]' "$work/args" \
   && tail -n 1 "$work/stderr" | grep -qF -- '-- codex: bwrap: setting up uid map: Permission denied' \
   && ok "a failed sandbox preflight is kind sandbox, exit 5, and codex exec is not run" || ng "sandbox preflight failure"
+# A hung preflight (timeout's status 124) is kind sandbox too, and exec is not run.
+CODEX_STUB_OUT="$good" CODEX_STUB_SANDBOX_RC=124 run 42 code-reviewer
+[ "$rc" = 5 ] && kind_is sandbox && ! codex_ran && tail -n 1 "$work/stderr" | grep -qF 'exited 124' \
+  && ok "a preflight that exits 124 is kind sandbox and codex exec is not run" || ng "preflight 124"
+# No output from the preflight: the failure line has no " -- codex:" suffix.
+CODEX_STUB_OUT="$good" CODEX_STUB_SANDBOX_RC=1 run 42 code-reviewer
+[ "$rc" = 5 ] && kind_is sandbox && tail -n 1 "$work/stderr" | grep -q 'was not run$' \
+  && ! tail -n 1 "$work/stderr" | grep -qF -- ' -- codex:' \
+  && ok "an empty preflight output leaves no codex excerpt" || ng "empty preflight output"
+# A long last line is cut to 300 characters; the whole output goes to stderr first.
+CODEX_STUB_OUT="$good" CODEX_STUB_SANDBOX_RC=1 \
+  CODEX_STUB_SANDBOX_ERR="$(printf 'first-line\nsecond-line\n%0400d' 0)" run 42 code-reviewer
+last="$(tail -n 1 "$work/stderr")"; excerpt="${last##* -- codex: }"
+[ "$rc" = 5 ] && [ "${#excerpt}" = 300 ] && [[ "$excerpt" == 000* ]] \
+  && grep -qxF 'first-line' "$work/stderr" && grep -qxF 'second-line' "$work/stderr" \
+  && [ "$(grep -nxF 'second-line' "$work/stderr" | cut -d: -f1)" -lt "$(wc -l <"$work/stderr")" ] \
+  && ok "the preflight excerpt is cut to 300 characters and its whole output is forwarded to stderr" || ng "preflight excerpt: $last"
+# Exit 97 is the preflight command finding a file outside the profile readable.
+CODEX_STUB_OUT="$good" CODEX_STUB_SANDBOX_RC=97 run 42 code-reviewer
+[ "$rc" = 5 ] && kind_is sandbox && ! codex_ran && tail -n 1 "$work/stderr" | grep -qF 'profile is not in effect' \
+  && ok "a readable canary (preflight exit 97) is kind sandbox, with its own message" || ng "preflight canary"
 # A readable root that is the home (or above) would open all of it: here the
 # codex binary's dirs are the home, so the run stops before any codex call.
 HOME="$stub" CODEX_STUB_OUT="$good" run 42 code-reviewer
@@ -374,11 +397,30 @@ HOME="$stub" CODEX_STUB_OUT="$good" run 42 code-reviewer
 HOME="$plugins/1.0.10" CODEX_STUB_OUT="$good" run 42 code-reviewer
 [ "$rc" = 6 ] && kind_is setup && ! grep -qxF '[sandbox]' "$work/args" && ! codex_ran \
   && ok "a plugin dir at the home stops the run (exit 6)" || ng "home as plugin dir"
+# The two-levels-up dir is the release dir only with codex-package.json in it:
+# without the marker (the stub sits in $work/stub) the binary's own dir is used.
+CODEX_STUB_OUT="$good" run 42 code-reviewer
+[ "$rc" = 0 ] && grep -qF "\"$(readlink -f "$stub")\"=\"read\"" "$work/args" \
+  && ! grep -qF "\"$(readlink -f "$work")\"=\"read\"" "$work/args" \
+  && ok "a binary without a release-dir marker readable only as its own dir" || ng "no marker, binary dir"
+: >"$work/codex-package.json"
+CODEX_STUB_OUT="$good" run 42 code-reviewer
+[ "$rc" = 0 ] && grep -qF "\"$(readlink -f "$work")\"=\"read\"" "$work/args" \
+  && ok "with the marker the release dir two levels up is readable" || ng "marker, release dir"
 # The release dir (two levels up) at the home falls back to the binary's own dir.
 HOME="$work" CODEX_STUB_OUT="$good" run 42 code-reviewer
 [ "$rc" = 0 ] && grep -qF "\"$(readlink -f "$stub")\"=\"read\"" "$work/args" \
   && ! grep -qF "\"$(readlink -f "$work")\"=\"read\"" "$work/args" \
   && ok "a codex release dir at the home falls back to the binary's dir" || ng "codex dir fallback"
+rm -f "$work/codex-package.json"
+# HOME as a symlink to the plugin dir, the plugin dir given as the link (so only
+# its resolved form matches the resolved HOME): the run still stops.
+ln -s "$plugins/1.0.10" "$work/homelink"; mkdir -p "$work/cfg-hl/plugins"
+jq -n --arg p "$work/homelink" '{plugins: {"pr-review-toolkit@claude-plugins-official": [{scope: "user", installPath: $p}]}}' >"$work/cfg-hl/plugins/installed_plugins.json"
+HOME="$work/homelink" CLAUDE_CONFIG_DIR="$work/cfg-hl" CODEX_STUB_OUT="$good" run 42 code-reviewer
+[ "$rc" = 6 ] && kind_is setup && ! codex_ran \
+  && ok "a plugin dir that is a symlink to the home stops the run (exit 6)" || ng "symlinked home"
+rm -rf "$work/homelink" "$work/cfg-hl"
 GH_FAIL=1 run 42 code-reviewer
 [ "$rc" = 2 ] && kind_is gh && ok "a gh failure is kind gh" || ng "gh kind"
 # A success prints no failure line.
@@ -396,8 +438,12 @@ sb_settings() { grep -A1 -xF '[-c]' "$1" | grep -E '^\[(default_permissions|perm
 sb_exec="$(sb_settings "$work/args")"
 fs_line="$(grep -E '^\[permissions\.codex-review\.filesystem=' <<<"$sb_exec")"
 root_real="$(readlink -f "$(git rev-parse --show-toplevel)")"
+gdir_real="$(git rev-parse --path-format=absolute --git-common-dir)"
 if grep -qxF '[default_permissions="codex-review"]' <<<"$sb_exec" \
   && grep -qxF '[shell_environment_policy.inherit="core"]' <<<"$sb_exec" \
+  && grep -qxF '[shell_environment_policy.set={}]' <<<"$sb_exec" \
+  && grep -qF "\"$gdir_real\"=\"read\"" <<<"$fs_line" \
+  && grep -qF "\"$HOME/.claude/CLAUDE.md\"=\"read\"" <<<"$fs_line" \
   && grep -qxF '[permissions.codex-review.network.enabled=false]' <<<"$sb_exec" \
   && grep -qF '":minimal"="read"' <<<"$fs_line" \
   && grep -qF "\"$root_real\"=\"read\"" <<<"$fs_line" \
@@ -409,8 +455,10 @@ else ng "sandbox settings: $sb_exec"; fi
 # The preflight ran first, with the same settings, on `true`.
 if [ "$(grep -xE '\[(sandbox|exec)\]' "$work/args" | tr '\n' ' ')" = "[sandbox] [exec] " ] \
   && [ "$(sb_settings "$work/sbargs")" = "$sb_exec" ] \
-  && [ "$(tail -n 2 "$work/sbargs" | tr '\n' ' ')" = "[--] [true] " ]; then
-  ok "the sandbox preflight runs before codex exec with the same settings"
+  && [ "$(tail -n 6 "$work/sbargs" | head -n 3 | tr '\n' ' ')" = "[--] [sh] [-c] " ] \
+  && [ "$(tail -n 1 "$work/sbargs")" != "" ] && [[ "$(tail -n 1 "$work/sbargs")" == "["*"/canary]" ]] \
+  && [ "$(cat "$work/sbpwd")" = "$(cat "$work/pwd")" ]; then
+  ok "the sandbox preflight runs before codex exec with the same settings, in the same cwd, on a canary"
 else ng "preflight argv: $(tr '\n' ' ' <"$work/sbargs")"; fi
 grep -qF 'multi_agent' "$work/args" && ng "multi-agent flag passed" || ok "no multi-agent flag"
 # Web search is off on every path: the setting, and the apps/plugins that offer
@@ -630,6 +678,19 @@ env -u CODEX_REVIEW_PLUGIN_ROOT CLAUDE_CONFIG_DIR="$cfg" CODEX_ARGS="$work/args"
 rc=$?
 [ "$rc" = 0 ] && grep -qF 'BODY_OF_1.0.9' "$work/stdin" && ! grep -qF 'BODY_OF_HOME' "$work/stdin" \
   && ok "the default plugin cache is under CLAUDE_CONFIG_DIR, not ~/.claude" || ng "CLAUDE_CONFIG_DIR plugin cache"
+# The baseline prompt names the conventions under <config>, the dir the sandbox
+# lets codex read, not a hard-coded ~/.claude.
+CLAUDE_CONFIG_DIR="$cfg" CODEX_STUB_OUT="$good" run 43 code-reviewer
+[ "$rc" = 0 ] && grep -qF "$cfg/CLAUDE.md" "$work/stdin" && grep -qF "$cfg/rules/" "$work/stdin" \
+  && ! grep -qF '~/.claude' "$work/stdin" \
+  && ok "the baseline prompt points at CLAUDE_CONFIG_DIR's conventions" || ng "baseline prompt config dir"
+# A config dir name with a newline and a double quote is one key of the table,
+# not several (a split key could name a dir that was never checked).
+weird="$work/cfg"$'\n'"q\"x"
+CLAUDE_CONFIG_DIR="$weird" CODEX_STUB_OUT="$good" run 42 code-reviewer
+[ "$rc" = 0 ] && grep -qF "\"$work/cfg\\nq\\\"x/CLAUDE.md\"=\"read\"" "$work/args" \
+  && ! grep -qF ', "q' "$work/args" && ! grep -qF "\"$work/cfg\"=\"read\"" "$work/args" \
+  && ok "a newline and a quote in a readable path stay inside one escaped key" || ng "newline path: $(grep filesystem "$work/args")"
 # Do not leak the ~/.claude fixtures into later cases.
 rm -rf "$HOME/.claude/plugins" "$home_inst"
 
@@ -937,6 +998,9 @@ printf -- '---\npaths:\n  - "**/sub/*.sh"\n---\nGSYM_BODY\n' >"$work/realglobal/
 ln -s "$work/realglobal" "$HOME/.claude/rules"
 run_in "$repo" 42 "$work/diff-sub"
 [ "$rc" = 0 ] && has GSYM_BODY && ok "a symlinked global rules dir is scanned" || ng "symlinked global rules dir"
+# ... and the sandbox may read the dir it resolves to, not only the link.
+grep -qF "\"$(readlink -f "$work/realglobal")\"=\"read\"" "$work/args" \
+  && ok "the resolved target of a symlinked rules dir is readable in the sandbox" || ng "resolved rules dir not readable"
 rm -f "$HOME/.claude/rules"
 # No convention file at all: stderr says what is missing and the prompt says none applies.
 repo3="$work/repo3"; mkdir -p "$repo3"; git -C "$repo3" init -q

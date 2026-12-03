@@ -4,13 +4,15 @@
 
 `codex-review` は `codex exec --sandbox read-only` で codex を走らせていた。Linux の codex は
 bubblewrap で sandbox を張るが、unprivileged user namespace を AppArmor で制限している環境
-（Ubuntu 24.04 の `kernel.apparmor_restrict_unprivileged_userns = 1`）では bubblewrap が
-`setting up uid map: Permission denied` で失敗する。
+（Ubuntu 24.04 の `kernel.apparmor_restrict_unprivileged_userns = 1`。codex-cli 0.172.0 で観測）
+では bubblewrap が `setting up uid map: Permission denied` で失敗する。この制限下では
+`codex sandbox -- true` がそのエラーで非 0 になる。
 
 その状態でも `codex exec` は exit 0 で終わった。events に command_execution の item は 1 件も無く、
 codex の最終メッセージは「コマンドは sandbox の初期化エラーで止められた」という趣旨だった。codex は
 repo のファイルも規約も読めないまま diff だけを根拠に findings を返し、`codex-review` はそれを
-成功として出していた。出力の形は正常なレビューと区別がつかず、比較の記録にもそのまま入った。
+成功として出していた。出力の形は正常なレビューと区別がつかず、`codex-review-tally` が残す比較の
+記録にもそのまま入った。
 
 `-c features.use_legacy_landlock=true` で bubblewrap を避けようとすると、コマンド実行時に
 「filesystem-restricted execution requires bubblewrap」で panic し、回避策にならなかった。
@@ -21,11 +23,11 @@ repo のファイルも規約も読めないまま diff だけを根拠に findi
 
 ## 直し方
 
-- `codex exec` の前に、同じ sandbox 設定の `codex sandbox -- true` を checkout で撃ち、非 0 なら
-  exec を撃たずに種別 `sandbox`（exit 5）で止める。exec 後の events や codex の文言からの判定は
+- `codex exec` の前に、同じ sandbox 設定の `codex sandbox` を checkout で撃ち（profile の外の
+  scratch file を読めたら exit 97）、非 0 なら exec を撃たずに種別 `sandbox`（exit 5）で止める。exec 後の events や codex の文言からの判定は
   codex の契約ではないので使わない
 - sandbox を `-c` で定義した permission profile で張り、読めるものをシステムの dir・codex の
-  release dir・checkout・`~/.claude` の規約と plugin dir に絞る。`--sandbox` は profile より
+  release dir・checkout・`<config>`（既定 `~/.claude`）の規約と plugin dir に絞る。`--sandbox` は profile より
   優先されるので渡さない
 - コマンドへ渡す環境変数を `shell_environment_policy.inherit="core"` で絞る
 
