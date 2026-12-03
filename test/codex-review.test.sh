@@ -452,7 +452,7 @@ if grep -qxF '[default_permissions="codex-review"]' <<<"$sb_exec" \
   && ! grep -qE "\"($HOME|/)\"=" <<<"$fs_line" && ! grep -qF '"write"' <<<"$fs_line"; then
   ok "codex exec gets the read-only profile, the core environment and no network"
 else ng "sandbox settings: $sb_exec"; fi
-# The preflight ran first, with the same settings, on `true`.
+# The preflight ran first, with the same settings and cwd, on the canary command.
 if [ "$(grep -xE '\[(sandbox|exec)\]' "$work/args" | tr '\n' ' ')" = "[sandbox] [exec] " ] \
   && [ "$(sb_settings "$work/sbargs")" = "$sb_exec" ] \
   && [ "$(tail -n 6 "$work/sbargs" | head -n 3 | tr '\n' ' ')" = "[--] [sh] [-c] " ] \
