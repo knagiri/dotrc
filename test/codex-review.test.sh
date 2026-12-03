@@ -681,6 +681,7 @@ rc=$?
 # The baseline prompt names the conventions under <config>, the dir the sandbox
 # lets codex read, not a hard-coded ~/.claude.
 CLAUDE_CONFIG_DIR="$cfg" CODEX_STUB_OUT="$good" run 43 code-reviewer
+# shellcheck disable=SC2088  # the literal ~/.claude must not appear (no expansion intended)
 [ "$rc" = 0 ] && grep -qF "$cfg/CLAUDE.md" "$work/stdin" && grep -qF "$cfg/rules/" "$work/stdin" \
   && ! grep -qF '~/.claude' "$work/stdin" \
   && ok "the baseline prompt points at CLAUDE_CONFIG_DIR's conventions" || ng "baseline prompt config dir"
