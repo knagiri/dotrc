@@ -19,7 +19,8 @@ nocodex="$work/nocodex"; mkdir -p "$nocodex"
 
 # gh stub: `pr diff` prints a diff, `pr view` prints the PR metadata JSON.
 # GH_FAIL=1 makes every call fail; GH_FAIL_DIFF=1 only `pr diff`; GH_VIEW_NOSHA=1
-# makes `pr view` print metadata without headRefOid; GH_VIEW_NULL=1 makes
+# makes `pr view` print metadata without headRefOid; GH_DIFF_FILE=<file> makes
+# `pr diff` print that file; GH_VIEW_NULL=1 makes
 # `pr view` print `null`. The three modes below take a state file: `pr diff`
 # creates it, and every `pr view` after that sees the change, so only a view
 # that follows the diff is affected (a view moved before or after the diff
@@ -44,7 +45,8 @@ if [ "$1 $2" = "pr view" ]; then
   [ -n "${GH_VIEW_FAIL_AFTER:-}" ] && [ -e "$GH_VIEW_FAIL_AFTER" ] && { echo "HTTP 502" >&2; exit 1; }
 fi
 case "$1 $2" in
-  "pr diff") printf '%s\n' 'diff --git a/x.sh b/x.sh' '+echo DIFF_MARKER' 'END-DATA-0000000000000000' ;;
+  "pr diff") if [ -n "${GH_DIFF_FILE:-}" ]; then cat "$GH_DIFF_FILE"
+             else printf '%s\n' 'diff --git a/x.sh b/x.sh' '+echo DIFF_MARKER' 'END-DATA-0000000000000000'; fi ;;
   "pr view") printf '{"title":"T","body":"BODY_MARKER","baseRefName":"%s","headRefOid":"%s"}\n' "$base" "$sha" ;;
   *) echo "unexpected gh call: $*" >&2; exit 99 ;;
 esac
@@ -228,7 +230,7 @@ if [ "$rc" = 0 ] \
   && jq -e '.usage == {"input_tokens":10,"cached_input_tokens":4,"output_tokens":2}' "$out" >/dev/null; then
   ok "success prints perspectives, findings and usage"
 else ng "success output"; fi
-[ "$(jq -r 'keys | join(",")' "$out")" = "findings,head_sha,perspectives,pr,usage" ] \
+[ "$(jq -r 'keys | join(",")' "$out")" = "findings,head_sha,perspectives,pr,trace,usage,variant" ] \
   && ok "success output has exactly the documented keys" || ng "output keys"
 
 # Several perspectives go into one codex exec: one run, every definition under its
@@ -675,5 +677,98 @@ chmod 755 "$outhome/.claude/jobs/j5/tmp"
 out="$work/stdout"
 env PATH="$stub:$PATH" "$bin" --new-dir extra >"$out" 2>"$work/stderr"; rc=$?
 [ "$rc" = 1 ] && [ ! -s "$out" ] && ok "--new-dir with another argument is rejected" || ng "new-dir extra arg"
+
+# trace: turns are turn.completed events, commands are completed command_execution
+# items (not started ones, not other item types); files_read is always null.
+evs="$(printf '%s\n' \
+  '{"type":"item.started","item":{"id":"i0","type":"command_execution","command":"ls","status":"in_progress"}}' \
+  '{"type":"item.completed","item":{"id":"i0","type":"command_execution","command":"ls","aggregated_output":"","exit_code":0,"status":"completed"}}' \
+  '{"type":"item.completed","item":{"id":"i1","type":"command_execution","command":"sed -n 1,5p x","aggregated_output":"","exit_code":0,"status":"completed"}}' \
+  '{"type":"item.completed","item":{"id":"i2","type":"agent_message","text":"done"}}' \
+  '{"type":"item.completed","item":{"id":"i3","type":"reasoning","text":"r"}}' \
+  'not json' \
+  '{"type":"turn.completed","usage":{"input_tokens":1,"cached_input_tokens":0,"output_tokens":1}}')"
+CODEX_STUB_OUT="$good" CODEX_STUB_EVENTS="$evs" run 42 code-reviewer
+[ "$rc" = 0 ] && jq -e '.trace == {"turns": 1, "commands": 2, "files_read": null}' "$out" >/dev/null \
+  && ok "trace counts turns and completed command_execution items" || ng "trace counts"
+
+# Prompt variant by PR parity. A fixture checkout holds convention files with
+# identifiable bodies; the diff changes sub/a.sh only.
+repo="$work/repo"
+mkdir -p "$repo/sub" "$repo/other" "$repo/.claude/rules" "$repo/sub/.claude"
+git -C "$repo" init -q
+printf 'ROOT_CLAUDE\n' >"$repo/CLAUDE.md"
+printf 'ROOT_LOCAL\n' >"$repo/CLAUDE.local.md"
+printf 'SUB_CLAUDE\n' >"$repo/sub/CLAUDE.md"
+printf 'OTHER_CLAUDE\n' >"$repo/other/CLAUDE.md"
+printf 'echo\n' >"$repo/sub/a.sh"
+# Exists, so only the parsing of the diff keeps it out (a hunk line that looks like a header).
+printf 'echo\n' >"$repo/other/fake.sh"
+mkdir -p "$repo/ren"; printf 'REN_CLAUDE\n' >"$repo/ren/CLAUDE.md"; printf 'echo\n' >"$repo/ren/new.sh"
+printf 'SECRET_OUTSIDE\n' >"$work/secret.txt"
+ln -s "$work/secret.txt" "$repo/sub/.claude/CLAUDE.md"  # resolves outside the checkout
+# rule <name> <paths frontmatter lines or ""> <body>
+rule() {
+  local f="$repo/.claude/rules/$1.md"
+  if [ -n "$2" ]; then printf -- '---\n%s\ndescription: FM_MARKER\n---\n%s\n' "$2" "$3" >"$f"
+  else printf '%s\n' "$3" >"$f"; fi
+}
+rule match-dir 'paths:
+  - "sub/**"' MATCH_DIR_BODY
+rule match-any-depth "paths:
+  - '**/*.sh'" MATCH_ANY_DEPTH_BODY
+rule match-brace 'paths:
+  - "sub/{b,a}.sh"' MATCH_BRACE_BODY
+rule match-inline 'paths: ["docs/**", "sub/a.sh"]' MATCH_INLINE_BODY
+rule match-question 'paths: "sub/?.sh"' MATCH_QUESTION_BODY
+rule nomatch-star 'paths:
+  - "*.sh"' NOMATCH_STAR_BODY
+rule nomatch-dir 'paths:
+  - "other/**"' NOMATCH_DIR_BODY
+rule always '' "$(printf '# Title\n\n## Always heading\n\nALWAYS_BODY')"
+mkdir -p "$HOME/.claude/rules"
+printf -- '---\npaths:\n  - "**/sub/*.sh"\n---\nGLOBAL_MATCH_BODY\n' >"$HOME/.claude/rules/gmatch.md"
+printf -- '## Global always\nGLOBAL_ALWAYS_BODY\n' >"$HOME/.claude/rules/galways.md"
+printf '%s\n' 'diff --git a/sub/a.sh b/sub/a.sh' '--- a/sub/a.sh' '+++ b/sub/a.sh' '@@ -1 +1 @@' \
+  '-echo' '+echo x' '+++ b/other/fake.sh' \
+  'diff --git a/old.sh b/ren/new.sh' 'similarity index 100%' 'rename from old.sh' 'rename to ren/new.sh' >"$work/diff-sub"
+# run_repo <pr>: run the wrapper in the fixture checkout with that diff.
+run_repo() {
+  pushd "$repo" >/dev/null || exit 1
+  GH_DIFF_FILE="$work/diff-sub" CODEX_STUB_OUT="$good" run "$1" code-reviewer
+  popd >/dev/null || exit 1
+}
+has() { grep -qF -- "$1" "$work/stdin"; }
+run_repo 43
+[ "$rc" = 0 ] && jq -e '.variant == "baseline"' "$out" >/dev/null \
+  && has "Read the repository's CLAUDE.md files" && ! has ROOT_CLAUDE && ! has MATCH_DIR_BODY \
+  && ok "an odd PR gets the baseline prompt" || ng "baseline variant"
+run_repo 42
+if [ "$rc" = 0 ] && jq -e '.variant == "scoped"' "$out" >/dev/null && ! has "Read the repository's CLAUDE.md files"; then
+  ok "an even PR gets the scoped prompt"
+else ng "scoped variant"; fi
+for m in ROOT_CLAUDE ROOT_LOCAL SUB_CLAUDE MATCH_DIR_BODY MATCH_ANY_DEPTH_BODY MATCH_BRACE_BODY \
+    MATCH_QUESTION_BODY MATCH_INLINE_BODY GLOBAL_MATCH_BODY REN_CLAUDE 'Always heading' 'Global always' '.claude/rules/always.md'; do
+  has "$m" && ok "scoped prompt holds $m" || ng "scoped prompt lacks $m"
+done
+for m in OTHER_CLAUDE NOMATCH_STAR_BODY NOMATCH_DIR_BODY ALWAYS_BODY GLOBAL_ALWAYS_BODY FM_MARKER SECRET_OUTSIDE; do
+  has "$m" && ng "scoped prompt holds $m" || ok "scoped prompt leaves out $m"
+done
+# Root CLAUDE.md comes before the subdirectory one, and all of it sits inside one marker block.
+cm="$(grep -o 'BEGIN-CONVENTIONS-[0-9a-f]*' "$work/stdin" | head -n 1)"
+if [ -n "$cm" ] && [ "$(grep -c "^END-${cm#BEGIN-}\$" "$work/stdin")" = 1 ] \
+  && [ "$(grep -n -m1 -xF ROOT_CLAUDE "$work/stdin" | cut -d: -f1)" -lt "$(grep -n -m1 -xF SUB_CLAUDE "$work/stdin" | cut -d: -f1)" ] \
+  && [ "$(grep -n -m1 "^$cm\$" "$work/stdin" | cut -d: -f1)" -lt "$(grep -n -m1 -xF ROOT_CLAUDE "$work/stdin" | cut -d: -f1)" ] \
+  && [ "$(grep -n -m1 -xF GLOBAL_MATCH_BODY "$work/stdin" | cut -d: -f1)" -lt "$(grep -n "^END-${cm#BEGIN-}\$" "$work/stdin" | cut -d: -f1)" ]; then
+  ok "conventions sit inside their own marker block, root first"
+else ng "conventions block: $(cat "$work/stdin")"; fi
+# Past the 64 KiB cap a matching rule is listed by path only, and stderr names it.
+{ printf -- '---\npaths:\n  - "sub/**"\n---\nBIG_BODY_START\n'; head -c 70000 /dev/zero | tr '\0' 'x'; printf '\n'; } >"$repo/.claude/rules/zz-big.md"
+run_repo 42
+[ "$rc" = 0 ] && ! has BIG_BODY_START && has '.claude/rules/zz-big.md' && has MATCH_DIR_BODY \
+  && grep -qF 'listed by path only: .claude/rules/zz-big.md' "$work/stderr" \
+  && ok "a convention file past the cap is listed by path and named on stderr" || ng "size cap"
+rm -f "$repo/.claude/rules/zz-big.md"
+rm -rf "$HOME/.claude/rules"
 
 exit "$fail"
