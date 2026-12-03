@@ -258,6 +258,7 @@ out_case "no since key" schema_mismatch "{$hdr,\"findings\":[],\"usage\":null,\"
 out_case "a since that is not hex" schema_mismatch "{$hdr,\"findings\":[],\"usage\":null,\"variant\":\"scoped\",\"trace\":null,\"since\":\"zzzzzzz\"}"
 out_case "a numeric since" schema_mismatch "{$hdr,\"findings\":[],\"usage\":null,\"variant\":\"scoped\",\"trace\":null,\"since\":1234567}"
 out_case "a since too short" schema_mismatch "{$hdr,\"findings\":[],\"usage\":null,\"variant\":\"scoped\",\"trace\":null,\"since\":\"abc12\"}"
+out_case "a since of 41 hex digits" schema_mismatch "{$hdr,\"findings\":[],\"usage\":null,\"variant\":\"scoped\",\"trace\":null,\"since\":\"${sha}a\"}"
 # variant and trace: present, a known variant, and a trace of the documented shape.
 vok="{$hdr,\"findings\":[],\"usage\":null,\"since\":null"
 out_case "no variant key" schema_mismatch "$vok,\"trace\":null}"
@@ -289,6 +290,12 @@ run 42 "$verdict" code-reviewer "$cdi"
 last_rec
 [ "$rc" = 0 ] && check '.codex_scope == "incremental" and .codex_excluded == null and .pairs == ["code-reviewer"]' \
   && ok "a counted output with a since is incremental" || ng "incremental scope: $rec"
+# An upper-case hex since is accepted, like the 40-digit one.
+cdu="$work/codex-upper"; cx_out "$cdu" 42 "$sha" code-reviewer 1 1 1 "$(tr 'a-f' 'A-F' <<<"$sha")"
+run 42 "$verdict" code-reviewer "$cdu"
+last_rec
+[ "$rc" = 0 ] && check '.codex_scope == "incremental" and .codex_excluded == null' \
+  && ok "an upper-case hex since is counted" || ng "upper-case since: $rec"
 # An excluded codex.json (its since is not trusted) takes the scope from stderr.
 fd4="$work/out-excluded-scope"; rm -rf "$fd4"; mkdir -p "$fd4"
 jq -c '.head_sha = "ffff" | .since = null' "$cdi/codex.json" >"$fd4/codex.json"

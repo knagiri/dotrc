@@ -5,6 +5,8 @@ set -euo pipefail
 # run one codex review of a pull request covering every given specialist
 # perspective, and print its findings.
 # codex-review --new-dir -- create a fresh scratch dir and print its path.
+# codex-review --increment <PR#> <sha> <dir> -- write the increment a --since run
+# reviews into <dir>, without starting codex (see below).
 #
 # Each <perspective> names a pr-review-toolkit agent: code-reviewer,
 # pr-test-analyzer, comment-analyzer, silent-failure-hunter or
@@ -43,20 +45,44 @@ set -euo pipefail
 # with the job either. Exit 6 if no dir could be made.
 #
 # --since <sha> (optional, once, anywhere among the arguments) limits the review
-# to what changed after <sha>. The diff is then `git diff <sha> <head>` made in
-# the checkout (with fixed a/ b/ prefixes) instead of `gh pr diff`, and the
-# prompt says it is the part of the PR after <sha>. <sha> is 7 to 40 hex digits
-# (anything else, including a value starting with "-", is bad arguments, exit
-# 1) and is resolved to a full commit id in the checkout. Nothing is fetched:
-# <sha> and the PR head must both be commits of the local checkout, and <sha>
-# must be an ancestor of the head (`git merge-base --is-ancestor`; the head
-# itself counts), else exit 7 and codex is not started. An empty diff (<sha> is
-# the head, or the commits in between cancel out) is bad arguments (exit 1): no
-# empty review is sent to codex. The head is still read before and after as
-# without --since. Once the PR number is valid, the line
-# `codex-review: since: <sha as given>|none` goes to stderr, next to the
-# variant line. Changed files for the scoped variant are read from this diff's
-# headers like from any other.
+# to what changed after <sha>. The diff is then the increment (below) instead of
+# `gh pr diff`, and the prompt says it is the part of the PR after <sha>. <sha> is
+# 7 to 40 hex digits (anything else, including a value starting with "-", is bad
+# arguments, exit 1) and is resolved to a full commit id in the checkout. Nothing
+# is fetched (GIT_NO_LAZY_FETCH=1 keeps a partial clone from fetching a missing
+# object): <sha>, the PR head and origin/<the PR's base branch> must be in the
+# local checkout, and <sha> must be an ancestor of the head (`git merge-base
+# --is-ancestor`; the head itself counts), else exit 7 and codex is not started.
+# A git failure is told from "not an ancestor" in the message (git's own stderr
+# is appended). An empty increment (<sha> is the head, or the commits in between
+# cancel out) is bad arguments (exit 1): no empty review is sent to codex, so a
+# caller that may meet one asks `--increment` first. The head is still read
+# before and after as without --since. Once the PR number and the --since value
+# are valid, the line `codex-review: since: <sha as given>|none` goes to stderr,
+# next to the variant line. Changed files for the scoped variant are read from
+# the increment's headers like from any other diff.
+#
+# The increment is what the PR gained after <sha>, not the plain difference of
+# two points: base updates merged into the PR since <sha> (a merge commit of
+# the base branch, as a re-delegation makes) are not the PR's own change and
+# must not be reviewed. So the diff is `git diff <T> <head>` where T is the tree
+# of `git merge-tree --write-tree <sha> <B>` and B is `git merge-base <head>
+# origin/<base>`: <sha> with the base this PR has taken in so far merged in. With
+# no base merge after <sha>, T is <sha>'s own tree. A conflict or an error of
+# that merge is exit 7. merge-tree writes the merged tree's objects into the
+# checkout's object database (loose objects; no ref, index or working tree
+# changes). The diff has fixed a/ b/ prefixes.
+#
+# --increment <PR#> <sha> <dir> computes that increment and writes it, without
+# running codex: <dir>/increment.diff (the diff) and <dir>/increment.files (its
+# changed paths, one per line, `git diff --name-only`). <dir> must be an existing
+# directory under /tmp or ~/.claude/jobs (a dir made by --new-dir always is). It
+# resolves <sha> like --since and prints nothing on stdout. Exit 0: the increment
+# is non-empty and both files are written. Exit 8: the increment is empty (not a
+# failure; stderr ends with `codex-review: increment: empty`, and neither file
+# is left in <dir>). Exit 1, 2 and 7 as for --since (7 means the caller should fall
+# back to the whole PR), 6 for the setup. Neither the codex login nor the agent
+# definitions are needed.
 #
 # Prompt variant: the prompt comes in two versions, chosen by the parity of the
 # PR number (even: scoped, odd: baseline), so re-running a PR gets the same one
@@ -103,7 +129,8 @@ set -euo pipefail
 #    "variant": "baseline" | "scoped",
 #    "trace": {"turns", "commands", "files_read"} | null,
 #    "since": "<full commit id of --since>" | null}
-# since is null without --since (the whole PR was reviewed). pr and head_sha say which PR state was reviewed, so a stale output can be told
+# since is null without --since (the whole PR was reviewed).
+# pr and head_sha say which PR state was reviewed, so a stale output can be told
 # from a current one. perspectives is the requested list in the given order.
 # findings follow bin/lib/codex-review-schema.json, and each finding's
 # perspective is one of perspectives. usage is codex's token count from the last
@@ -131,9 +158,10 @@ set -euo pipefail
 #     narrowed output schema could not be built, the scratch dir (or the
 #     --new-dir dir) could not be created, or (scoped variant) a rules dir
 #     could not be scanned
-#   7 --since could not be used: the PR head or <sha> is not a commit of the
-#     local checkout (or <sha> is ambiguous), <sha> is not an ancestor of the
-#     head, or git diff failed
+#   7 --since could not be used: the PR head, <sha> or origin/<base> is not in
+#     the local checkout (or <sha> is ambiguous), <sha> is not an ancestor of
+#     the head, or the merge-tree / git diff of the increment failed
+#   8 only with --increment: the increment is empty
 # Any other unexpected failure of a helper command (cp, find, ...) stops the
 # script under `set -e` with that command's status; read stderr, not the code.
 # Every failure prints nothing on stdout, so a failed review can never be read
@@ -215,6 +243,7 @@ fail() {
 usage() {
   echo "usage: codex-review <PR-number> <perspective>[,<perspective>...] [<prohibitions-file>] [--since <sha>]" >&2
   echo "       codex-review --new-dir" >&2
+  echo "       codex-review --increment <PR-number> <sha> <dir>" >&2
   echo "  perspective: ${perspectives// / | }" >&2
   [ "${1:-1}" = 0 ] && exit 0
   fail "${1:-1}" usage "bad arguments"
@@ -262,6 +291,76 @@ if [ "${1:-}" = --new-dir ]; then
   dir="$(mktemp -d -p /tmp codex-review.XXXXXX)" \
     || fail 6 setup "cannot create a dir under /tmp"
   readlink -f "$dir"
+  exit 0
+fi
+
+# view_meta <file> <fields>: gh pr view into <file>, requiring a non-empty headRefOid.
+view_meta() {
+  gh_mise pr view "$pr" --json "$2" >"$1" \
+    && jq -e 'type == "object" and (.headRefOid | type) == "string" and (.headRefOid | length) > 0' "$1" >/dev/null 2>&1
+}
+# git_local <args>: git in the checkout, never fetching a missing object (a
+# partial clone would otherwise go to the network); its stderr is kept in
+# $tmp/git.err for the failure message (gerr).
+git_local() { GIT_NO_LAZY_FETCH=1 git -C "$root" "$@" 2>"$tmp/git.err"; }
+gerr() { tr '\n' ' ' <"$tmp/git.err" 2>/dev/null || true; }
+# compute_increment <since> <head> <base-branch> <out>: write the increment (see
+# "--since") to <out> and set since_full and inc_tree (T). Every failure is exit 7 (since).
+compute_increment() {
+  local want="$1" head="$2" base="$3" out="$4" rc=0 b t
+  git_local rev-parse --verify --quiet --end-of-options "$head^{commit}" >/dev/null \
+    || fail 7 since "the PR head $head is not in the local checkout (nothing is fetched)"
+  since_full="$(git_local rev-parse --verify --quiet --end-of-options "$want^{commit}")" \
+    || fail 7 since "--since commit $want is not in the local checkout (or is ambiguous)"
+  git_local merge-base --is-ancestor --end-of-options "$since_full" "$head" >/dev/null || rc=$?
+  case "$rc" in
+    0) ;;
+    1) fail 7 since "--since commit $since_full is not an ancestor of the PR head $head" ;;
+    *) fail 7 since "could not tell whether --since commit $since_full is an ancestor of the PR head $head (git: $(gerr))" ;;
+  esac
+  # B: the base this PR has taken in so far; T: --since with B merged in, so the
+  # base updates merged after --since drop out of the diff (see "--since").
+  b="$(git_local merge-base "$head" "refs/remotes/origin/$base")" \
+    || fail 7 since "no merge base of the PR head $head and origin/$base in the local checkout (nothing is fetched; git: $(gerr))"
+  t="$(git_local merge-tree --write-tree --no-messages "$since_full" "$b")" \
+    || fail 7 since "merging $b into --since commit $since_full failed or conflicted (git: $(gerr))"
+  inc_tree="${t%%$'\n'*}"
+  git_local diff --no-color --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ \
+      --end-of-options "$inc_tree" "$head" >"$out" \
+    || fail 7 since "git diff of the increment from $inc_tree to $head failed (git: $(gerr))"
+}
+
+if [ "${1:-}" = --increment ]; then
+  [ $# -eq 4 ] || fail 1 usage "--increment takes <PR-number> <sha> <dir>"
+  pr="$2"; since="$3"; incdir="$4"
+  [[ "$pr" =~ ^[0-9]+$ ]] || fail 1 usage "PR number must be numeric (got: $pr)"
+  pr=$((10#$pr))
+  [[ "$since" =~ ^[0-9a-fA-F]{7,40}$ ]] \
+    || fail 1 usage "--since must be a commit id of 7 to 40 hex digits (got: $since)"
+  [ -d "$incdir" ] || fail 1 usage "not a directory: $incdir"
+  under_temp_root "$incdir" \
+    || fail 1 usage "<dir> must be under /tmp or ~/.claude/jobs (got: $incdir)"
+  command -v jq >/dev/null 2>&1 || fail 6 setup "jq is not installed"
+  libdir="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib"
+  # shellcheck source=bin/lib/gh-mise.sh
+  . "$libdir/gh-mise.sh"
+  root="$(gh_mise_repo_root)"
+  gh_mise_use "$root"
+  tmp="$(mktemp -d)" || fail 6 setup "cannot create a scratch dir"
+  trap 'rm -rf "$tmp"' EXIT
+  # Stale output of an earlier run must not outlive this one.
+  rm -f "$incdir/increment.diff" "$incdir/increment.files"
+  view_meta "$tmp/meta" baseRefName,headRefOid || fail 2 gh "gh pr view $pr failed"
+  head_sha="$(jq -r .headRefOid "$tmp/meta")"
+  compute_increment "$since" "$head_sha" "$(jq -r '.baseRefName // ""' "$tmp/meta")" "$tmp/increment.diff"
+  if [ ! -s "$tmp/increment.diff" ]; then
+    echo "codex-review: increment: empty" >&2
+    exit 8
+  fi
+  git_local diff --name-only -z --no-ext-diff --no-textconv --end-of-options "$inc_tree" "$head_sha" \
+    | tr '\0' '\n' >"$tmp/increment.files" || fail 7 since "git diff --name-only of the increment failed (git: $(gerr))"
+  cp "$tmp/increment.diff" "$incdir/increment.diff" && cp "$tmp/increment.files" "$incdir/increment.files" \
+    || fail 6 setup "cannot write into $incdir"
   exit 0
 fi
 
@@ -376,11 +475,6 @@ jq -e -s --argjson ps "$req_json" '
 # and the run is refused. This detects a change during the fetch only: a head
 # that moves A -> B -> A, or GitHub recomputing the diff asynchronously after a
 # push, can leave both reads equal while the diff belongs to another version.
-# view_meta <file> <fields>: gh pr view into <file>, requiring a non-empty headRefOid.
-view_meta() {
-  gh_mise pr view "$pr" --json "$2" >"$1" \
-    && jq -e 'type == "object" and (.headRefOid | type) == "string" and (.headRefOid | length) > 0' "$1" >/dev/null 2>&1
-}
 view_meta "$tmp/meta" title,baseRefName,headRefOid \
   || fail 2 gh "gh pr view $pr failed"
 head_sha="$(jq -r .headRefOid "$tmp/meta")"
@@ -389,19 +483,9 @@ if [ "$has_since" = 1 ]; then
   # The diff is made locally, from commits already in the checkout; nothing is
   # fetched, so a commit that is not there is a failure, not a reason to go to
   # the network.
-  git -C "$root" rev-parse --verify --quiet --end-of-options "$head_sha^{commit}" >/dev/null 2>&1 \
-    || fail 7 since "the PR head $head_sha is not in the local checkout (nothing is fetched)"
-  since_full="$(git -C "$root" rev-parse --verify --quiet --end-of-options "$since^{commit}" 2>/dev/null)" \
-    || fail 7 since "--since commit $since is not in the local checkout (or is ambiguous)"
-  git -C "$root" merge-base --is-ancestor --end-of-options "$since_full" "$head_sha" >/dev/null 2>&1 \
-    || fail 7 since "--since commit $since_full is not an ancestor of the PR head $head_sha"
-  # The prefixes are fixed so that diff.noprefix and the like cannot change the
-  # path headers the changed-file list is read from.
-  git -C "$root" diff --no-color --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ \
-      --end-of-options "$since_full" "$head_sha" >"$tmp/diff" \
-    || fail 7 since "git diff $since_full $head_sha failed"
+  compute_increment "$since" "$head_sha" "$(jq -r '.baseRefName // ""' "$tmp/meta")" "$tmp/diff"
   [ -s "$tmp/diff" ] \
-    || fail 1 usage "the diff from --since $since_full to the PR head $head_sha is empty; nothing to review"
+    || fail 1 usage "the increment from --since $since_full to the PR head $head_sha is empty; nothing to review"
 elif ! gh_mise pr diff "$pr" >"$tmp/diff"; then
   fail 2 gh "gh pr diff $pr failed"
 fi

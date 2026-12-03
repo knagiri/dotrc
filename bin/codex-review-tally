@@ -309,7 +309,8 @@ else
   # The variant a failed run used, from its stderr (null when it says none).
   variant_json="$( { grep -E '^codex-review: variant: (baseline|scoped)$' "$codex_dir/codex.stderr" 2>/dev/null || true; } \
     | tail -n 1 | jq -R -s -c '(capture("variant: (?<v>[a-z]+)") | .v) // null')"
-  # The scope a failed run had, from the since line of its stderr (null when it says none).
+  # The scope a failed run had, from the since line of its stderr (full when it
+  # says none, null when there is no such line).
   scope_json="$( { grep -E '^codex-review: since: ([0-9a-fA-F]{7,40}|none)$' "$codex_dir/codex.stderr" 2>/dev/null || true; } \
     | tail -n 1 | jq -R -s -c 'if test("since: none") then "full" elif test("since: [0-9a-fA-F]") then "incremental" else null end')"
   if [ "$failure" != null ]; then
