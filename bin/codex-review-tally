@@ -88,7 +88,9 @@ set -euo pipefail
 # 400 characters). Without such a line, kind is "unclassified" and the excerpt
 # is the last 400 characters of the stderr on one line; with no codex.stderr, an
 # empty one or one holding only whitespace, kind is "no_stderr" and the excerpt
-# is "". A codex.stderr that cannot be read, or that jq cannot parse, gives kind
+# is "". Informational lines (any `codex-review: ` line other than `failure:`,
+# e.g. the variant and conventions lines) are ignored for both: a stderr made of
+# them alone is no_stderr, and they never appear in the excerpt. A codex.stderr that cannot be read, or that jq cannot parse, gives kind
 # "stderr_unreadable" and the excerpt "" (jq's diagnostic goes to stderr).
 # adopted_by_perspective / not_adopted_by_perspective: the same buckets per
 # perspective. An item is counted under every known perspective its specialist
@@ -252,9 +254,14 @@ codex_failure_json() {
   elif ! grep -q '[^[:space:]]' "$1"; then
     r='{"kind":"no_stderr","excerpt":""}'
   elif ! r="$(jq -R -s -c '
-    (split("\n") | map(select(test("\\S")))) as $lines
-    | ([$lines[] | capture("^codex-review: failure: (?<kind>[a-z_]+): (?<msg>.*)$")] | last) as $f
+    (split("\n") | map(select(test("\\S")))) as $all
+    # codex-review always prints informational lines (variant, conventions, ...)
+    # that say nothing about why codex failed; drop them before deciding
+    # no_stderr / unclassified so those kinds keep their meaning.
+    | ($all | map(select((test("^codex-review: ") and (test("^codex-review: failure: ") | not)) | not))) as $lines
+    | ([$all[] | capture("^codex-review: failure: (?<kind>[a-z_]+): (?<msg>.*)$")] | last) as $f
     | if $f then {kind: $f.kind, excerpt: ($f.msg | .[0:400])}
+      elif ($lines | length) == 0 then {kind: "no_stderr", excerpt: ""}
       else {kind: "unclassified", excerpt: ($lines | join(" ") | .[-400:])} end' "$1")"; then
     r='{"kind":"stderr_unreadable","excerpt":""}'
   elif grep -q '^codex-review: failure: ' "$1"; then

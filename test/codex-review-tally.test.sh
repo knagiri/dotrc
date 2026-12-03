@@ -171,6 +171,11 @@ grep -qF 'codex failure: no_stderr' "$work/stderr" && ok "the failure kind is al
 # The save is always `2>`, so an empty stderr file is the likelier case.
 fail_case "an empty stderr file" empty "" '.codex_failure == {"kind": "no_stderr", "excerpt": ""}'
 fail_case "a whitespace-only stderr file" none "$(printf ' \n\n')" '.codex_failure == {"kind": "no_stderr", "excerpt": ""}'
+# Informational stderr lines (variant, conventions) do not count as output.
+fail_case "only a variant line" none "$(printf '%s\n' 'codex-review: variant: scoped')" '.codex_failure == {"kind": "no_stderr", "excerpt": ""}'
+fail_case "variant line mixed with a codex error" empty \
+  "$(printf '%s\n' 'codex-review: variant: scoped' 'codex-review: conventions: 3 rules' 'jq: error: boom')" \
+  '.codex_failure == {"kind": "unclassified", "excerpt": "jq: error: boom"}'
 # The excerpt of a failure line is cut at 400 characters, keeping the start.
 fail_case "a long failure line keeps its head" empty "$(printf 'codex-review: failure: other: HEAD%0500d\n' 0)" \
   '.codex_failure.kind == "other" and (.codex_failure.excerpt | length) == 400 and (.codex_failure.excerpt | startswith("HEAD0"))'
