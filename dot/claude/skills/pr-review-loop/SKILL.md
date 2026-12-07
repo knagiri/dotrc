@@ -845,6 +845,8 @@ thread の resolve は reply コメントの投稿とは別物で、`gh-commands
 > - `findings_to_fix` の `origin`: bot 由来で `thread_id` が `null` の finding にだけ付ける
 >   （`review_body` / `comment`）。それ以外は付けないか `null`。
 > - `findings_to_fix`: 修正役に渡す findings（無ければ空配列）。`detail` は修正に足る具体性で。
+>   指摘の出所が付けていた確度の注記（「未確認」「記憶による」等）は落とさず `detail` に残す
+>   （落ちると、修正役が未検証の主張を成果物へ断定で書く。`evidence-over-guesswork.md` §6）。
 >   `thread_id` は由来 thread の node id（無ければ `null`）。
 > - `findings_gated`: この PR では直さない findings（無ければ空配列）。`reason_gated` に理由を書く。
 >   `blocker` は merge を止めるべきか（人間の判断待ち = `true`、妥当でないと却下しただけ = `false`）。
