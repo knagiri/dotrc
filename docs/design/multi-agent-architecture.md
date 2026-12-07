@@ -1,0 +1,248 @@
+# dotrc マルチエージェント化設計（Claude Code × Antigravity CLI）
+
+## 目的
+
+単一 AI（Claude Code）への依存リスクを下げつつ、Claude Code と Antigravity CLI（`agy`）を補完し合わせて token 消費を役割ごとに最適化する。
+
+狙いは両方を同じように二重運用することではない。対話の窓口はユーザーが案件や残枠に応じて Claude と `agy` のどちらを選んでも機能する状態にし、その裏側で各工程（委譲実装・PR レビュー・セカンドオピニオン・issue 巡回）を最適な agent へ設定ベースで振り分ける。あわせて、Claude ⇔ `agy` 間でセッションの文脈を引き継ぐ経路を用意し、枠の逼迫やフェーズ切替時の移行を滑らかにする。
+
+## 目標・非目標
+
+目標:
+
+- Claude Code と `agy` のどちらも対話窓口になり得て、1 本の統一台帳（`agent-queue`）と 1 つの picker（`C-q q` / `C-q Q`）で横断管理できる
+- 役割ごとの担当 agent をマシンローカル設定で宣言でき、モデル性能の変化や残枠に応じてコード変更なしで入れ替えられる
+- 実装と別ファミリーの agent によるクロスレビュー・セカンドオピニオンを、Codex 一本化に依存せず Claude ↔ `agy` の 2 軸で回せる
+- Claude ⇔ `agy` 間で作業セッションを構造化サマリ経由で引き継げる（`agent-session handoff`）
+- コマンドは中立名（`agent-*`）を正典とし、旧名（`claude-*`）は互換 symlink で既存手順を壊さずに移行できる
+
+非目標:
+
+- `claude-digest`（朝の日報）のマルチエージェント対応（廃止方針のため本設計の対象外とし、別タスクで撤去する）
+- Codex へのレビュー一本化（既存の `codex-review` は現状維持のまま触れない）
+- Gemini CLI（`gemini`）への同時対応（provider 抽象により将来の追加余地は残す）
+- Claude Code 固有機能（`claude --bg` 等）の廃止
+- Antigravity IDE / Antigravity 2.0 デスクトップアプリの統合管理（対象は tmux 上の CLI 開発フローに限る）
+
+## 役割分担とルーティング
+
+モデル間の優劣は更新で入れ替わるため、役割から agent への割り当てはコードに埋め込まず、`${XDG_CONFIG_HOME:-$HOME/.config}/dotrc/config`（[dotrc-machine-config.md](dotrc-machine-config.md)、`bin/lib/dotrc-config.sh`）に置く。値は `claude` / `agy` / `inherit`（呼び出し元と同じ）/ `opposite`（呼び出し元と逆）を採る。
+
+| 役割 | 設定キー | 既定の目安 | 狙い |
+|---|---|---|---|
+| 共通フォールバック | `AGENT_DEFAULT` | `claude` | 呼び出し元を判別できない非対話経路の既定値 |
+| 対話・設計・統括 | （起動コマンドで選択） | `claude` / `agy` を選択 | 大規模調査・並列進行は `agy`、厳密制約の伴走は `claude` |
+| 委譲実装（`agent-worktree`） | `AGENT_ROLE_DELEGATE` | `inherit` または `agy` | 最大の token 消費源。`--agent` 指定で案件難度ごとに上書き可 |
+| PR レビュー（`pr-review-loop`） | `AGENT_ROLE_REVIEW` | `opposite` | 実装側と逆の agent によるクロスレビューで token 分散と盲点検出を両立 |
+| セカンドオピニオン（`second-opinion`） | `AGENT_ROLE_SECOND_OPINION` | `opposite` | 行き詰まり診断を異種モデルへ外部化 |
+| 観測 issue 巡回（`issue-crawl`） | `AGENT_ROLE_CRAWL` | `agy` | 日次クラスタリングの固定消費を Gemini 側へ逃がす |
+| 切り出し（`agent-spinoff`） | `AGENT_ROLE_SPINOFF` | `inherit` | 呼び出し元と同じ UI を維持しつつ `--agent` で切替可 |
+
+解決順はどのコマンドでも揃える。
+
+1. 明示フラグ `--agent <claude|agy>`
+2. 役割設定キー（`dotrc_config AGENT_ROLE_<ROLE>`。同名 env → config ファイル → 既定）
+   - `inherit`: `ANTIGRAVITY_CONVERSATION_ID` が非空なら `agy`、`CLAUDE_CODE_SESSION_ID` が非空なら `claude`、どちらも空なら `AGENT_DEFAULT`
+   - `opposite`: 呼び出し元が `claude` なら `agy`、`agy` なら `claude`、判別不能なら `AGENT_DEFAULT`
+3. `AGENT_DEFAULT`（未設定時の最終フォールバックは `claude`）
+
+## 命名と互換移行
+
+`bin/` 配下のエージェント操作コマンドは中立名へ統一し、旧名はリポジトリ管理下の相対 symlink として残す。すでにエージェント非依存のコマンド（`gh-*`, `git-reap-gone`, `git-wt-stash`, `ghq-tmux-session`, `codex-review*`, `db-query`）は名称を変えない。
+
+| 正典 | 互換 symlink | 備考 |
+|---|---|---|
+| `bin/agent-queue` | `bin/claude-queue` | ソースは `src/agent-queue/`。`Makefile` と `githooks/post-merge` も追従 |
+| `bin/agent-worktree` | `bin/claude-worktree` | `--agent claude\|agy` 追加 |
+| `bin/agent-stop-bg` | `bin/claude-stop-bg` | 対象 session の `agent` 列に応じて停止経路を分岐 |
+| `bin/agent-spinoff` | `bin/claude-spinoff` | `--agent claude\|agy` 追加 |
+| `bin/agent-review` | `bin/claude-review` | `--agent claude\|agy` 追加 |
+| `bin/agent-review-once` | （新規） | クロスレビュー / セカンドオピニオン用の read-only 単発実行ラッパー |
+| `bin/agent-session` | `bin/claude-session` | 既存 `export`/`import` に加え、異種移行用の `handoff` を追加 |
+
+台帳 DB と環境変数の互換性は次のように保つ。
+
+- 環境変数は `AGENT_QUEUE_DB` → `CLAUDE_QUEUE_DB` の順で参照する（`AGENT_QUEUE_ASCII` / `AGENT_QUEUE_DEBUG` も旧 `CLAUDE_QUEUE_*` へフォールバック）。
+- 既定 DB パスは新規環境では `${XDG_STATE_HOME:-$HOME/.local/state}/agent-queue/session-queue.db` とする。新パスが未作成で `~/.claude/session-queue.db` が実在する既存環境では旧パスを使い続け、無停止で引き継ぐ。
+
+## 全体構成
+
+```mermaid
+flowchart TB
+  Config["dotrc/config (役割ルーティング設定)"]
+
+  subgraph L1["1. Harness 共有・展開 (bin/deploy.sh)"]
+    Shared["dot/agent/ (AGENTS.md / 共通 rules / skills)"]
+    ClaudeDot["dot/claude/ -> ~/.claude/"]
+    GeminiDot["dot/gemini-config/ -> ~/.gemini/config/"]
+    AgyCli["dot/agy-cli/ -> ~/.gemini/antigravity-cli/"]
+    Shared --> ClaudeDot
+    Shared --> GeminiDot
+  end
+
+  subgraph L2["2. 統一台帳 (src/agent-queue)"]
+    Hook["hook 受信 (Claude / agy 正規化)"]
+    DB["SQLite 台帳 (sessions.agent 列)"]
+    Provider["internal/provider (claude / agy adapter)"]
+    Picker["tmux status-right / picker (C-q q, Q) / nav"]
+    Watch["agent-queue watch (reconcile / 休眠 / PR 監視)"]
+    Hook --> DB
+    DB --> Picker
+    DB --> Watch
+    Provider --> Picker
+    Provider --> Watch
+  end
+
+  subgraph L3["3. 委譲・クロスレビュー・引き継ぎ"]
+    WT["agent-worktree"]
+    RevOnce["agent-review-once (read-only 異種実行)"]
+    Handoff["agent-session handoff (Claude <=> agy)"]
+    WT --> DB
+    Handoff --> DB
+  end
+
+  subgraph L4["4. 日次自動化"]
+    Crawl["issue-crawl (AGENT_ROLE_CRAWL -> agent-worktree)"]
+    Crawl --> WT
+  end
+
+  Config --> WT
+  Config --> RevOnce
+  Config --> Crawl
+```
+
+## 1. Harness 共有と展開
+
+### 単一ソース構造
+
+共通規範と手順の二重管理を避けるため、`dot/` を共通層と agent 固有層に分ける。
+
+| 配置 | 役割 | 展開先（`bin/deploy.sh`） |
+|---|---|---|
+| `dot/agent/AGENTS.md` | 両 agent 共通のグローバル指示（応答言語・出力の簡潔さ等） | `~/.gemini/config/AGENTS.md` および `~/.claude/AGENTS.md` |
+| `dot/agent/rules/` | 両 agent 共通の規範 | `~/.claude/rules/` および `~/.gemini/config/rules/` |
+| `dot/agent/skills/` | 両 agent 共通のワークフロー skill | `~/.claude/skills/` および `~/.gemini/config/skills/` |
+| `dot/claude/` | Claude 固有（`CLAUDE.md`、`settings.json`、`agents/*.md`、Claude 固有 rule） | `MergeLinkMap` → `~/.claude/` |
+| `dot/gemini-config/` | Antigravity 共通（`hooks.json`、`agents/*.md`、`rules/agy-settings.md`） | `MergeLinkMap` → `~/.gemini/config/` |
+| `dot/agy-cli/` | Antigravity CLI 固有（`settings.json`） | `MergeLinkMap` → `~/.gemini/antigravity-cli/` |
+
+`~/.gemini/antigravity-cli/` にはランタイム管理領域（`bin/`, `brain/`, `builtin/`, `conversations/`, `daemon/`）が同居するため、`~/.claude/` と同じくディレクトリ丸ごとではなく `MergeLinkMap` でエントリ単位に展開する。
+
+### `AGENTS.md` と `CLAUDE.md` の乖離抑止
+
+正典を常に `AGENTS.md` 1 本に統一し、`CLAUDE.md` 側には Claude Code の `@AGENTS.md` インポート構文だけを置く。生成スクリプトや二重編集を排除することで乖離を構造的に防ぐ。
+
+- リポジトリルート（`dotrc`）: 規約本文を `AGENTS.md` に移し、`CLAUDE.md` は `@AGENTS.md` の 1 行だけにする。`agy` は `AGENTS.md` を直接読み込み、Claude Code は `CLAUDE.md` から `@AGENTS.md` を展開して同じ本文を読む。
+- グローバル: `dot/agent/AGENTS.md` を `~/.gemini/config/AGENTS.md` と `~/.claude/AGENTS.md` の両方へ symlink し、`dot/claude/CLAUDE.md` は先頭に `@AGENTS.md` を置いて Claude 固有の注記（モデル特有の verbosity 抑制等）だけを下に残す。
+
+### Git 安全ガードの両対応
+
+- `githooks/pre-commit`（main working tree の統合先 branch への直接 commit 拒否）: 現行は `CLAUDECODE` 環境変数のみを判定しているため、`agy` が設定する `ANTIGRAVITY_AGENT`（非空）も対象に加える。
+- worktree 共有 `git stash` の保護: `bin/git-wt-stash` による worktree 単位の分離（生の `git stash` を deny、`git-wt-stash` を allow）へ移行する方針のため、`PreToolUse` の git-guard スクリプトは持たない。`dot/agy-cli/settings.json` 側にも同じく `command(git stash)` の deny と `command(git-wt-stash)` の allow を置く。
+
+### Agent 固有の差異への対処
+
+- Rules の frontmatter 差: `agy 1.5.25` の実測では、`AGENTS.md` は frontmatter 無しで常に読まれる一方、`rules/*.md` は frontmatter 無しや Claude の `paths:` 形式を黙って無視する（`trigger: always_on` と `trigger: model_decision` + `description:` がロードされ、`trigger: glob` は `read_file` では発火しなかった）。したがって `dot/agent/rules/` は Claude 形式のまま単一管理し、`bin/deploy.sh` が `~/.gemini/config/rules/` へ展開する際に frontmatter を変換して書き出す（無指定 → `trigger: always_on`、`paths:` 付き → `trigger: model_decision` + `description:`）。
+- Subagent 定義: Antigravity の `agents/*.md` は `subagent: true`, `mainAgent: false`, `tools: [...]` を要求し、`model` フィールドを持たない（`invoke_subagent` の `Model` 引数 `pro` / `flash` / `flash_lite` で指定）。共通スキル本文では上位 tier / 標準 tier / 軽量 tier の役割名で記述し、各 agent 固有の対応表を 1 箇所に集約する。
+- Permissions（`dot/agy-cli/settings.json`）: `dot/claude/settings.json` と同じ最小権限ポリシー（`gh-*` / `agent-*` / `git-reap-gone` / `git-wt-stash` / 検証コマンドを allow、`.env` 読み取りや `git stash` / `git push -f` 等を deny）を Antigravity の `command(...)` / `read_file(...)` / `write_file(...)` 形式で定義する。`agy 1.5.25` の実測で `write_file(**)` はパスにマッチせず素通りし、`write_file(*)`（単一 `*`）がハードブロックしたため、パスワイルドカードには単一 `*` を使う。
+
+## 2. 統一セッション台帳（`src/agent-queue`）
+
+### スキーマ拡張と Provider 抽象
+
+既存の 2 軸状態モデル（作業軸 `done_at` / プロセス軸 `terminated_at`。[claude-queue-lifecycle.md](claude-queue-lifecycle.md)）を維持したまま、`sessions` テーブルに `agent TEXT NOT NULL DEFAULT 'claude'` 列を追加する（既存行は migration で `'claude'` 扱い）。agent 固有処理は `internal/provider` interface へ隔離する。
+
+| 責務 | `claude` provider | `agy` provider |
+|---|---|---|
+| Hook payload 正規化 | snake_case (`session_id`, `transcript_path`, `hook_event_name`) | camelCase (`conversationId`, `rootConversationId`, `transcriptPath`, `hookEventName`, `lastUserInput`) |
+| 自分の session ID 環境変数 | `CLAUDE_CODE_SESSION_ID` | `ANTIGRAVITY_CONVERSATION_ID` |
+| 生存確認（reconcile） | `claude agents --json` | `tmux list-panes` + pane 配下の単一 `agy` プロセス（`/proc`）確認 |
+| タイトル抽出（`label`） | transcript 末尾 `ai-title` / 初回 `user` | `agy conversations list` の AI タイトル、または transcript の `USER_INPUT`（`<USER_REQUEST>` 抽出） |
+| 実在確認（resume 前） | transcript jsonl + cwd | `~/.gemini/antigravity-cli/conversations/<id>.db` + cwd |
+| 再開コマンド | `claude --resume <id> [msg]` / `claude --bg --resume <id> [msg]` | `agy --resume <id>` / PR 監視配送時は `agy --resume <id> -i "<msg>"` |
+| 休眠時の停止 | interactive: SIGTERM + pane 閉鎖 / bg: `claude stop` | SIGTERM + pane 閉鎖（表示中 window は skip） |
+
+`agy` のプロセスと resume に関して実測で得た前提を設計に組み込む。tmux pane 内の `agy` は pane の shell（`bash`）直下に単一プロセス（`comm == "agy"`）として動くため、`/proc` 走査で pane と生存を確定できる。また、`agy --resume <不在 ID> -p "..."` は exit 1 で落ちる一方、対話形 `agy --resume <不在 ID> -i "..."` はそのまま新規セッションを開いてしまうため、picker と PR 監視は resume 前に必ず `conversations/<id>.db` の実在を確認する。
+
+### `agy` の Hook マッピングと欠落イベントへの対処
+
+`~/.gemini/config/hooks.json` から `agent-queue hook --agent agy <Event>` を呼ぶ。`PreToolUse` は空 JSON `{}` を返すとツール実行を deny する仕様のため、`agent-queue` の追跡には登録しない。
+
+- `SessionStart` → `working`（+ 同 `$TMUX_PANE` の他 live session を `ForcedEnd`）
+- `PreInvocation` → `working`（`UserPromptSubmit` 相当。PR 監視の配送確認イベントにも使う）
+- `PostToolUse` → `working`
+- `Stop` → `idle_done`
+
+hook 側では次の 2 つのフィルタを必ず通す。
+
+- subagent 除外: `conversationId != rootConversationId` の payload は subagent 由来なので無視する。
+- 非対話 `-p` 隔離: `agy -p` でも `hooks.json` が発火し `$TMUX_PANE` を継承するため、`agent-review-once` や `issue-crawl` 等の `-p` 呼び出し側は `env -u TMUX_PANE AGENT_QUEUE_IGNORE=1` を付けて起動し、hook 側は `AGENT_QUEUE_IGNORE=1` なら即終了する（呼び出し元 pane の L3 `ForcedEnd` 誤発火と台帳汚染を防ぐ）。
+
+`agy` に存在しない 2 つの hook は推測で補わず、次の規則で扱う。
+
+1. `PermissionRequest` 不在: `agy` では `working` / `idle_done` / `gone` で運用し、将来 `agy` に該当イベントが追加された時点で adapter に足す。
+2. `SessionEnd` 不在: プロセス軸の `gone` 化は `reconcile`（picker 起動時・`watch` 定期実行）と同 pane 次回 `SessionStart` の `ForcedEnd` が担う。作業軸の `done` 化は推測せず、picker の `ctrl-x`、`agent-queue done`、`agent-stop-bg` の明示操作に限る。
+3. provider 独立 reconcile: 片方の provider の生存確認が失敗しても、もう片方の session は道連れにせず独立して reconcile する。
+
+### Picker 表示と `annotate`
+
+- 既存の隠し列（6〜9 列目）のインデックス契約を壊さないよう、agent 識別タグ（`[C]` / `[G]`）は 1 列目または title 列先頭へ置き、fzf の `--nth` 検索対象に含める。
+- `agent-queue pin` / `memo` / `unpin` / `follow` / `unfollow` は `--session` 省略時に `CLAUDE_CODE_SESSION_ID` → `ANTIGRAVITY_CONVERSATION_ID` の順で解決する。
+
+## 3. 委譲・クロスレビュー・セッション引き継ぎ
+
+### `agent-worktree`（委譲）と `agent-spinoff`（切り出し）
+
+worktree 作成（`<main-top>/.worktrees/<name>`）・`git fetch`・base 解決・`--seed`・`.claude/worktree-seed`（`.agent/worktree-seed` 併用）・`/.delegate/` exclude 登録・`mise exec -C` は両 agent で共通化する（[claude-tmux-worktree.md](claude-tmux-worktree.md)）。
+
+| 項目 | `--agent claude` | `--agent agy` |
+|---|---|---|
+| 無人委譲（既定） | `claude --bg --permission-mode auto` | detached tmux session (`<repo>_<name>`) 内で `agy -i "<prompt>"`（対話モードの既定が Auto mode） |
+| 人間同席（`--tmux`） | detached tmux session 内で `claude --permission-mode acceptEdits` | detached tmux session 内で `agy --mode accept-edits -i "<prompt>"` |
+| 親子 link 記録 | banner の short ID で `agent-queue link` | 起動 env（`AGENT_DELEGATOR_SESSION_ID`, `AGENT_DELEGATE_REPO`, `AGENT_DELEGATE_BRANCH`）を子へ渡し、初回 `SessionStart` hook が自動 `link` |
+| 停止・完了 | `agent-stop-bg <id>`（`done` + `claude stop`） | `agent-stop-bg <id>`（`done` + 該当 pane/プロセスの SIGTERM 停止） |
+| 切り出し（`agent-spinoff`） | `CLAUDE_CODE_*` 剥離 + detached tmux window | `ANTIGRAVITY_*` 剥離 + detached tmux window（`agy -i "<prompt>"`） |
+
+`agy` の `-p` と `-i` はプロンプト文字列をフラグ値として取るため、常に `-i "<prompt>"` / `-p "<prompt>"` の形で渡す。
+
+完了報告は Claude 同士の委譲では引き続き `SendMessage` も併用しつつ、`agy` 委譲および異種エージェント委譲（Claude ↔ `agy`）では `.delegate/report.md`（構造化報告）＋ `agent-queue memo`（要約・PR URL）を共通プロトコルとする。
+
+### クロスレビュー・セカンドオピニオン（`bin/agent-review-once`）
+
+`codex-review`（[codex-specialist-review.md](codex-specialist-review.md)）の安全設計を踏襲し、read-only・ephemeral・構造化出力固定の異種 agent 呼び出しラッパー `bin/agent-review-once` を設ける。
+
+- 用途: `pr-review-loop` の専門レビュー / 判定役（`AGENT_ROLE_REVIEW=opposite`）および `second-opinion`（`AGENT_ROLE_SECOND_OPINION=opposite`）で異種 agent を単発実行する。
+- allowlist 境界: 素の `agy -p *` / `claude -p *` は allow せず、`agent-review-once *` のみを allow する。
+- read-only と構造化出力: `agy` 側は `env -u TMUX_PANE AGENT_QUEUE_IGNORE=1 agy --sandbox --settings '{"permissions":{"deny":["write_file(*)"]}}' --output-format json --json-schema <schema> -p "<prompt>"` で実行する（`--mode plan` はソフト延期のためハード境界に使わない）。
+- 独立性: PR 番号や一時ディレクトリ配下のブリーフファイルのみを受け取り、author の意図や HOW を渡さない。
+- 観点粒度の柔軟性: 観点指定は単一観点・複数観点まとめの双方を受けられる形にし、1 観点ずつの指摘の深さと 1 回まとめの token 効率を Claude / Gemini AI Ultra の実枠で観測して選べるようにする。
+- 失敗の扱い: 非 0・タイムアウト・スキーマ不一致では空結果を返さず非 0 で終わり、呼び出し側の同一 agent subagent へフォールバック可能にする。
+
+### Claude ⇔ `agy` セッション移行（`agent-session handoff`）
+
+両 CLI の内部セッションストア形式は非互換かつ非公開契約のため、生ファイルの直接相互変換は行わず、構造化サマリによる引き継ぎを正典とする。生の直近やり取りを丸ごと転載すると移行先のコンテキストを冗長に圧迫するため、要約済みの構造化サマリだけを渡す前提にする。
+
+```
+agent-session handoff [--to claude|agy] [--mark-done] [--launch] [<session-id>]
+```
+
+1. 事実収集とサマリ生成: 対象セッション（Claude の `projects/*/<id>.jsonl` または `agy` の `brain/<id>/.system_generated/logs/transcript.jsonl`）から、git 状態（repo / worktree / branch / `git status` / 直近 commit）を決定論的に収集し、軽量モデルによる要約で構造化サマリ（最初の依頼、主要な決定事項・HOW と制約、実施済み変更と関連ファイル、残タスク・未解決の質問、元 transcript への read-only ポインタ）を生成する。
+2. 保存: 生成したサマリを `${XDG_STATE_HOME:-$HOME/.local/state}/agent-handoffs/<repo>/<timestamp>-<short-id>.md` に保存する（repo 外配置で `git status` を汚さない）。
+3. 移行先起動: `--launch` 指定時は同じ cwd の正準 tmux session に新 window を開き、移行先 agent へサマリファイルを読んで引き継ぐ初期プロンプトを渡して起動する。`--mark-done` 指定時は移行元を `agent-queue done` で閉じる。
+4. picker 連携: `agent-queue picker` に移行キー（例: `ctrl-s`）を割り当て、選択中セッションを反対側の agent へ 1 操作で引き継げるようにする。
+
+## 4. 日次自動化（`issue-crawl` / systemd units）
+
+`claude-digest` は廃止対象のため含めず、日次自動化は `issue-crawl` と `agent-queue-watch` に絞る。
+
+- `issue-crawl`（[agent-issue-workflow.md](agent-issue-workflow.md)）: クラスタリング実行を `AGENT_ROLE_CRAWL`、グループ委譲を `agent-worktree --global`（`AGENT_ROLE_DELEGATE` に従う）へ切り替える。`agy` 委譲時の無人起動ゲートは `claude-queue daemon-running` ではなく既存 tmux server の生存確認とし、systemd service の環境変数を新規 server へ持ち込まない既存の不変条件を維持する。
+- systemd user units: `dot/systemd-user/agent-queue-watch.{service,timer}` へ移行し、`issue-crawl.service` は内部呼び出しを `agent-*` へ更新する。
+
+## 段階的な移行順（依存関係）
+
+各段階は独立した PR として検証・merge する。既存の保証を落とさないよう、移動・置き換えの前に旧側の暗黙保証を列挙する（`removal-inventory.md`）。
+
+1. **Phase 1（Harness 共通化と役割設定基盤）**: `dot/agent/`（`AGENTS.md`, 共通 rules / skills）、`dot/gemini-config/`、`dot/agy-cli/` の構成整備と `bin/deploy.sh` 拡張（`rules/*.md` frontmatter 変換含む）、`dotrc` ルートの `AGENTS.md` 化と `CLAUDE.md` の `@AGENTS.md` 参照化、`githooks/pre-commit` の `ANTIGRAVITY_AGENT` 対応、`bin/lib/agent-role.sh` 追加、各種テスト拡張。
+2. **Phase 2（`agent-queue` マルチエージェント化）**: `src/claude-queue` → `src/agent-queue`、`bin/claude-queue` 互換 symlink、`sessions.agent` 列と `internal/provider`（`claude` / `agy`）導入、`agy` hook 受信・subagent/print フィルタ・タイトル抽出・tmux/proc ベース reconcile・picker 表示と `agy --resume` 到達・`ANTIGRAVITY_CONVERSATION_ID` 解決・休眠・PR 監視自動再開。
+3. **Phase 3（委譲・クロスレビュー・引き継ぎ）**: `agent-worktree` / `agent-stop-bg` / `agent-spinoff` / `agent-review` の実装と旧名互換 symlink、`bin/agent-review-once` と `pr-review-loop` / `second-opinion` のクロスレビュー対応、`bin/agent-session handoff` と picker 連携、共通スキルの `agent-*`・モデル tier 抽象化。
+4. **Phase 4（日次自動化のマルチエージェント化）**: `issue-crawl` の `AGENT_ROLE_CRAWL` 対応と tmux server ゲート、`dot/systemd-user/` ユニット移行。
