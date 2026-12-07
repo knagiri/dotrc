@@ -42,5 +42,5 @@ API の description / spec・rule）へ、裏を取っていない事実を断�
 
 - `dot/claude/rules/evidence-over-guesswork.md` §6「成果物に断定で書く文は、出所と文の形を問わず裏を取る」
 - `dot/claude/skills/implement-and-review/SKILL.md` 手順 2「委譲された HOW の事実主張は書き写す前に裏を取る」（§6 への参照に変更）
-- `dot/claude/skills/pr-review-loop/SKILL.md` 判定 subagent prompt の `findings_to_fix` の `detail`
+- `dot/claude/skills/pr-review-loop/SKILL.md` 判定 subagent prompt の「確度の注記」（修正役へ渡る文面全般）
 - `dot/claude/skills/delegate-to-worktree/SKILL.md` 手順 2「自己完結プロンプトを組む」
