@@ -21,8 +21,9 @@ trap 'sandbox_cleanup; rm -rf "$tmp"' EXIT
 
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t \
        GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
-# The suite itself may run under Claude Code; each case sets CLAUDECODE itself.
-unset CLAUDECODE
+# The suite itself may run under Claude Code or Antigravity CLI; each case sets
+# the agent env var itself.
+unset CLAUDECODE ANTIGRAVITY_AGENT
 
 check() {  # check <description> <0-or-1>
   if [ "$2" = 0 ]; then echo "ok: $1"; else echo "FAIL: $1"; fail=1; fi
@@ -34,7 +35,8 @@ check() {  # check <description> <0-or-1>
 # removing one changes nothing there); nofallback replaces the main fallback
 # with a no-op instead of deleting it.
 mut="$tmp/mutants"; mkdir -p "$mut"
-grep -v '^\[ -n "\${CLAUDECODE:-}" \] || exit 0$' "$hook" >"$mut/noenv"
+grep -v '# agent-env@dotrc' "$hook" >"$mut/noenv"
+sed 's| || \[ -n "\${ANTIGRAVITY_AGENT:-}" \]||' "$hook" >"$mut/noagyenv"
 grep -v '^\[ "\$common" = "\$gitdir" \] || exit 0$' "$hook" >"$mut/nocommon"
 grep -v '^\[ -d "\$top/.git" \] || exit 0$' "$hook" >"$mut/nodotgit"
 grep -v '^\[ -d "\$top/.git" \] || exit 0$' "$mut/nocommon" >"$mut/nolinked"
@@ -43,7 +45,7 @@ sed 's|^\[ -n "\$target" \] \|\| target=main$|:|' "$hook" >"$mut/nofallback"
 grep -v '^git remote get-url origin ' "$hook" >"$mut/noorigin"
 grep -v '^git rev-parse -q --verify HEAD ' "$hook" >"$mut/nohead"
 chmod +x "$mut"/*
-for m in noenv nocommon nodotgit nolinked nobranch nofallback noorigin nohead; do
+for m in noenv noagyenv nocommon nodotgit nolinked nobranch nofallback noorigin nohead; do
   check "mutant '$m' really differs from the hook" \
     "$(if ! cmp -s "$hook" "$mut/$m"; then echo 0; else echo 1; fi)"
 done
@@ -107,7 +109,14 @@ s_main() {
   try_commit "$tmp/main-$1/work" 1
 }
 
-# Same repo, no CLAUDECODE (a human's commit).
+# Main working tree on the integration branch, under Antigravity CLI.
+s_agy_main() {
+  clone_with_remote "$tmp/agy-$1" main
+  link_hook "$tmp/agy-$1/work" "$2"
+  ANTIGRAVITY_AGENT=1 try_commit "$tmp/agy-$1/work" ""
+}
+
+# Same repo, neither CLAUDECODE nor ANTIGRAVITY_AGENT (a human's commit).
 s_human() {
   clone_with_remote "$tmp/human-$1" main
   link_hook "$tmp/human-$1/work" "$2"
@@ -219,7 +228,8 @@ expect "main working tree on the integration branch under Claude Code is refused
 check "the refusal says to branch off with git switch -c, cites §5, and forbids --no-verify" \
   "$(if grep -qF 'git switch -c <branch>' "$tmp/last.err" && grep -qF 'session-scope.md §5' "$tmp/last.err" \
        && grep -qF -- '--no-verify' "$tmp/last.err"; then echo 0; else echo 1; fi)"
-expect "without CLAUDECODE the commit lands" landed "$(s_human real "$hook")"
+expect "main working tree on the integration branch under Antigravity CLI is refused" refused "$(s_agy_main real "$hook")"
+expect "without CLAUDECODE or ANTIGRAVITY_AGENT the commit lands" landed "$(s_human real "$hook")"
 expect "a feature branch in the main working tree lands" landed "$(s_feature real "$hook")"
 expect "a linked worktree on a feature branch lands" landed "$(s_linked_feature real "$hook")"
 expect "a linked worktree on the integration branch lands" landed "$(s_linked_main real "$hook")"
@@ -233,7 +243,8 @@ expect "on main while origin/HEAD is trunk lands" landed "$(s_main_while_trunk r
 expect "origin/HEAD unset, on main is refused" refused "$(s_no_origin_head real "$hook")"
 
 # --- discrimination: each mutant must fail the scenario its condition covers -
-expect "control: without the CLAUDECODE check, a human's commit is refused" refused "$(s_human noenv "$mut/noenv")"
+expect "control: without the agent-env check, a human's commit is refused" refused "$(s_human noenv "$mut/noenv")"
+expect "control: without the ANTIGRAVITY_AGENT check, an Antigravity CLI commit lands" landed "$(s_agy_main noagyenv "$mut/noagyenv")"
 expect "control: without either half of a, a linked worktree on main is refused" refused "$(s_linked_main nolinked "$mut/nolinked")"
 expect "control: without the .git directory check, a submodule on main is refused" refused "$(s_submodule nodotgit "$mut/nodotgit")"
 expect "control: without the branch check, a feature branch is refused" refused "$(s_feature nobranch "$mut/nobranch")"
