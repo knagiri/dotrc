@@ -25,12 +25,12 @@ paths:
 
 | 対象 | 挙動 | 結果 |
 |---|---|---|
-| `MergeLinkMap` に載るもの（現状 `claude` / `systemd-user`） | ディレクトリ丸ごとではなく、**配下の各エントリを個別に** link。展開先は `:` 区切りで複数持てる | `dot/claude/<entry>` → `~/.claude/<entry>`。`dot/systemd-user/<entry>` → `~/.config/systemd/user/<entry>` |
+| `MergeLinkMap` に載るもの（現状 `claude` / `gemini-config` / `agy-cli` / `systemd-user`） | ディレクトリ丸ごとではなく、**配下の各エントリを個別に** link。展開先は `:` 区切りで複数持てる | `dot/claude/<entry>` → `~/.claude/<entry>`、`dot/gemini-config/<entry>` → `~/.gemini/config/<entry>`、`dot/agy-cli/<entry>` → `~/.gemini/antigravity-cli/<entry>`、`dot/systemd-user/<entry>` → `~/.config/systemd/user/<entry>` |
+| `dot/agent` | 共通指示 `AGENTS.md` を両 agent 側へ link（`~/.agent` は作らない） | `dot/agent/AGENTS.md` → `~/.claude/AGENTS.md` および `~/.gemini/config/AGENTS.md` |
 | `CustomLocationMap` に載るもの（現状 `git` / `nvim`） | ディレクトリ丸ごとを指定先へ link | `dot/git` → `~/.config/git` |
 | それ以外 | ディレクトリ／ファイル丸ごとを link | `dot/<name>` → `~/.<name>` |
 
-`claude` が merge 方式なのは、`~/.claude` に Claude Code 自身が作る実体（`projects/`,
-`sessions/`, `.credentials.json` 等）が同居しており、丸ごと差し替えられないため。
+`claude` と `agy-cli` / `gemini-config` が merge 方式なのは、各ディレクトリにツール自身が作る実体（`projects/`, `sessions/`, `brain/`, `conversations/` 等）が同居しており、丸ごと差し替えられないため。また `dot/claude/rules/` の共通 rule は `bin/lib/agy-rules-sync.sh` で frontmatter を変換して `~/.gemini/config/rules/` へ書き出し、`dot/claude/skills/` の共通 skill は `~/.gemini/config/skills/` へ個別に link する（どちらも `bin/deploy.sh` の再実行で反映される）。
 
 ### 3. 帰結 — 何が自動反映され、何が反映されないか
 
