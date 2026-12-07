@@ -441,4 +441,54 @@ run "$gwt/bin/deploy.sh" "$home_i"
 check "from a linked worktree, the hook is linked into the common dir's hooks/" \
   "$(if links_to "$ghook" "$gwt/githooks/post-merge"; then echo 0; else echo 1; fi)"
 
+# --- Case K: multi-agent (Antigravity CLI) deployment ------------------------
+# dot/agent/AGENTS.md links into both ~/.claude and ~/.gemini/config (never
+# ~/.agent), dot/gemini-config/ and dot/agy-cli/ merge-link into their target
+# dirs, and shared rules/skills under dot/claude/ are projected into
+# ~/.gemini/config/{rules,skills} without creating ~/.gemini-config or ~/.agy-cli.
+arepo="$sandbox/arepo"
+mkdir -p "$arepo/bin/lib" "$arepo/rc" \
+         "$arepo/dot/agent" \
+         "$arepo/dot/claude/rules" \
+         "$arepo/dot/claude/skills/shared-skill" \
+         "$arepo/dot/claude/skills/schedule-session" \
+         "$arepo/dot/gemini-config/agents" \
+         "$arepo/dot/agy-cli"
+: >"$arepo/rc/bashrc"
+printf '# Shared AGENTS\n' >"$arepo/dot/agent/AGENTS.md"
+printf '## Shared Rule\n' >"$arepo/dot/claude/rules/shared.md"
+printf '## Claude Only\n' >"$arepo/dot/claude/rules/claude-settings.md"
+printf '%s\n' '---' 'name: shared-skill' '---' >"$arepo/dot/claude/skills/shared-skill/SKILL.md"
+printf '%s\n' '---' 'name: schedule-session' '---' >"$arepo/dot/claude/skills/schedule-session/SKILL.md"
+printf '# Subagent\n' >"$arepo/dot/gemini-config/agents/impl.md"
+printf '{"permissions":{}}\n' >"$arepo/dot/agy-cli/settings.json"
+cp "$src" "$arepo/bin/deploy.sh"
+cp "$here/../bin/lib/agy-rules-sync.sh" "$arepo/bin/lib/agy-rules-sync.sh"
+chmod +x "$arepo/bin/deploy.sh"
+arepo="$(cd "$arepo" && pwd -P)"
+
+home_k="$sandbox/home_k"; mkdir -p "$home_k/.gemini/antigravity-cli/brain"
+run "$arepo/bin/deploy.sh" "$home_k"
+run "$arepo/bin/deploy.sh" "$home_k"
+check "dot/agent/AGENTS.md links into both ~/.claude and ~/.gemini/config, with no ~/.agent" \
+  "$(if links_to "$home_k/.claude/AGENTS.md" "$arepo/dot/agent/AGENTS.md" \
+       && links_to "$home_k/.gemini/config/AGENTS.md" "$arepo/dot/agent/AGENTS.md" \
+       && [ ! -e "$home_k/.agent" ]
+     then echo 0; else echo 1; fi)"
+check "dot/gemini-config and dot/agy-cli merge-link without replacing runtime dirs or creating dotfiles" \
+  "$(if links_to "$home_k/.gemini/config/agents" "$arepo/dot/gemini-config/agents" \
+       && links_to "$home_k/.gemini/antigravity-cli/settings.json" "$arepo/dot/agy-cli/settings.json" \
+       && [ -d "$home_k/.gemini/antigravity-cli/brain" ] \
+       && [ ! -e "$home_k/.gemini-config" ] && [ ! -e "$home_k/.agy-cli" ]
+     then echo 0; else echo 1; fi)"
+check "shared rules are synced to ~/.gemini/config/rules with trigger frontmatter, excluding claude-settings.md" \
+  "$(if [ -f "$home_k/.gemini/config/rules/shared.md" ] \
+       && grep -qxF 'trigger: always_on' "$home_k/.gemini/config/rules/shared.md" \
+       && [ ! -e "$home_k/.gemini/config/rules/claude-settings.md" ]
+     then echo 0; else echo 1; fi)"
+check "shared skills are linked into ~/.gemini/config/skills while schedule-session is skipped" \
+  "$(if links_to "$home_k/.gemini/config/skills/shared-skill" "$arepo/dot/claude/skills/shared-skill" \
+       && [ ! -e "$home_k/.gemini/config/skills/schedule-session" ]
+     then echo 0; else echo 1; fi)"
+
 exit "$fail"

@@ -74,17 +74,31 @@ declare -A MergeLinkMap
 # claude: CLAUDE.md, rules, skills, agents and settings.json go into ~/.claude.
 # Plugins are not deployed: install them by hand.
 MergeLinkMap["claude"]="${HOME}/.claude"
+# gemini-config / agy-cli: Antigravity CLI keeps runtime state (bin/, brain/,
+# builtin/, conversations/, daemon/) under ~/.gemini/antigravity-cli/ and
+# per-machine config under ~/.gemini/config/, so link individual entries only.
+MergeLinkMap["gemini-config"]="${HOME}/.gemini/config"
+MergeLinkMap["agy-cli"]="${HOME}/.gemini/antigravity-cli"
 # ~/.config/systemd and its user/ subdirectory already exist as real directories
 # (systemd keeps its own state there, e.g. *.target.wants), so a whole-directory
 # link would land inside them instead of replacing them.
 MergeLinkMap["systemd-user"]="${HOME}/.config/systemd/user"
 
 for dotname in $(ls "$__dotfiles_path"); do
-    if [ -n "${MergeLinkMap["${dotname}"]}" ]; then
+    if [ "${dotname}" = "agent" ]; then
+        # Shared agent guidance: link AGENTS.md into both ~/.claude (for
+        # `@AGENTS.md` in CLAUDE.md) and ~/.gemini/config without creating ~/.agent.
+        if [ -e "${__dotfiles_path}/agent/AGENTS.md" ]; then
+            mkdir -p "${HOME}/.claude" "${HOME}/.gemini/config"
+            dotlink "${__dotfiles_path}/agent/AGENTS.md" "${HOME}/.claude/AGENTS.md"
+            dotlink "${__dotfiles_path}/agent/AGENTS.md" "${HOME}/.gemini/config/AGENTS.md"
+        fi
+    elif [ -n "${MergeLinkMap["${dotname}"]}" ]; then
         IFS=: read -r -a merge_targets <<<"${MergeLinkMap["${dotname}"]}"
         for merge_target in "${merge_targets[@]}"; do
             mkdir -p "$merge_target"
             for file in "${__dotfiles_path}/${dotname}"/*; do
+                [ -e "$file" ] || continue
                 dotlink "$file" "${merge_target}/$(basename "$file")"
             done
         done
@@ -94,6 +108,31 @@ for dotname in $(ls "$__dotfiles_path"); do
         dotlink "${__dotfiles_path}/${dotname}" "${HOME}/.${dotname}"
     fi
 done
+
+# Project shared rules and skills from dot/claude/ into ~/.gemini/config/ so
+# Antigravity CLI shares a single source of truth without breaking existing
+# ~/.claude/{rules,skills} symlinks.
+if [ -f "${REPO_DIR}/bin/lib/agy-rules-sync.sh" ] && [ -d "${__dotfiles_path}/claude/rules" ]; then
+    # shellcheck source=bin/lib/agy-rules-sync.sh
+    . "${REPO_DIR}/bin/lib/agy-rules-sync.sh"
+    agy_sync_rules "${__dotfiles_path}/claude/rules" "${HOME}/.gemini/config/rules"
+fi
+if [ -d "${__dotfiles_path}/claude/skills" ]; then
+    mkdir -p "${HOME}/.gemini/config/skills"
+    for __skill_dir in "${__dotfiles_path}/claude/skills"/*; do
+        [ -f "${__skill_dir}/SKILL.md" ] || continue
+        __skill_name="$(basename "${__skill_dir}")"
+        case "${__skill_name}" in
+            schedule-session) continue ;;  # Claude-only scheduling wrapper
+        esac
+        __skill_dst="${HOME}/.gemini/config/skills/${__skill_name}"
+        if [ -d "${__skill_dst}" ] && [ ! -L "${__skill_dst}" ]; then
+            echo "deploy.sh: ${__skill_dst} exists as a real directory; skipped linking ${__skill_dir}" >&2
+            continue
+        fi
+        dotlink "${__skill_dir}" "${__skill_dst}"
+    done
+fi
 
 # mise: trust this checkout's configs, including those of every worktree under
 # it. dotrc tracks no mise config of its own; what needs trust is the local

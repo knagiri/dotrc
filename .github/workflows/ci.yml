@@ -72,12 +72,16 @@ jobs:
             bin/gh-resolve-thread \
             bin/git-reap-gone \
             bin/git-set-commit-sign \
+            bin/lib/agent-role.sh \
+            bin/lib/agy-rules-sync.sh \
             bin/lib/claude-queue-db.sh \
             bin/lib/dotrc-config.sh \
             bin/lib/gh-mise.sh \
             bin/lib/issue-repo.sh \
             githooks/post-merge \
             githooks/pre-commit \
+            test/agent-role.test.sh \
+            test/agy-rules-sync.test.sh \
             test/claude-digest.test.sh \
             test/claude-hook-git-guard.test.sh \
             test/claude-review.test.sh \
