@@ -201,13 +201,13 @@ if [ ! -e "${REPO_DIR}/mise.gh.local.toml" ]; then
     printf '[env]\n_.file = "~/.config/gh/personal.env"\n' >"${REPO_DIR}/mise.gh.local.toml"
 fi
 
-# git hook: githooks/post-merge rebuilds bin/claude-queue after a pull that
-# changes src/claude-queue. Linked as a symlink so later edits to the hook take
+# git hook: githooks/post-merge rebuilds bin/agent-queue after a pull that
+# changes src/agent-queue. Linked as a symlink so later edits to the hook take
 # effect without a re-run. `--git-path` resolves to the common dir's hooks/
 # even from a linked worktree (hooks are shared across worktrees), and to
 # core.hooksPath when that is set, i.e. wherever git actually reads hooks from.
 # If core.hooksPath is a dir shared by several repos, the hook runs in all of
-# them; it exits at once where src/claude-queue did not change.
+# them; it exits at once where src/agent-queue did not change.
 # Existing hooks are left alone unless they are our own link: a regular file
 # and a symlink that does not end in githooks/post-merge (a hook manager's,
 # say) are reported on stderr and skipped. A link to another checkout's
@@ -243,7 +243,7 @@ if [ -e "${REPO_DIR}/.git" ]; then
     fi
 fi
 
-# Build claude-queue if Go is available
-if command -v go >/dev/null 2>&1 && [ -d "${REPO_DIR}/src/claude-queue" ]; then
-    (cd "${REPO_DIR}/src/claude-queue" && make install)
+# Build agent-queue (and refresh the bin/claude-queue compat symlink) if Go is available
+if command -v go >/dev/null 2>&1 && [ -d "${REPO_DIR}/src/agent-queue" ]; then
+    (cd "${REPO_DIR}/src/agent-queue" && make install)
 fi

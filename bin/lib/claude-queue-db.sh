@@ -6,9 +6,33 @@
 # false and the lookups below (cq_kind_for, cq_transcripts_for) fail rather than
 # answer.
 
-# cq_db_path -- the queue DB, honouring the same override the Go side reads.
+# cq_db_path -- the queue DB, honouring the same override and fallback order the
+# Go side reads (src/agent-queue/internal/db/path.go):
+#   1. AGENT_QUEUE_DB (if non-empty)
+#   2. CLAUDE_QUEUE_DB (if non-empty)
+#   3. ${XDG_STATE_HOME:-$HOME/.local/state}/agent-queue/session-queue.db (if present)
+#   4. $HOME/.claude/session-queue.db (if present; seamless legacy takeover)
+#   5. ${XDG_STATE_HOME:-$HOME/.local/state}/agent-queue/session-queue.db (default)
 cq_db_path() {
-  printf '%s\n' "${CLAUDE_QUEUE_DB:-$HOME/.claude/session-queue.db}"
+  if [ -n "${AGENT_QUEUE_DB:-}" ]; then
+    printf '%s\n' "$AGENT_QUEUE_DB"
+    return
+  fi
+  if [ -n "${CLAUDE_QUEUE_DB:-}" ]; then
+    printf '%s\n' "$CLAUDE_QUEUE_DB"
+    return
+  fi
+  local state_home new_path old_path
+  state_home="${XDG_STATE_HOME:-$HOME/.local/state}"
+  new_path="$state_home/agent-queue/session-queue.db"
+  old_path="$HOME/.claude/session-queue.db"
+  if [ -f "$new_path" ]; then
+    printf '%s\n' "$new_path"
+  elif [ -f "$old_path" ]; then
+    printf '%s\n' "$old_path"
+  else
+    printf '%s\n' "$new_path"
+  fi
 }
 
 # cq_sqlite_available -- true when the sqlite3 command exists and the queue DB
