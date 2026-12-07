@@ -49,11 +49,11 @@ ln -s "$git_bin" "$nogo/git"
 
 # Mutants, one guard removed each.
 mut="$tmp/mutants"; mkdir -p "$mut"
-sed 's|^    git diff --quiet ORIG_HEAD HEAD -- ":/src/claude-queue" && exit 0$|    :|' \
+sed 's|^    git diff --quiet ORIG_HEAD HEAD -- ":/src/agent-queue" && exit 0$|    :|' \
   "$hook" >"$mut/nodiff"
 grep -v '^command -v go ' "$hook" >"$mut/nogo"
 grep -v '^unset GIT_DIR ' "$hook" >"$mut/nounset"
-grep -v '^\[ -d "\$top/src/claude-queue" \] || exit 0$' "$hook" >"$mut/nosrcdir"
+grep -v '^\[ -d "\$top/src/agent-queue" \] || exit 0$' "$hook" >"$mut/nosrcdir"
 # Range mutants: only the last commit, and the wrong merge parent.
 sed 's|git diff --quiet ORIG_HEAD HEAD |git diff --quiet HEAD~1 HEAD |' "$hook" >"$mut/lastcommit"
 sed 's|git diff --quiet ORIG_HEAD HEAD |git diff --quiet HEAD^2 HEAD |' "$hook" >"$mut/wrongparent"
@@ -77,7 +77,7 @@ new_case() {
   mkdir -p "$d"
   git init -q --bare "$d/remote.git"
   git init -q -b main "$d/seed"
-  commit_in "$d/seed" src/claude-queue/main.go v1 >/dev/null
+  commit_in "$d/seed" src/agent-queue/main.go v1 >/dev/null
   commit_in "$d/seed" docs/readme.md v1 >/dev/null
   git -C "$d/seed" push -q "$d/remote.git" HEAD:refs/heads/main
   git -C "$d/remote.git" symbolic-ref HEAD refs/heads/main
@@ -113,21 +113,21 @@ s_docs_only() {
   calls "$work"
 }
 
-# Upstream touches src/claude-queue, fast-forward pull: one make call, at the
-# checkout's own src/claude-queue, target build, seeing the checkout as top.
+# Upstream touches src/agent-queue, fast-forward pull: one make call, at the
+# checkout's own src/agent-queue, target build, seeing the checkout as top.
 s_src_ff() {
   read -r seed work < <(new_case "ff-$1" "$2")
-  push_change "$seed" src/claude-queue/main.go
+  push_change "$seed" src/agent-queue/main.go
   pull_in "$work" "$stubs:$PATH"
   local line; line="$(cat "$work.make.log" 2>/dev/null)"
-  [ "$line" = "$work|-C $work/src/claude-queue build|$work" ] && echo yes || echo "no: $line"
+  [ "$line" = "$work|-C $work/src/agent-queue build|$work" ] && echo yes || echo "no: $line"
 }
 
 # Local commit plus an upstream src change: a real (non-ff) merge.
 s_src_merge() {
   read -r seed work < <(new_case "merge-$1" "$2")
   commit_in "$work" local.txt local >/dev/null
-  push_change "$seed" src/claude-queue/main.go
+  push_change "$seed" src/agent-queue/main.go
   pull_in "$work" "$stubs:$PATH"
   local parents; parents="$(git -C "$work" rev-list --parents -n1 HEAD | wc -w)"
   [ "$parents" = 3 ] && [ "$(calls "$work")" = 1 ] && echo yes || echo "no: parents=$parents"
@@ -137,18 +137,18 @@ s_src_merge() {
 # was not rebuilt (prints 0 only when both hold).
 s_no_go() {
   read -r seed work < <(new_case "nogo-$1" "$2")
-  push_change "$seed" src/claude-queue/main.go
+  push_change "$seed" src/agent-queue/main.go
   pull_in "$work" "$nogo"
   local n; n="$(calls "$work")"
-  if [ "$n" = 0 ] && grep -qF "go not on PATH; $work/bin/claude-queue was not rebuilt. Run: make -C $work/src/claude-queue build" "$work.err"
+  if [ "$n" = 0 ] && grep -qF "go not on PATH; $work/bin/agent-queue was not rebuilt. Run: make -C $work/src/agent-queue build" "$work.err"
   then echo 0; else echo "no: calls=$n"; fi
 }
 
-# The merge deletes src/claude-queue: the diff is non-empty but there is
+# The merge deletes src/agent-queue: the diff is non-empty but there is
 # nothing to build, so make must not run.
 s_src_removed() {
   read -r seed work < <(new_case "rm-$1" "$2")
-  git -C "$seed" rm -q -r src/claude-queue
+  git -C "$seed" rm -q -r src/agent-queue
   git -C "$seed" commit -q -m rm-src
   git -C "$seed" push -q origin HEAD:main
   pull_in "$work" "$stubs:$PATH"
@@ -159,7 +159,7 @@ s_src_removed() {
 # The range is ORIG_HEAD..HEAD, so the earlier src commit must still count.
 s_range_ff() {
   read -r seed work < <(new_case "range-$1" "$2")
-  push_change "$seed" src/claude-queue/main.go
+  push_change "$seed" src/agent-queue/main.go
   push_change "$seed" docs/readme.md
   pull_in "$work" "$stubs:$PATH"
   calls "$work"
@@ -169,7 +169,7 @@ s_range_ff() {
 # side changed src must not trigger a build (only what the merge brought in).
 s_local_src_upstream_docs() {
   read -r seed work < <(new_case "localsrc-$1" "$2")
-  commit_in "$work" src/claude-queue/local.go local >/dev/null
+  commit_in "$work" src/agent-queue/local.go local >/dev/null
   push_change "$seed" docs/readme.md
   pull_in "$work" "$stubs:$PATH"
   local parents; parents="$(git -C "$work" rev-list --parents -n1 HEAD | wc -w)"
@@ -180,7 +180,7 @@ s_local_src_upstream_docs() {
 # the Makefile must still see the worktree itself as the top level.
 s_worktree() {
   read -r seed work < <(new_case "wt-$1" "$2")
-  push_change "$seed" src/claude-queue/main.go
+  push_change "$seed" src/agent-queue/main.go
   git -C "$work" fetch -q origin
   local wt="$tmp/wt-$1/linked"
   git -C "$work" worktree add -q -b side "$wt" main
@@ -194,14 +194,14 @@ s_worktree() {
 check "docs-only pull does not call make" \
   "$(if [ "$(s_docs_only real "$hook")" = 0 ]; then echo 0; else echo 1; fi)"
 r="$(s_src_ff real "$hook")"
-check "fast-forward pull with a src/claude-queue change runs make build there ($r)" \
+check "fast-forward pull with a src/agent-queue change runs make build there ($r)" \
   "$(if [ "$r" = yes ]; then echo 0; else echo 1; fi)"
 r="$(s_src_merge real "$hook")"
-check "non-ff merge pull with a src/claude-queue change runs make once ($r)" \
+check "non-ff merge pull with a src/agent-queue change runs make once ($r)" \
   "$(if [ "$r" = yes ]; then echo 0; else echo 1; fi)"
 check "without go on PATH, make is not called and stderr says the binary was not rebuilt" \
   "$(if [ "$(s_no_go real "$hook")" = 0 ]; then echo 0; else echo 1; fi)"
-check "a merge that deletes src/claude-queue does not call make" \
+check "a merge that deletes src/agent-queue does not call make" \
   "$(if [ "$(s_src_removed real "$hook")" = 0 ]; then echo 0; else echo 1; fi)"
 check "an ff pull of a src commit then a docs commit calls make once" \
   "$(if [ "$(s_range_ff real "$hook")" = 1 ]; then echo 0; else echo 1; fi)"
@@ -214,14 +214,14 @@ check "in a linked worktree the build sees the worktree as top level ($r)" \
 # A failed build: the pull still lands, and stderr says the binary is stale.
 read -r seed work < <(new_case fail "$hook")
 before="$(git -C "$work" rev-parse HEAD)"
-push_change "$seed" src/claude-queue/main.go
+push_change "$seed" src/agent-queue/main.go
 pull_in "$work" "$stubs:$PATH" MAKE_RC=2
 check "a failed build leaves the merge in place and reports the build failure on stderr" \
   "$(if [ "$(git -C "$work" rev-parse HEAD)" != "$before" ] \
        && [ "$(git -C "$work" rev-parse HEAD)" = "$(git -C "$seed" rev-parse HEAD)" ] \
        && grep -qF 'build failed' "$work.err" \
-       && grep -qF "$work/bin/claude-queue was not rebuilt (old or missing)" "$work.err" \
-       && grep -qF "make -C $work/src/claude-queue build" "$work.err"
+       && grep -qF "$work/bin/agent-queue was not rebuilt (old or missing)" "$work.err" \
+       && grep -qF "make -C $work/src/agent-queue build" "$work.err"
      then echo 0; else echo 1; fi)"
 
 # git ignores post-merge's exit status, so the status is only visible when the
@@ -251,7 +251,7 @@ check "control: diffing only the last commit misses the earlier src commit" \
 check "control: diffing against the wrong merge parent calls make for a local-only src change" \
   "$(if [ "$(s_local_src_upstream_docs wrongparent "$mut/wrongparent")" != 0 ]; then echo 0; else echo 1; fi)"
 check "control: without unsetting GIT_DIR, the worktree build sees the wrong top" \
-  "$(if [ "$(s_worktree nounset "$mut/nounset")" = "no: top=$tmp/wt-nounset/linked/src/claude-queue" ]
+  "$(if [ "$(s_worktree nounset "$mut/nounset")" = "no: top=$tmp/wt-nounset/linked/src/agent-queue" ]
      then echo 0; else echo 1; fi)"
 
 exit "$fail"

@@ -5,9 +5,9 @@
 # minimal checkout so $REPO_DIR points there rather than at the real one, and
 # $HOME is a directory under the sandbox, so nothing touches the real home.
 #
-# The fake checkout deliberately has no src/claude-queue, which is what keeps
+# The fake checkout deliberately has no src/agent-queue, which is what keeps
 # deploy.sh from running `make install` here -- the guard on that block is
-# `-d "${REPO_DIR}/src/claude-queue"`, so no PATH surgery is needed to keep Go
+# `-d "${REPO_DIR}/src/agent-queue"`, so no PATH surgery is needed to keep Go
 # out of the test.
 #
 # Case B is the discrimination check (evidence-over-guesswork §4): the same
@@ -489,6 +489,49 @@ check "shared rules are synced to ~/.gemini/config/rules with trigger frontmatte
 check "shared skills are linked into ~/.gemini/config/skills while schedule-session is skipped" \
   "$(if links_to "$home_k/.gemini/config/skills/shared-skill" "$arepo/dot/claude/skills/shared-skill" \
        && [ ! -e "$home_k/.gemini/config/skills/schedule-session" ]
+     then echo 0; else echo 1; fi)"
+
+# --- Case L: deploy.sh runs src/agent-queue make install idempotently --------
+# When src/agent-queue exists and go is on PATH, deploy.sh invokes `make install`
+# there. Verify idempotency when a legacy bin/claude-queue regular file exists
+# beforehand (as on an upgraded host): the stub Makefile (mirroring the real
+# build target's symlink rule) replaces it with a relative symlink to
+# agent-queue without failing across two runs.
+lrepo="$sandbox/lrepo"
+mkdir -p "$lrepo/bin" "$lrepo/rc" "$lrepo/dot/example" "$lrepo/src/agent-queue"
+: >"$lrepo/rc/bashrc"
+: >"$lrepo/dot/example/file"
+cp "$src" "$lrepo/bin/deploy.sh"
+chmod +x "$lrepo/bin/deploy.sh"
+cat >"$lrepo/src/agent-queue/Makefile" <<'EOF'
+.PHONY: build install
+REPO_ROOT := $(shell git rev-parse --show-toplevel)
+BIN := $(REPO_ROOT)/bin/agent-queue
+COMPAT_LINK := $(REPO_ROOT)/bin/claude-queue
+build:
+	printf '#!/bin/sh\necho built\n' > $(BIN)
+	chmod +x $(BIN)
+	ln -snf agent-queue $(COMPAT_LINK)
+install: build
+EOF
+lrepo="$(cd "$lrepo" && pwd -P)"
+git -C "$lrepo" init -q -b main
+git -C "$lrepo" add -A
+git -C "$lrepo" commit -q -m init
+# Untracked legacy binary on an upgraded host.
+printf '#!/bin/sh\necho legacy\n' >"$lrepo/bin/claude-queue"
+chmod +x "$lrepo/bin/claude-queue"
+lstubs="$sandbox/lstubs"
+mkdir -p "$lstubs"
+printf '#!/bin/sh\nexit 0\n' >"$lstubs/go"
+chmod +x "$lstubs/go"
+home_l="$sandbox/home_l"; mkdir -p "$home_l"
+PATH="$lstubs:$PATH" run "$lrepo/bin/deploy.sh" "$home_l"; rc_l1=$?
+PATH="$lstubs:$PATH" run "$lrepo/bin/deploy.sh" "$home_l"; rc_l2=$?
+check "deploy.sh builds bin/agent-queue and replaces legacy bin/claude-queue with compat symlink idempotently" \
+  "$(if [ "$rc_l1" -eq 0 ] && [ "$rc_l2" -eq 0 ] \
+       && [ -x "$lrepo/bin/agent-queue" ] && [ ! -L "$lrepo/bin/agent-queue" ] \
+       && [ -L "$lrepo/bin/claude-queue" ] && [ "$(readlink "$lrepo/bin/claude-queue")" = "agent-queue" ]
      then echo 0; else echo 1; fi)"
 
 exit "$fail"
