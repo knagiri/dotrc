@@ -842,11 +842,12 @@ thread の resolve は reply コメントの投稿とは別物で、`gh-commands
 >   ときだけ書き、issue に起こす内容（何を・なぜ後回しにするか）と、issue を起こせない repo で TODO
 >   コメントを置く場所（ファイルと箇所）を含める。それ以外は `null`。`reply_done` は 5.5 の例外
 >   （reply 済みで resolve だけ残った thread）のときだけ `true`、それ以外は `false`。
+> - **確度の注記**: 指摘の出所が付けていた注記（「未確認」「記憶による」等）は、修正役へ渡る文面
+>   （`findings_to_fix` の `summary` / `detail`、`pr_dispositions` の `reason` / `detail`）で落とさない。
+>   落ちると、修正役が未検証の主張を成果物へ断定で書きうる（`evidence-over-guesswork.md` §6）。
 > - `findings_to_fix` の `origin`: bot 由来で `thread_id` が `null` の finding にだけ付ける
 >   （`review_body` / `comment`）。それ以外は付けないか `null`。
 > - `findings_to_fix`: 修正役に渡す findings（無ければ空配列）。`detail` は修正に足る具体性で。
->   指摘の出所が付けていた確度の注記（「未確認」「記憶による」等）は落とさず `detail` に残す
->   （落ちると、修正役が未検証の主張を成果物へ断定で書く。`evidence-over-guesswork.md` §6）。
 >   `thread_id` は由来 thread の node id（無ければ `null`）。
 > - `findings_gated`: この PR では直さない findings（無ければ空配列）。`reason_gated` に理由を書く。
 >   `blocker` は merge を止めるべきか（人間の判断待ち = `true`、妥当でないと却下しただけ = `false`）。

@@ -3,7 +3,7 @@
 ## 経緯
 
 複数の委譲・doc 執筆の作業で、agent が成果物（PR 本文・設計 doc・ADR・手順書・コードコメント・
-API の description / spec・rule）へ、裏を取っていない事実を断定で書いた。いずれも独立レビューで
+API の description / spec・rule）へ、裏を取っていない事実を断定で書いた。多くは独立レビューで
 初めて見つかり、修正に review の 1 巡以上を使った。観測した型は次のとおり。
 
 - **HOW に添えられた事実を写した**: 対象外にする理由（除外した側も実は同じ構成だった）、括弧内の
@@ -28,7 +28,8 @@ API の description / spec・rule）へ、裏を取っていない事実を断�
 共通していたのは、事実が「何をするか」の判断の文（理由・例示・条件・手順）に埋まって届いたことと、
 出所が plan に限らなかったことである。既存の手当て（`implement-and-review` 手順 2）はトリガーを
 「plan の文が設計判断か事実主張か」の仕分けに置き、例示も repo 内の実装・ツール挙動に寄っていた。
-仕分けで判断側に読まれた事実と、plan 以外から来た事実は、どの確認にも掛からなかった。
+仕分けで判断側に読まれた事実と、plan 以外から来た事実は、この確認に掛からなかった
+（既存の手当ての経緯は `docs/incidents/plan-fact-copied-unverified.md`）。
 
 ## 直し方
 
@@ -40,6 +41,6 @@ API の description / spec・rule）へ、裏を取っていない事実を断�
 ## 反映先
 
 - `dot/claude/rules/evidence-over-guesswork.md` §6「成果物に断定で書く文は、出所と文の形を問わず裏を取る」
-- `dot/claude/skills/implement-and-review/SKILL.md` 手順 2「plan 内の事実主張は書き写す前に裏を取る」（§6 への参照に変更）
+- `dot/claude/skills/implement-and-review/SKILL.md` 手順 2「委譲された HOW の事実主張は書き写す前に裏を取る」（§6 への参照に変更）
 - `dot/claude/skills/pr-review-loop/SKILL.md` 判定 subagent prompt の `findings_to_fix` の `detail`
 - `dot/claude/skills/delegate-to-worktree/SKILL.md` 手順 2「自己完結プロンプトを組む」

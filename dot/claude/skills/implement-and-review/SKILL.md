@@ -107,7 +107,7 @@ prompt の担当領域の節）。
    harness の範囲・置き場所・対象 repo が dotrc 以外のときの扱い・書き方は `dot/claude/rules/rule-authoring.md`
    「由来は一般化して本文に書き、経緯は incident doc に置く」節。
 
-   **plan 内の事実主張は書き写す前に裏を取る**: どの artifact を選ぶか・どこに置くか等の
+   **委譲された HOW の事実主張は書き写す前に裏を取る**: どの artifact を選ぶか・どこに置くか等の
    設計判断には従い、それに添えられた事実（repo 内の実装・ツール挙動、理由・例示・前提等）は
    `dot/claude/rules/evidence-over-guesswork.md` §6 に従って書く前に確かめる。正典は §6 で、
    この skill 固有なのは次の 2 点。
@@ -116,6 +116,7 @@ prompt の担当領域の節）。
      同じ文面に混ざっていると、後者まで設計判断として書き写しやすい
    - 裏取りの結果が HOW の目的を崩すなら、書き進めず手順 1 の「仕様に本質的な欠落・矛盾」として
      委譲元へ質問する
+
    実例: dotrc/docs/incidents/plan-fact-copied-unverified.md
 
    **外部ツールへ渡す文字列・オプションも同じ扱いにする**: plan が外部ツールへ渡す文字列・

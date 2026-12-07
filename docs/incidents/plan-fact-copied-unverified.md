@@ -20,4 +20,4 @@ plan の設計判断（何を選ぶか・どこに置くか）には従う一方
 
 ## 反映先
 
-- `dot/claude/skills/implement-and-review/SKILL.md` 手順 2「plan 内の事実主張は書き写す前に裏を取る」
+- `dot/claude/skills/implement-and-review/SKILL.md` 手順 2「委譲された HOW の事実主張は書き写す前に裏を取る」（旧見出し「plan 内の事実主張は書き写す前に裏を取る」）

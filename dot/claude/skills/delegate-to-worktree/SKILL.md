@@ -131,8 +131,8 @@ allowed-tools: Bash(claude-worktree *), Bash(claude-stop-bg *), Bash(git worktre
    畳み込む。先頭に `implement-and-review` の明示起動命令を置く。
 
    HOW に事実（対象外にする理由・外部の状態・手順の帰結・データの意味等）を書くなら、確かめた
-   ものだけを断定で書き、確かめていないものには「未確認」と添える。委譲先はどちらにせよ
-   `dot/claude/rules/evidence-over-guesswork.md` §6 で裏を取るが、確度が明示されていれば
+   ものだけを断定で書き、確かめていないものには「未確認」と添える。委譲先が成果物に断定で書く事実は
+   `dot/claude/rules/evidence-over-guesswork.md` §6 に従って確かめるが、確度が明示されていれば
    どこから確かめるかの見当が付く。
 
    自己完結は**ファイルシステム的にも**要る。委譲プロンプトが参照するファイルは、原則すべて
