@@ -248,13 +248,14 @@ func ResumePRDelivery(conn *sql.DB, sessionID, pr string) error {
 	return nil
 }
 
-// PromptSince reports whether the ledger has a UserPromptSubmit event of
+// PromptSince reports whether the ledger has a prompt-submission event
+// (Claude Code's UserPromptSubmit or Antigravity CLI's PreInvocation) of
 // sessionID recorded at or after unix time at.
 func PromptSince(conn *sql.DB, sessionID string, at int64) (bool, error) {
 	var ok bool
 	err := conn.QueryRow(`
 		SELECT EXISTS (SELECT 1 FROM events
-		               WHERE session_id = ? AND event_type = 'UserPromptSubmit' AND created_at >= ?)`,
+		               WHERE session_id = ? AND event_type IN ('UserPromptSubmit', 'PreInvocation') AND created_at >= ?)`,
 		sessionID, at).Scan(&ok)
 	if err != nil {
 		return false, fmt.Errorf("prompt since: %w", err)

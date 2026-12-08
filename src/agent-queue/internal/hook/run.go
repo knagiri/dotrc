@@ -89,11 +89,22 @@ func runArgs(
 		// real one) has nothing to do with whether the window can still be
 		// renamed.
 	}
+	// Auto-link delegated child sessions (e.g. `agent-worktree --agent agy`
+	// passing AGENT_DELEGATOR_SESSION_ID into the child environment). Guard
+	// against self-linking when a parent's env is inherited.
+	if event == "SessionStart" && len(in.SessionID) >= 8 {
+		childShort := in.SessionID[:8]
+		if parent := getenv("AGENT_DELEGATOR_SESSION_ID"); parent != "" && parent != in.SessionID && parent != childShort {
+			if err := db.LinkSessionIfMissing(conn, childShort, parent, getenv("AGENT_DELEGATE_REPO"), getenv("AGENT_DELEGATE_BRANCH")); err != nil {
+				logDebug("auto-link %s -> %s: %v", childShort, parent, err)
+			}
+		}
+	}
 	// Deliberately outside Dispatch: the ledger transition is this hook's job,
 	// the window name is a side effect on the terminal, and a failure of one
 	// must not cost the other. It also runs after the commit so a slow tmux
 	// never holds the write transaction open.
-	applyWindowName(mux, event, pane, in.TranscriptPath, in.SessionID)
+	applyWindowNameFor(mux, prov, event, pane, in.TranscriptPath, in.SessionID)
 	mux.RefreshStatus()
 }
 

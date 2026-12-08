@@ -1,15 +1,16 @@
-# claude-queue
+# agent-queue
 
-複数の Claude Code セッション (tmux pane 毎) を横断して現在状態をキュー化し、
-tmux popup + fzf picker で該当 pane にジャンプするための Go CLI。
+複数の AI コーディングエージェント（Claude Code / Antigravity CLI `agy`）セッション (tmux pane 毎) を横断して現在状態をキュー化し、
+tmux popup + fzf picker で該当 pane にジャンプするための Go CLI（旧称 `claude-queue`）。
 
-**Status:** v0.1 MVP。subagent 追跡 / dismiss / preview は v0.3 予定。
+**Status:** v0.1 MVP + マルチエージェント対応（`claude` / `agy`）。subagent 追跡 / dismiss / preview は v0.3 予定。
 
-この doc の「`claude agents` の一覧」（`claude agents --json` が返す実行中 session の一覧）は、
+この doc の「生存一覧」（`claude` は `claude agents --json`、`agy` は `/proc` + `presence/<id>.lock` 走査）は、
 コードの package 名・識別子（bin/ の shell スクリプトの変数名を含む）では roster と呼ぶ。
-「queue DB」（既定は `~/.claude/session-queue.db`、`CLAUDE_QUEUE_DB` で上書きできる）は ledger と呼ぶ。
-Go のコメントと bin/ の shell スクリプトの実装内コメントには旧称（roster / ledger）が残っていて、
-`claude agents` の一覧・queue DB という言い方と混在している。
+「queue DB」（新規既定は `$XDG_STATE_HOME/agent-queue/session-queue.db`、既存 `~/.claude/session-queue.db` があれば無停止で引き継ぎ、`AGENT_QUEUE_DB` / `CLAUDE_QUEUE_DB` で上書きできる）は ledger と呼ぶ。
+Go のコメントと bin/ の shell スクリプトの実装内コメントには旧称（roster / ledger / claude-queue）が残っていて、
+生存一覧・queue DB という言い方と混在している。
+マルチエージェント設計の詳細は [docs/design/multi-agent-architecture.md](../../docs/design/multi-agent-architecture.md) を参照。
 
 ## Dependencies
 
@@ -31,48 +32,50 @@ Go のコメントと bin/ の shell スクリプトの実装内コメントに�
 ## Install
 
 ```
-cd src/claude-queue
+cd src/agent-queue
 make install
 ```
 
-バイナリは `<repo-root>/bin/claude-queue` に作られる。`bin/` はリポジトリの
+バイナリは `<repo-root>/bin/agent-queue` に作られ、同時に互換 symlink `<repo-root>/bin/claude-queue -> agent-queue` が生成される（`bin/deploy.sh` からも実行される）。`bin/` はリポジトリの
 `rc/bashrc` 経由で既に PATH に入っているため、インストール後は即利用可。
-`bin/claude-queue` は `.gitignore` 対象、`make install` で都度ビルドする。
+`bin/agent-queue` と `bin/claude-queue` は `.gitignore` 対象、`make install` で都度ビルドする。
 
 ## Subcommands
 
 | コマンド | 用途 |
 |---|---|
-| `claude-queue hook <event>` | stdin JSON を受け取り SQLite に状態書き込み（Claude Code hook 経由で呼ばれる） |
-| `claude-queue status` | tmux status-right 用のカウンタ文字列を stdout に出力 |
-| `claude-queue picker` | fzf を popup で起動し、選択 session へ到達する（到達手段の決定は後述）。`--show-working` で一覧を広げる。キー操作は「pin とメモ」と「session の状態」の節を参照。`--show-resumable` / `--show-stale` は受け付けるが何もしない（gone は既定で並び、stale は廃止した） |
-| `claude-queue reconcile` | `claude agents --json` に載っていない running の session を gone にし、done なのに running な background session を `claude stop` し、`ForcedEnd` で gone になったのに一覧に載っている open な session を running に戻す。それより前に、解決しても transcript が見つからない gone を done にする。gone にするのも戻すのも done にするのも、transcript が実行環境の config dir 配下にある session だけ（picker 起動時に自動実行される） |
-| `claude-queue watch [--idle-minutes N] [--pr-debounce-minutes M] [--dry-run]` | 無人の定期処理を 1 回行う。reconcile、PR 監視（監視中の PR に新しい活動があれば session を起こす。後述）、委譲先の PR 番号の解決（後述）のあと、`idle_done` から N 分（既定 120）以上動いていない session のプロセスを止める（休眠。作業は open のまま gone になる）。`dot/systemd-user/claude-queue-watch.timer` が 3 分おきに起動する。止めたもの・skip とその理由を 1 行ずつ出し、exit は常に 0（DB を開けないときだけ 1）。`--dry-run` は reconcile も PR 監視も PR 番号の解決も停止もせず、休眠の対象を出すだけ（後述）。ただし DB を開くこと自体の書き込み（`queue` view の作り直し（定義が変わったとき）・未適用の移行・WAL への切り替え）は止めないので、実データで試すときは `dot/claude/rules/dotrc-deploy.md` §6 に従い DB のコピーを指す |
-| `claude-queue reset [--force]` | DB (`~/.claude/session-queue.db`) を削除、対話 y/N |
-| `claude-queue link --parent <session-id> --child <short-id> [--repo <owner/repo>] [--branch <name>]` | 委譲の親子関係と、委譲先の repo / branch を記録する（`bin/claude-worktree` の bg 経路が呼ぶ）。picker の木表示、孤児の判定、PR 番号・branch からの検索に使う。設計は `docs/design/claude-queue-session-tree.md` |
-| `claude-queue mark <session-id>` | pin をトグルする（picker の Tab が呼ぶ）。外すと pin のコメントも消える。done・未知の session は何もせず exit 0 |
-| `claude-queue memo [--session <id>] [--] [<text>]` | session のメモを設定する。`<text>` を省くと現在のメモを出力し、空文字を渡すと消す |
-| `claude-queue pin [--session <id>] [--note <text>]` | pin を立てる。`--note` を渡すとコメントを置き換え（空文字で消す）、省くと既存のコメントを残す |
-| `claude-queue unpin [--session <id>]` | pin とそのコメントを外す。PR 監視には触らない |
-| `claude-queue follow [--session <id>] [--note <text>] --pr <owner/repo#N \| PR URL>` | その PR を監視する（後述の「PR 監視」）。pin は立てない。既読位置は今の時刻から。同じ PR へ再度実行すると既読位置を今の時刻にし、配送の記録と停止を消す。`--note` を渡すと監視のコメントを置き換え、省くと残す |
-| `claude-queue unfollow [--session <id>] [--pr <PR>]` | その PR の監視を外す。`--pr` を省くとその session の監視をすべて外す。pin には触らない |
-| `claude-queue done <session-id-or-prefix>` | session の作業を done にする（委譲先も cascade で done）。picker の `ctrl-x` と `bin/claude-stop-bg` が呼ぶ。8 桁以上の前方一致で 1 件に決まらなければ exit 1。既に done でも exit 0 |
-| `claude-queue reopen <session-id-or-prefix>` | done を取り消し、作業を open に戻す。委譲先には波及しない（done の cascade と非対称）。picker の done 一覧の `ctrl-x` が呼ぶ。id の解決は `done` と同じ。done でない・1 件に決まらなければ exit 1 |
-| `claude-queue nav {back\|forward} [--client <name>] [--pane <id>]` | picker で飛んだ履歴をブラウザの戻る / 進むのように 1 つ移動する（後述の「飛んだ履歴の行き来」）。tmux の `C-q C-h` / `C-q C-l` が呼ぶ。行き先が無ければ tmux のメッセージで知らせて exit 0 |
-| `claude-queue --version` | バージョン表示 |
+| `agent-queue hook [--agent claude\|agy] <event>` | stdin JSON を受け取り SQLite に状態書き込み（各エージェントの hook 経由で呼ばれる。`--agent` の既定は `claude`）。`AGENT_QUEUE_IGNORE=1` なら何もせず exit 0（`agy` は `{}` を stdout に返してから終了）。`agy` は `dot/gemini-config/hooks.json` で `SessionStart` / `PreInvocation` / `PostToolUse` / `Stop` のみを登録し（`PreToolUse` は `{}` で deny になるため未登録）、`conversationId != rootConversationId` の subagent イベントは除外する。`SessionStart` 時に `AGENT_DELEGATOR_SESSION_ID` が設定されていれば親子 link を自動登録する |
+| `agent-queue status` | tmux status-right 用のカウンタ文字列を stdout に出力 |
+| `agent-queue picker` | fzf を popup で起動し、選択 session へ到達する（到達手段の決定は後述）。`--show-working` で一覧を広げる。キー操作は「pin とメモ」と「session の状態」の節を参照。`--show-resumable` / `--show-stale` は受け付けるが何もしない（gone は既定で並び、stale は廃止した） |
+| `agent-queue reconcile` | provider（`claude` / `agy`）ごとに独立して生存一覧と照合する。片方の provider の一覧取得が失敗しても、もう片方の reconcile は完走する。生存一覧に載っていない running の session を gone にし、done なのに running な background session を停止し、`ForcedEnd` で gone になったのに一覧に載っている open な session を running に戻す。それより前に、解決しても会話実体（`claude` は transcript、`agy` は `conversations/<id>.db`）が見つからない gone を done にする。`claude` は transcript が実行環境の config dir 配下にある session だけを対象にする（picker 起動時に自動実行される） |
+| `agent-queue watch [--idle-minutes N] [--pr-debounce-minutes M] [--dry-run]` | 無人の定期処理を 1 回行う。reconcile、PR 監視（監視中の PR に新しい活動があれば session を起こす。後述）、委譲先の PR 番号の解決（後述）のあと、`idle_done` から N 分（既定 120）以上動いていない session のプロセスを止める（休眠。作業は open のまま gone になる）。`dot/systemd-user/claude-queue-watch.timer` が 3 分おきに起動する。止めたもの・skip とその理由を 1 行ずつ出し、exit は常に 0（DB を開けないときだけ 1）。`--dry-run` は reconcile も PR 監視も PR 番号の解決も停止もせず、休眠の対象を出すだけ（後述）。ただし DB を開くこと自体の書き込み（`queue` view の作り直し（定義が変わったとき）・未適用の移行・WAL への切り替え）は止めないので、実データで試すときは `dot/claude/rules/dotrc-deploy.md` §6 に従い DB のコピーを指す |
+| `agent-queue reset [--force]` | queue DB を削除、対話 y/N |
+| `agent-queue link --parent <session-id> --child <short-id> [--repo <owner/repo>] [--branch <name>]` | 委譲の親子関係と、委譲先の repo / branch を記録する（`bin/claude-worktree` の bg 経路が呼ぶ）。picker の木表示、孤児の判定、PR 番号・branch からの検索に使う。設計は `docs/design/claude-queue-session-tree.md` |
+| `agent-queue mark <session-id>` | pin をトグルする（picker の Tab が呼ぶ）。外すと pin のコメントも消える。done・未知の session は何もせず exit 0 |
+| `agent-queue memo [--session <id>] [--] [<text>]` | session のメモを設定する。`<text>` を省くと現在のメモを出力し、空文字を渡すと消す |
+| `agent-queue pin [--session <id>] [--note <text>]` | pin を立てる。`--note` を渡すとコメントを置き換え（空文字で消す）、省くと既存のコメントを残す |
+| `agent-queue unpin [--session <id>]` | pin とそのコメントを外す。PR 監視には触らない |
+| `agent-queue follow [--session <id>] [--note <text>] --pr <owner/repo#N \| PR URL>` | その PR を監視する（後述の「PR 監視」）。pin は立てない。既読位置は今の時刻から。同じ PR へ再度実行すると既読位置を今の時刻にし、配送の記録と停止を消す。`--note` を渡すと監視のコメントを置き換え、省くと残す |
+| `agent-queue unfollow [--session <id>] [--pr <PR>]` | その PR の監視を外す。`--pr` を省くとその session の監視をすべて外す。pin には触らない |
+| `agent-queue done <session-id-or-prefix>` | session の作業を done にする（委譲先も cascade で done）。picker の `ctrl-x` と `bin/claude-stop-bg` が呼ぶ。8 桁以上の前方一致で 1 件に決まらなければ exit 1。既に done でも exit 0 |
+| `agent-queue reopen <session-id-or-prefix>` | done を取り消し、作業を open に戻す。委譲先には波及しない（done の cascade と非対称）。picker の done 一覧の `ctrl-x` が呼ぶ。id の解決は `done` と同じ。done でない・1 件に決まらなければ exit 1 |
+| `agent-queue nav {back\|forward} [--client <name>] [--pane <id>]` | picker で飛んだ履歴をブラウザの戻る / 進むのように 1 つ移動する（後述の「飛んだ履歴の行き来」）。tmux の `C-q C-h` / `C-q C-l` が呼ぶ。行き先が無ければ tmux のメッセージで知らせて exit 0 |
+| `agent-queue --version` | バージョン表示 |
 
-`memo` / `pin` / `unpin` / `follow` / `unfollow` は `--session`（8 桁以上の前方一致）を省くと `CLAUDE_CODE_SESSION_ID` を使う。Claude Code は
-hook と Bash tool の環境にその session の id を入れるので、agent は id を知らずに自分の session へ書ける
-（例: `claude-queue pin --note "<待っているもの>"`）。どちらも無いとき、id が 1 件に決まらないとき、done の
+`memo` / `pin` / `unpin` / `follow` / `unfollow` は `--session`（8 桁以上の前方一致）を省くと `ANTIGRAVITY_CONVERSATION_ID` → `CLAUDE_CODE_SESSION_ID` の順に参照する。エージェントは
+hook とコマンド実行環境に自分の session id を入れるので、agent は id を知らずに自分の session へ書ける
+（例: `agent-queue pin --note "<待っているもの>"`）。どちらも無いとき、id が 1 件に決まらないとき、done の
 session に書こうとしたときは exit 1 で、理由を stderr に出す。
 
 ### 環境変数
 
 | Var | 意味 |
 |---|---|
-| `CLAUDE_QUEUE_DB` | DB パス override（既定 `~/.claude/session-queue.db`） |
-| `CLAUDE_QUEUE_ASCII=1` | アイコンを ASCII フォールバック `[!] [.] [*] [~]`（pin は `[P]`、監視は `[W]`、メモは `[M]`）に切替 |
-| `CLAUDE_QUEUE_DEBUG=1` | エラーを `~/.claude/session-queue.log` に追記 |
+| `AGENT_QUEUE_DB` / `CLAUDE_QUEUE_DB` | DB パス override（`AGENT_QUEUE_DB` 優先。未指定時は既存 `~/.claude/session-queue.db` があればそちら、無ければ `$XDG_STATE_HOME/agent-queue/session-queue.db`） |
+| `AGENT_QUEUE_ASCII` / `CLAUDE_QUEUE_ASCII` | `1` でアイコンを ASCII フォールバック `[!] [.] [*] [~]`（pin は `[P]`、監視は `[W]`、メモは `[M]`）に切替（`AGENT_QUEUE_ASCII` 優先） |
+| `AGENT_QUEUE_DEBUG` / `CLAUDE_QUEUE_DEBUG` | `1` でエラーを DB と同ディレクトリの `session-queue.log` に追記（`AGENT_QUEUE_DEBUG` 優先） |
+| `AGENT_QUEUE_IGNORE` | `1` のとき `hook` を無操作で終了させる（`agy -p` 等の単発呼び出し隔離用） |
+| `AGENT_DELEGATOR_SESSION_ID` | `SessionStart` 時に委譲元との親子 link を自動記録する（自己リンクは無視） |
 
 ### picker の行
 
@@ -81,7 +84,7 @@ session に書こうとしたときは exit 1 で、理由を stderr に出す�
 | 列 | 中身 | 幅 |
 |---|---|---|
 | 1 | state アイコン（pin 中は 📌） | 可変（1〜2 桁） |
-| 2 | 現在 session の印・委譲の木の罫線・孤児の印 + ai-title（transcript 由来） | 40 桁 padding + truncate（印・罫線込み） |
+| 2 | 現在 session の印・委譲の木の罫線・孤児の印 + エージェントタグ（`[C] ` / `[G] `）+ タイトル | 44 桁 padding + truncate（印・罫線・タグ込み） |
 | 3 | worktree 名（`<main-repo-basename>_<name>`。メイン checkout は `<repo>` のみ） | 56 桁 padding + truncate |
 | 4 | age | 可変（短い） |
 | 5 | summary（何で止まっているか） | padding なし。payload 由来は 150 桁で truncate |
@@ -103,12 +106,12 @@ git が引けない cwd は cwd の basename に落ちる。
 ai-title を worktree 名より前に置くのは、同じ repo に複数 session が並ぶと worktree 名は全部
 同じで summary も全部 `working` になり、「何の作業か」を言えるのが title だけになるため。
 padding と truncate は表示幅（全角 2 桁）で数える — 日本語タイトルが多数派なので、バイト数
-基準の `%-40s` では列が揃わない。行は tab 区切りのまま fzf に渡り、fzf 既定の `--tabstop=8` で
-展開されるので、2〜4 列目は 8 / 56 / 120 桁から始まる（padding 幅の 1+40+56 ではなく、各列の
+基準の `%-44s` では列が揃わない。行は tab 区切りのまま fzf に渡り、fzf 既定の `--tabstop=8` で
+展開されるので、2〜4 列目は 8 / 56 / 120 桁から始まる（padding 幅の 1+44+56 ではなく、各列の
 末尾で次の 8 の倍数まで送られるため）。popup は client 幅の 80%（実測 ~290 桁）あるので、
-summary が 150 桁使ってもなお収まる。
+summary が 150 桁使ってもなお収まる。エージェントタグ（`[C] ` が Claude Code、`[G] ` が `agy`）は 2 列目にあるので `--nth` 検索の対象になり、隠し列 6〜9 の位置は変えない。
 
-ai-title は window 名と同じ transcript から取るが、**別関数**（`label.DisplayTitle`）で作る。
+ai-title は `claude` では window 名と同じ transcript から**別関数**（`label.DisplayTitle`）で作る。`agy` では `agy conversations list --limit 0` の AI タイトルを優先し、未設定・取得不可のときは `transcript.jsonl` の `<USER_REQUEST>` にフォールバックする（`PreInvocation` hook の hot path は `agy` サブプロセスを呼ばず transcript のみ参照する）。
 window 名側の 16 桁切りと `-<id8>` 付与、`.` `:` `~` `#` の置換は tmux の `-t` target 構文と
 FORMATS 展開のための処理で、読むだけの行には要らない。ただし `\t` `\n` `\r` だけは title 側でも
 summary 側でも必ず潰す（メモと pin と監視のコメントは保存時に潰す） — 混ざると 6 列目以降がずれ、picker が別 session の id / pane / cwd /
@@ -264,11 +267,10 @@ dir を理由に出す。探索中の「無い」以外のエラー（権限等�
    socket が置き換わる前から attach していた client は既存の接続で動き続けるが、その socket は
    もう別 server のものなので列挙する手段が無い。この残余リスクを取るのは、取らなければ会話が
    恒久的に到達不能になるため
-4. **`claude agents` の一覧に居ない session はそのまま `claude --resume`**。止めるプロセスが無い
-5. **resume は transcript と cwd が実在するときだけ行う**。存在しない uuid を `--resume` に
-   渡してもエラーにならず、その id で空の新規 session が立ってしまう。短命 session は jsonl を
-   書かないので `transcript_path` があってもファイルが無いことがあり、reap 済み worktree の
-   session は cwd 側が消えている。どちらが欠けたかを出して終わる
+4. **生存一覧に居ない session はそのまま resume（`claude --resume <id>` / `agy --resume <id>`）**。止めるプロセスが無い
+5. **resume は会話実体と cwd が実在するときだけ行う**。存在しない id を `--resume` に
+   渡してもエラーにならず、その id で空の新規 session が立ってしまう。`claude` は解決後の `transcript_path`、`agy` は `<appDataDir>/conversations/<id>.db` の実在を必須とする。reap 済み worktree の
+   session は cwd 側が消えている。どちらが欠けたかを出して終わる（`agy` は background attach 経路を持たない）
 
 どの手段も取れないとき（`DecideAction` が none を返す上の 5 等、done の session を選んだとき、
 switch / attach / resume の実行が失敗したとき）は、理由を stderr に加えて
@@ -314,11 +316,11 @@ client は端末へ detach される。
 | hook event | state |
 |---|---|
 | `SessionStart` | working |
-| `UserPromptSubmit` | working |
+| `UserPromptSubmit` / `PreInvocation` | working |
 | `PermissionRequest` | awaiting_approval |
 | `PermissionDenied` / `PostToolUse` / `PostToolUseFailure` | working |
 | `Stop` / `StopFailure` | idle_done |
-| `SessionEnd` | ended（プロセス軸が gone になる。作業軸は上の規則による） |
+| `SessionEnd` | ended（プロセス軸が gone になる。作業軸は上の規則による。`agy` には `SessionEnd` が無いため reconcile の生存不在検知で gone になる） |
 
 経過時間で state を置き換えることはしない（かつての stale 判定は廃止した）。長く `idle_done` の
 session は休眠が止め、プロセスが消えた session は reconcile が gone にする。時間閾値で置き換えると、
@@ -334,21 +336,21 @@ session は休眠にも reconcile にも当たらず ⚙️ のまま残る（`q
 時に **同一 `$TMUX_PANE` 上で生存中の他 session を `ForcedEnd`**（gone にする）。新 session の
 `source` が `clear` のときだけ、旧 session を done にもする。
 
-### 休眠（`claude-queue watch`）
+### 休眠（`agent-queue watch`）
 
-常駐する claude プロセスのメモリを返すため、しばらく動いていない session のプロセスを止める。
+常駐するエージェントプロセスのメモリを返すため、しばらく動いていない session のプロセスを止める。
 作業は done にせず gone として一覧に残るので、選べば resume できる。止める条件はすべて満たすこと:
-最新 state が `idle_done` でそこから閾値以上経っている、`claude agents` の一覧で
-`status` が `idle`、transcript の最後の assistant ターンに `SendMessage` が無い（委譲元が done または
+最新 state が `idle_done` でそこから閾値以上経っている、`claude` は `claude agents` の一覧で
+`status` が `idle`（`agy` は `agy conversations list` の `STATUS` が待機中でも `active` になるため DB の `idle_done` と `LatestEvent` 再確認を正典とする）、transcript の最後の assistant ターンに委譲報告（`claude` は `SendMessage`、`agy` は `send_message`）が無い（委譲元が done または
 queue DB に居ない孤児はこの検査を省く）、running かつ open な委譲先を持たない。pin は妨げない。完了報告も
-`SendMessage` なので、閉じ忘れた委譲先は委譲元が done になるまで休眠しない。
+メッセージ送信なので、閉じ忘れた委譲先は委譲元が done になるまで休眠しない。
 
 - interactive: pane の window が attach 中の client で表示中なら止めない。pane が見つからなければ
-  止めない。SIGTERM を送り、一覧から 10 秒以内に消えたら pane を閉じる（window の最後の pane なら
-  window ごと）。消えなければ pane は残して失敗として出す
-- background: `claude stop` で止める
+  止めない。SIGTERM を送り、生存一覧から 10 秒以内に消えたら pane を閉じる（window の最後の pane なら
+  window ごと）。消えなければ pane は残して失敗として出す。`agy` は `SessionEnd` hook が無いため、停止成功時に queue DB 側も即座に `gone` にする
+- background（`claude` のみ）: `claude stop` で止める
 
-### PR 監視（`claude-queue watch`）
+### PR 監視（`agent-queue watch`）
 
 `claude-queue follow --pr <PR>` で PR を監視している open な session について（pin の有無は問わない。監視中も session は別の作業を続けてよい）、`gh api graphql` で PR の state と、直近 100 件ずつの
 review / comment の種別・時刻・author が bot か（`__typename`）を読む。本文と login は読まない。gh は `bin/lib/gh-mise.sh` と同じく `MISE_ENV=gh mise exec -C <session の cwd> --` 経由で呼ぶ
@@ -359,10 +361,10 @@ review / comment の種別・時刻・author が bot か（`__typename`）を読
   連続コメントを 1 回で渡すため
 - merge / close は待たずに配送する
 - 配送しても既読位置は進めず、配送時刻と進め先（`delivered_at` / `delivered_upto`）を記録する。次の pass で
-  その session の配送時刻以降の `UserPromptSubmit` が queue DB にあれば、既読位置を進めて（merge / close なら監視を外して）記録を消す。
+  その session の配送時刻以降の `UserPromptSubmit` または `PreInvocation` が queue DB にあれば、既読位置を進めて（merge / close なら監視を外して）記録を消す。
   6 分（timer の 2 tick）経っても無ければ window の中の resume が失敗したとみなして記録を消し、次の pass で再配送する。
   記録は起動の前に書き、書けなければ起動しない（記録の無い起動は次の pass がまた起動し、確認待ちの失敗としても数えられないため）。
-  起動自体の失敗・skip は記録を消し、次の pass で再試行する。消すのにも失敗した記録は、後の pass が通常の配送と同じく確認する。記録の時刻以降にその session の `UserPromptSubmit` があれば、起動していなくても配送済みとして確定する（届いていない活動を既読にしうる）。無ければ 6 分後に確認できない配送として失敗 1 回に数える
+  起動自体の失敗・skip は記録を消し、次の pass で再試行する。消すのにも失敗した記録は、後の pass が通常の配送と同じく確認する。記録の時刻以降にその session の `UserPromptSubmit` / `PreInvocation` があれば、起動していなくても配送済みとして確定する（届いていない活動を既読にしうる）。無ければ 6 分後に確認できない配送として失敗 1 回に数える
 - 確認できない配送が 3 回続いたら、その監視への配送を止め、監視のコメントの先頭に `[自動再開に 3 回失敗]` を付ける。
   PR の監視は続け、止めた配送より新しい活動か merge / close が来たら配送を再開する。merge / close の配送そのもので止まった監視は、PR が closed のままなら reopen か `claude-queue follow` の付け直しまで止まったままになる。pin の着脱は停止に影響しない。再開や配送成功のあとも、note を書き換えない限り、コメント先頭の印は残る
 - 1 つの session への配送は直列にする。同じ pass で既に resume した session と、配送の確認待ちの監視を持つ session への新たな配送は次の pass に回す。同時に 2 回は resume できないうえ、確認は配送時刻以降の `UserPromptSubmit` で行うので、配送が重なると 1 つの prompt で両方が確認済みになるため
@@ -370,7 +372,7 @@ review / comment の種別・時刻・author が bot か（`__typename`）を読
 配送は指示文を最初の入力にした resume で行う。interactive は picker の resume と同じ tmux session・window 名で
 （その session が無ければ最後に attach された既存の session に。service から session を作ると `update-environment` で
 SSH agent 等が消えた env になるので作らない）
-`claude --resume <id> "<指示文>"` の window を detached で開き（client は動かさない。同名の window があっても `-S` は付けず、常に新しい window を作る。`-S` と `-d` の併用は同名 window があると何もせず成功を返すため）、background は
+`claude --resume <id> "<指示文>"` または `agy --resume <id> -i "<指示文>"` の window を detached で開き（client は動かさない。同名の window があっても `-S` は付けず、常に新しい window を作る。`-S` と `-d` の併用は同名 window があると何もせず成功を返すため）、background（`claude` のみ）は
 `claude --bg --resume <id> "<指示文>"`。running な session には入力欄へ
 打ち込まず、休眠と同じ手順で止めてから resume する。running かどうかは queue DB か `claude agents` の一覧のどちらかが
 running と言えば running とする（queue DB が gone でも一覧に載っていれば running 扱いで、止める条件は同じ。gone の行は最新 event が
@@ -425,9 +427,9 @@ PR 監視付きの pin（旧版は pin の列に監視を持っていた）は�
 
 ```tmux
 set -g status-interval 5
-set -g status-right '#(claude-queue status) | %H:%M'
-bind-key q display-popup -E -d "#{pane_current_path}" -w 80% -h 60% "claude-queue picker --repo-scope --show-working"
-bind-key Q display-popup -E -w 80% -h 60% "claude-queue picker --show-working"
+set -g status-right '#(agent-queue status) | %H:%M'
+bind-key q display-popup -E -d "#{pane_current_path}" -w 80% -h 60% "agent-queue picker --repo-scope --show-working"
+bind-key Q display-popup -E -w 80% -h 60% "agent-queue picker --show-working"
 ```
 
 prefix (`C-q`) のあと `q` で popup → fzf → Enter でジャンプ。`q` は `--repo-scope` 付きで、
@@ -438,11 +440,11 @@ repo の外で `q` を押したときは一覧を出さず `not in a git repo; u
 を stderr へ出して終わる。`Q` は repo の絞り込みを外し、別 repo の session も出す。どちらも
 `--show-working` 付きなので working も並び（gone は flag に関わらず並ぶ）、`q` と `Q` の違いは範囲だけになる。
 
-### 飛んだ履歴の行き来（`claude-queue nav`）
+### 飛んだ履歴の行き来（`agent-queue nav`）
 
 ```tmux
-bind-key C-h run-shell "claude-queue nav back --client '#{client_name}' --pane '#{pane_id}'"
-bind-key C-l run-shell "claude-queue nav forward --client '#{client_name}' --pane '#{pane_id}'"
+bind-key C-h run-shell "agent-queue nav back --client '#{client_name}' --pane '#{pane_id}'"
+bind-key C-l run-shell "agent-queue nav forward --client '#{client_name}' --pane '#{pane_id}'"
 ```
 
 `C-q C-h` で一個前、`C-q C-l` で一個後の session へ移る（`C-q h` / `l` は select-pane のまま）。
@@ -467,7 +469,7 @@ bind-key C-l run-shell "claude-queue nav forward --client '#{client_name}' --pan
 移動が効きうる。
 
 `dot/tmux.conf` は `bin/deploy.sh` の symlink 経由なので pull した時点で反映されるが、
-`bin/claude-queue` は `.gitignore` 対象で `make install` でしか更新されない。flag が増えた
+`bin/agent-queue` と `bin/claude-queue` は `.gitignore` 対象で `make install`（または `bin/deploy.sh`）で更新される。flag が増えた
 バージョンを pull したら、tmux.conf を reload する前に `make install` を回す（古い binary は
 未知の flag で usage を出して exit するだけなので、popup が無反応に見える）。
 
@@ -475,10 +477,10 @@ bind-key C-l run-shell "claude-queue nav forward --client '#{client_name}' --pan
 
 | 症状 | 調べ方 |
 |---|---|
-| status-right が更新されない | `~/.claude/session-queue.db` 存在確認、`claude-queue status` 単体起動 |
-| hook が動かない | `CLAUDE_QUEUE_DEBUG=1` で `~/.claude/session-queue.log` 確認 |
-| picker から jump できない | picker が理由を stderr と tmux の message 行に出す（resume できない場合は transcript / cwd のどちらが欠けているかまで出る）。`tmux_pane` 列は NULL でも stale でも picker が再解決を試みるので、DB を見るだけでは jump 不能と断定できない。`claude agents --json` の生存扱いと `tmux list-panes -a` のプロセス実在を合わせて見る |
-| DB が壊れた | `claude-queue reset` |
+| status-right が更新されない | DB（`~/.claude/session-queue.db` または `$XDG_STATE_HOME/agent-queue/session-queue.db`）存在確認、`agent-queue status` 単体起動 |
+| hook が動かない | `AGENT_QUEUE_DEBUG=1` で DB と同ディレクトリの `session-queue.log` 確認。`agy` の場合は `~/.gemini/config/hooks.json` の symlink と `AGENT_QUEUE_IGNORE` を確認 |
+| picker から jump できない | picker が理由を stderr と tmux の message 行に出す（resume できない場合は会話実体 / cwd のどちらが欠けているかまで出る）。`tmux_pane` 列は NULL でも stale でも picker が再解決を試みるので、DB を見るだけでは jump 不能と断定できない。`claude agents --json` または `agy` の `presence/<id>.lock` の生存扱いと `tmux list-panes -a` のプロセス実在を合わせて見る |
+| DB が壊れた | `agent-queue reset` |
 
 ## Manual verification checklist
 
@@ -486,7 +488,7 @@ bind-key C-l run-shell "claude-queue nav forward --client '#{client_name}' --pan
 Go 側は手元でも同じものを回せる：
 
 ```
-make -C src/claude-queue test vet fmt-check
+make -C src/agent-queue test vet fmt-check
 ```
 
 `fmt-check` は `gofmt -l .` の出力が非空なら落ちる。`go vet` は整形崩れを見ないので、
@@ -495,8 +497,10 @@ make -C src/claude-queue test vet fmt-check
 
 以下は自動化できない、手で確かめる項目。PR 作成時に description に貼って確認：
 
-- [ ] `make install` で `bin/claude-queue` 生成、`claude-queue --version` が期待値
-- [ ] `claude-queue reset --force` で DB 削除、次 hook で再生成
+- [ ] `make install` で `bin/agent-queue` と互換 symlink `bin/claude-queue` 生成、`agent-queue --version` が期待値
+- [ ] `bin/deploy.sh` で `~/.gemini/config/hooks.json` が展開され、`agy` 起動時に `SessionStart` / `PreInvocation` / `PostToolUse` / `Stop` が DB へ記録される（subagent イベントと `AGENT_QUEUE_IGNORE=1` は除外）
+- [ ] `agy` session が picker に `[G] ` タグ付きで並び、選択で pane switch または `agy --resume <id>` される
+- [ ] `agent-queue reset --force` で DB 削除、次 hook で再生成
 - [ ] claude code を tmux pane で起動、SessionStart で sessions/events 各 1 行
 - [ ] 確認プロンプト時に status-right が `⏳1` になる
 - [ ] 承認後 `⚙️1`（working）、応答完了で `✅1`（idle_done）

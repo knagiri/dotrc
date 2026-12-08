@@ -214,6 +214,19 @@ func LinkSession(conn *sql.DB, childShort, parentSessionID, repo, branch string)
 	return nil
 }
 
+// LinkSessionIfMissing inserts a session_links row only when child_short has
+// not been linked yet, preserving the original created_at (and any resolved
+// PR) across subsequent SessionStart events such as resumes.
+func LinkSessionIfMissing(conn *sql.DB, childShort, parentSessionID, repo, branch string) error {
+	if _, err := conn.Exec(`
+		INSERT OR IGNORE INTO session_links(child_short, parent_session_id, repo, branch)
+		VALUES (?, ?, NULLIF(?, ''), NULLIF(?, ''))
+	`, childShort, parentSessionID, repo, branch); err != nil {
+		return fmt.Errorf("link session if missing: %w", err)
+	}
+	return nil
+}
+
 // RefQuery is one (delegator, repo, branch) whose PR is still to be found:
 // the PRs of Branch in Repo are to be looked up from Dir (the delegator's
 // cwd), taking the newest made at or after Since.

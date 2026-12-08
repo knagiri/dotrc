@@ -604,7 +604,7 @@ func TestMessage_Activity(t *testing.T) {
 		{Kind: KindReview, ReviewState: "CHANGES_REQUESTED"},
 		{Kind: KindReview, Bot: true, ReviewState: "COMMENTED"},
 	})
-	if first, _, _ := strings.Cut(m, "\n"); first != "[claude-queue 自動通知] PR "+pr+" に新しい活動があります。" {
+	if first, _, _ := strings.Cut(m, "\n"); first != "[agent-queue 自動通知] PR "+pr+" に新しい活動があります。" {
 		t.Errorf("first line = %q", first)
 	}
 	for _, want := range []string{
@@ -642,11 +642,11 @@ func TestMessage_MergedAndClosed(t *testing.T) {
 	// the PR should go on with what it was doing: the wake-up lands in the
 	// middle of whatever the session was last talking about.
 	const carryOn = "既に把握・対応済みならこの通知には反応せず、直前の作業を続けてください。"
-	merged := "[claude-queue 自動通知] PR " + pr + " が merge されました。" + carryOn + "未対応なら次の作業を整理してください。"
+	merged := "[agent-queue 自動通知] PR " + pr + " が merge されました。" + carryOn + "未対応なら次の作業を整理してください。"
 	if m := Message(pr, Activity{State: StateMerged}, nil); m != merged {
 		t.Errorf("merged:\n got %s\nwant %s", m, merged)
 	}
-	closed := "[claude-queue 自動通知] PR " + pr + " が merge されずに close されました。" + carryOn + "未対応なら状況を確認してください。"
+	closed := "[agent-queue 自動通知] PR " + pr + " が merge されずに close されました。" + carryOn + "未対応なら状況を確認してください。"
 	if m := Message(pr, Activity{State: StateClosed}, nil); m != closed {
 		t.Errorf("closed:\n got %s\nwant %s", m, closed)
 	}

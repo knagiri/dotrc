@@ -108,7 +108,7 @@ func NewRegistry(providers ...Provider) *Registry {
 
 // DefaultRegistry returns the registry of providers active in this build.
 func DefaultRegistry() *Registry {
-	return NewRegistry(NewClaude())
+	return NewRegistry(NewClaude(), NewAgy())
 }
 
 // Get returns the provider registered for name. An empty name normalizes to

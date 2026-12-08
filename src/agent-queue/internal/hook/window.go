@@ -2,6 +2,7 @@ package hook
 
 import (
 	"github.com/knagiri/dotrc/src/agent-queue/internal/label"
+	"github.com/knagiri/dotrc/src/agent-queue/internal/provider"
 )
 
 // windowMux is the slice of multiplexer.Multiplexer the window naming needs.
@@ -29,21 +30,33 @@ type windowMux interface {
 // purpose (a hook must never be why a session misbehaves), and a window name is
 // the least important thing in this program.
 func applyWindowName(mux windowMux, event, pane, transcriptPath, sessionID string) {
+	applyWindowNameFor(mux, provider.NewClaude(), event, pane, transcriptPath, sessionID)
+}
+
+func applyWindowNameFor(mux windowMux, prov provider.Provider, event, pane, transcriptPath, sessionID string) {
 	if pane == "" {
 		return // a background session has no pane, and nothing to rename
 	}
 	switch event {
-	case "UserPromptSubmit", "Stop":
+	case "UserPromptSubmit", "PreInvocation", "Stop":
 		if !ownsWindow(mux, pane) {
 			return
 		}
-		name := label.Resolve(transcriptPath, sessionID)
+		var name string
+		if prov.Name() == provider.Agy && event == "PreInvocation" {
+			// Hot path: avoid invoking `agy conversations list` on every prompt.
+			name = provider.AgyWindowLabelFromTranscript(transcriptPath, sessionID)
+		} else {
+			name = prov.NewIndex().WindowLabel(transcriptPath, sessionID)
+		}
 		if name == "" {
 			return // nothing better than whatever the window is called now
 		}
 		_ = mux.RenameWindow(pane, name)
 	case "SessionEnd":
-		releaseWindowName(mux, pane, transcriptPath, sessionID)
+		if prov.HasSessionEnd() {
+			releaseWindowName(mux, pane, transcriptPath, sessionID)
+		}
 	}
 }
 
