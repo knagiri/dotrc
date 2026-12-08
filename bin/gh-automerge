@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# gh-automerge <PR#> -- merge a pull request, preferring auto-merge.
+# gh-automerge <PR#> [<SHA>] -- merge a pull request, preferring auto-merge.
 # gh-automerge --disable <PR#> -- turn its auto-merge off again (see below).
 #
 # The merge call is always `gh pr merge --auto --merge --match-head-commit <head> <PR>`
@@ -57,6 +57,27 @@ set -euo pipefail
 # commit. The auto path does not guarantee anything for a push after auto-merge is
 # enabled; --disable (below) turns an enabled auto-merge off.
 #
+# <SHA> (optional, 40 lower-case hex digits, validated before any gh call): the head
+# the gate reads must equal it, else nothing is issued and the exit code is 6 (unused
+# elsewhere here; gh itself documents 0/1/2/4). So the head the gate judges and the
+# merge calls pin is exactly the given SHA; without <SHA> it is whatever head was read.
+#
+# Branch rules check: after reading the PR and before the grant gate or any merge
+# call, the rules in force on the base branch (`gh api
+# repos/{owner}/{repo}/rules/branches/<baseRefName>?per_page=100`) must require a
+# review. Of all `pull_request` rules the strictest counts (the largest
+# required_approving_review_count, dismiss_stale_reviews_on_push true if any rule
+# says so). Auto-merge is enabled only if that count is >= 1 and stale reviews are
+# dismissed on push; otherwise nothing is issued and the exit code is 7 (unused
+# elsewhere here; gh itself documents 0/1/2/4). It also fails closed with 7 when the
+# call fails, the output is not a JSON array, there is no `pull_request` rule, a
+# `pull_request` rule lacks an integer count or a boolean dismiss flag, or the array
+# has 100 elements (one page; it cannot be shown to be complete). Why: an unreadable
+# rule set and "no review required" cannot be told apart, and auto-merge in a repo
+# that requires no review merges a PR as soon as CI passes without anyone looking at
+# it. stderr gives the values seen and says the PR is left for a human to merge. No
+# option skips this check, and bypass actor information in the response is not used.
+#
 # --disable: `gh-automerge --disable <PR#>` turns an already enabled auto-merge
 # off again, for the window in which more fix commits are pushed onto an open PR
 # (implement-and-review, "既存 PR への対応"). Without it, auto-merge enabled in an
@@ -76,11 +97,11 @@ set -euo pipefail
 # The accepted forms are exactly the two below; no other option is parsed or
 # passed through, so --admin stays unreachable in both.
 #
-# Usage: gh-automerge <PR-number>
+# Usage: gh-automerge <PR-number> [<head-SHA>]
 #        gh-automerge --disable <PR-number>
 
 usage() {
-  echo "usage: gh-automerge <PR-number>" >&2
+  echo "usage: gh-automerge <PR-number> [<head-SHA>]" >&2
   echo "       gh-automerge --disable <PR-number>" >&2
   exit "${1:-1}"
 }
@@ -88,13 +109,21 @@ usage() {
 disable=0
 case "${1:-}" in
   -h|--help) [ $# -eq 1 ] || usage 1; usage 0 ;;
-  --disable) disable=1; shift ;;
+  --disable) disable=1; shift; [ $# -eq 1 ] || usage 1 ;;
 esac
-[ $# -eq 1 ] || usage 1
+[ $# -eq 1 ] || [ $# -eq 2 ] || usage 1
 pr="$1"
 if [[ ! "$pr" =~ ^[0-9]+$ ]]; then
   echo "gh-automerge: PR number must be numeric (got: $pr)" >&2
   exit 1
+fi
+want_sha=""
+if [ $# -eq 2 ]; then
+  if [[ ! "$2" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "gh-automerge: SHA must be 40 lower-case hex digits (got: $2)" >&2
+    exit 1
+  fi
+  want_sha="$2"
 fi
 
 # Every gh call goes through gh_mise so the repo's mise-provided env (GH_TOKEN)
@@ -176,9 +205,44 @@ view="$(gh_mise pr view "$pr" --json baseRefName,headRefOid,changedFiles \
 read -r base_ref head_oid changed_files <<<"$view"
 [[ "${head_oid:-}" =~ ^[0-9a-f]{40}$ ]] \
   || gate_refuse "unexpected head commit for #$pr: $view"
+# With <SHA>, judge and pin exactly the given head: a different head is refused
+# here, before the rules check, the gate and any merge call.
+if [ -n "$want_sha" ] && [ "$head_oid" != "$want_sha" ]; then
+  echo "gh-automerge: #$pr head is $head_oid, not the given $want_sha; not merging" >&2
+  exit 6
+fi
 # Narrow on purpose: a name outside it is refused instead of being put in a URL path.
 [[ "${base_ref:-}" =~ ^[A-Za-z0-9._][A-Za-z0-9._/-]*$ && "$base_ref" != *..* ]] \
   || gate_refuse "unexpected base branch name for #$pr: $view"
+
+# ---- branch rules check (see the header) -------------------------------------
+rules_refuse() {  # rules_refuse <reason> -> exit 7, nothing issued
+  echo "gh-automerge: #$pr: $1; not setting auto-merge -- the PR is left for a human to merge" >&2
+  exit 7
+}
+rules="$(gh_mise api "repos/{owner}/{repo}/rules/branches/$base_ref?per_page=100" 2>"$err")" \
+  || rules_refuse "could not read the rules of base branch $base_ref: $(head -c 300 "$err")"
+# "<count> <dismiss>" of the strictest pull_request rule, or nothing if the shape is not
+# the expected one (no array, 100 elements, no pull_request rule, or a rule whose count
+# is not a number or whose dismiss flag is not a boolean). The regex below then
+# accepts only a non-negative integer count.
+rules_seen="$(jq -r '
+  if (type != "array") or (length >= 100) then empty
+  else [.[] | select(type == "object" and .type == "pull_request")] as $p
+    | if ($p | length) == 0 then empty
+      elif all($p[]; (.parameters | type == "object")
+          and (.parameters.required_approving_review_count | type == "number")
+          and (.parameters.dismiss_stale_reviews_on_push | type == "boolean"))
+      then "\([$p[].parameters.required_approving_review_count] | max) \([$p[].parameters.dismiss_stale_reviews_on_push] | any)"
+      else empty end
+  end' <<<"$rules" 2>/dev/null)" || rules_seen=""
+[[ "$rules_seen" =~ ^[0-9]+\ (true|false)$ ]] \
+  || rules_refuse "could not read a complete, well-formed pull_request rule of base branch $base_ref (fails closed)"
+rules_count="${rules_seen% *}"; rules_dismiss="${rules_seen#* }"
+{ [ "$rules_count" -ge 1 ] && [ "$rules_dismiss" = true ]; } \
+  || rules_refuse "base branch $base_ref does not require a review that a push invalidates (required_approving_review_count=$rules_count, dismiss_stale_reviews_on_push=$rules_dismiss)"
+# ---- end of branch rules check -----------------------------------------------
+
 [[ "${changed_files:-}" =~ ^[0-9]+$ ]] \
   || gate_refuse "unexpected changed file count for #$pr: $view"
 # GET /repos/{owner}/{repo}/git/ref/{ref} returns {"ref": ..., "object": {"sha": ...}};
