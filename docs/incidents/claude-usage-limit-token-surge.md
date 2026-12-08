@@ -154,3 +154,4 @@ sessions at once · up to 18 at once (32%)」「Compact before you step away · 
 - `docs/design/pr-review-loop.md`
 - `dot/claude/settings.json`（別 PR）
 - `dot/claude/rules/` 常時ロード 13 ファイルおよび `dot/claude/skills/implement-and-review/SKILL.md`（別 PR）
+- `dot/claude/rules/rule-authoring.md`（常時ロード rule / SKILL.md の肥大化抑止節を追加）

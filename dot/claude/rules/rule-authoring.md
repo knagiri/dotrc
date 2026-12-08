@@ -147,6 +147,25 @@ test / hook / allowlist である。harness を足す PR では、題材にな�
 実例: dotrc/docs/incidents/provenance-number-pointer.md
 実例: dotrc/docs/incidents/doc-unsupporting-values-copied.md
 
+### 常時ロードの rule や SKILL.md を肥大化させない
+
+`doc-authoring.md` の文体制限（太字・箇条書きの抑制等）は agent 向け指示文書には当てないが、
+**コンテキスト固定費の観点で「書きすぎ」は抑える**。`paths` 無しの常時ロード rule は全セッション・
+全 subagent の毎リクエストに乗算され、頻繁に呼ばれる SKILL.md の肥大化は読込一発でコンテキストを
+200k tokens 超へ押し上げる。
+
+- **判断に効く理由と条件節だけを残す**: 同じ主張の重複言い換え、背景の物語、design doc やスクリプト
+  ヘッダに正典がある詳細表は本文へ書かず参照に落とす（適用判断に必要な理由 1 文と条件節・例外は
+  削らない。`removal-inventory.md` 参照）。
+- **追記時に既存の圧縮・整理を検討する**: 事故のたびに段落を足し続けると単調増加する。新しい規約を
+  足すときは、既存記述と統合・短縮できないか合わせて見直す。
+- **長大な subagent プロンプトやリファレンスは `SKILL.md` から外出しする**: 親セッションが読んだ直後に
+  不要な長文を抱えたり、毎巡 `Task` の `prompt` 引数として output token で書き写したりする構造を避ける。
+  同 skill ディレクトリ内の別ファイルへ置き、subagent に直接 `Read` させる（専用 agent 定義へ移すと
+  全セッションの agent 一覧に載るため、skill 専用の内部部品は別ファイル参照を優先する）。
+
+実例: dotrc/docs/incidents/claude-usage-limit-token-surge.md
+
 ### skill の frontmatter に `effort:` を無自覚に置かない
 
 長い自律 turn の途中で呼ばれる skill の frontmatter には、一般に `effort:` を置かない。
