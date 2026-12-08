@@ -408,6 +408,29 @@ else
   nope "whitespace-only alert state failed (rc=$rc_ws err='$(cat "$tmp/err_ws")' out='$out_ws')"
 fi
 
+# 3g. AGENT_QUOTA_5H_DAILY_HITS boundary (0 rejected with exit 1, 1 accepted)
+st_h5_hits="$tmp/st_h5_hits"
+mkdir -p "$st_h5_hits"
+printf '{"ts":"2026-12-08T11:30:00Z","host":"h1","source":"claude","bucket":"claude-5h","used_pct":10,"resets_at":"2026-12-08T15:00:00Z"}\n' \
+  >"$st_h5_hits/quota-history.jsonl"
+AGENT_QUOTA_STATE_DIR="$st_h5_hits" AGENT_QUOTA_NOW="$NOW" AGENT_QUOTA_5H_DAILY_HITS=0 \
+  "$sut" check --no-issue >/dev/null 2>"$tmp/err_h5_zero"
+rc_h5_zero=$?
+if [ "$rc_h5_zero" -eq 1 ] && [[ "$(cat "$tmp/err_h5_zero")" == *"AGENT_QUOTA_5H_DAILY_HITS must be >= 1"* ]]; then
+  pass "check rejects AGENT_QUOTA_5H_DAILY_HITS=0 with exit 1"
+else
+  nope "AGENT_QUOTA_5H_DAILY_HITS=0 handling failed (rc=$rc_h5_zero err='$(cat "$tmp/err_h5_zero")')"
+fi
+
+out_h5_one="$(AGENT_QUOTA_STATE_DIR="$st_h5_hits" AGENT_QUOTA_NOW="$NOW" AGENT_QUOTA_5H_DAILY_HITS=1 \
+  "$sut" check --no-issue --exit-code 2>"$tmp/err_h5_one")"
+rc_h5_one=$?
+if [ "$rc_h5_one" -eq 0 ] && [ ! -s "$tmp/err_h5_one" ] && [[ "$out_h5_one" == *"0 new alerts"* ]]; then
+  pass "check accepts AGENT_QUOTA_5H_DAILY_HITS=1"
+else
+  nope "AGENT_QUOTA_5H_DAILY_HITS=1 handling failed (rc=$rc_h5_one err='$(cat "$tmp/err_h5_one")' out='$out_h5_one')"
+fi
+
 # --- 4. prune -----------------------------------------------------------------
 st_pr="$tmp/st_pr"
 mkdir -p "$st_pr"

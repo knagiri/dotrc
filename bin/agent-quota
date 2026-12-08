@@ -383,6 +383,10 @@ cmd_check() {
   require_num AGENT_QUOTA_WEEKLY_PACE_MIN_USED "$weekly_pace_min_used"
   require_num AGENT_QUOTA_5H_HIGH_PCT "$h5_high_pct"
   require_int AGENT_QUOTA_5H_DAILY_HITS "$h5_daily_hits"
+  if [ "$h5_daily_hits" -lt 1 ]; then
+    echo "agent-quota check: AGENT_QUOTA_5H_DAILY_HITS must be >= 1 (got: $h5_daily_hits)" >&2
+    return 1
+  fi
   require_num AGENT_QUOTA_STALE_HOURS "$stale_hours"
 
   local now state_dir history_file alert_state_file
