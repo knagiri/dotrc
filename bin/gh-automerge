@@ -76,7 +76,9 @@ set -euo pipefail
 # rule set and "no review required" cannot be told apart, and auto-merge in a repo
 # that requires no review merges a PR as soon as CI passes without anyone looking at
 # it. stderr gives the values seen and says the PR is left for a human to merge. No
-# option skips this check, and bypass actor information in the response is not used.
+# option skips this check. The response carries no bypass information, and the ruleset
+# bypass list (current_user_can_bypass of GET rulesets/{id}) is not read: a bypass actor
+# is not a reason to refuse.
 #
 # --disable: `gh-automerge --disable <PR#>` turns an already enabled auto-merge
 # off again, for the window in which more fix commits are pushed onto an open PR

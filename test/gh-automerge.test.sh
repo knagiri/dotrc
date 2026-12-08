@@ -668,7 +668,7 @@ check_rules_fail() {
   RUN_ENV=(); return $r
 }
 check_rules_shape() {
-  refused7 "$1" '{"type":"pull_request"}' && refused7 "$1" 'not json' && refused7 "$1" '' \
+  refused7 "$1" '{"type":"pull_request"}' && refused7 "$1" 'not json' 'well-formed' && refused7 "$1" '' \
     && refused7 "$1" '"x"' && refused7 "$1" '[1,"a",null]' \
     && refused7 "$1" '[{"type":"pull_request"}]' \
     && refused7 "$1" '[{"type":"pull_request","parameters":{"dismiss_stale_reviews_on_push":true}}]' \
@@ -677,7 +677,7 @@ check_rules_shape() {
     && refused7 "$1" "{\"a\":$(pr_rule 1 true)}"  # an object holding a good rule is still not an array
 }
 check_rules_types() {
-  refused7 "$1" "[$(pr_rule '"1"' true)]" && refused7 "$1" "[$(pr_rule 1.5 true)]" \
+  refused7 "$1" "[$(pr_rule '"1"' true)]" 'well-formed' && refused7 "$1" "[$(pr_rule 1.5 true)]" \
     && refused7 "$1" "[$(pr_rule null true)]" && refused7 "$1" "[$(pr_rule 1 '"true"')]" \
     && refused7 "$1" "[$(pr_rule 1 null)]" && refused7 "$1" "[$(pr_rule 1 1)]" \
     && refused7 "$1" "[$(pr_rule -1 true)]" \
@@ -689,7 +689,7 @@ check_rules_100() {
   pad=""; for _ in $(seq 1 98); do pad="$pad{\"type\":\"deletion\"},"; done
   passed_rules "$1" "[${pad}$(pr_rule 1 true)]"
 }
-check_rules_bypass() {  # a bypass field is not a reason to refuse or to accept
+check_rules_bypass() {  # real rules/branches items carry no bypass field; an unexpected extra one changes nothing
   passed_rules "$1" "[$(pr_rule 1 true | sed 's/^{/{"current_user_can_bypass":"always",/')]" \
     && refused7 "$1" "[$(pr_rule 0 true | sed 's/^{/{"current_user_can_bypass":"never",/')]"
 }
@@ -711,8 +711,18 @@ check_sha_equal() {
 }
 check_sha_diff() {
   RUN_ARGS=("$(printf '%040d' 0 | tr 0 a)"); run "$1" unrelated; local r=0
-  { [ "$rc" -eq 6 ] && ! merged && [ ! -s "$work/rules" ] && [ ! -s "$work/api" ]; } || r=1
+  { [ "$rc" -eq 6 ] && ! merged && [ ! -s "$work/rules" ] && [ ! -s "$work/api" ] \
+    && grep -qF 'not the given' <<<"$out"; } || r=1
   RUN_ARGS=(); return $r
+}
+check_sha_lax_rules() {  # <SHA> does not relax the rules check; it is refused before the grant gate
+  RUN_ARGS=("$HEAD"); RUN_ENV=(GH_RULES="[$(pr_rule 0 false)]"); run "$1" unrelated; local r=0
+  { [ "$rc" -eq 7 ] && ! merged && [ ! -s "$work/api" ] && [ ! -s "$work/ref" ]; } || r=1
+  if [ "$r" -eq 0 ]; then  # strict rules, grant-changing PR: the gate stops it with <SHA> too
+    RUN_ENV=(); run "$1" settings
+    { [ "$rc" -eq 5 ] && ! merged; } || r=1
+  fi
+  RUN_ARGS=(); RUN_ENV=(); return $r
 }
 check_sha_bad() {  # rejected before any gh call (the stub would log a rules call)
   local a
@@ -723,10 +733,11 @@ check_sha_bad() {  # rejected before any gh call (the stub would log a rules cal
   RUN_ARGS=(); return 0
 }
 check_disable_extra() {  # --disable takes exactly one argument; rejected before any gh call
-  : >"$work/calls"; : >"$work/rules"
-  env GH_CALL_LOG="$work/calls" GH_RULES_LOG="$work/rules" GH_MERGE_LOG="$work/merges" PATH="$stub:$PATH" \
-    "$1/gh-automerge" --disable 42 "$HEAD" >/dev/null 2>&1
-  [ $? -eq 1 ] && [ ! -s "$work/calls" ]
+  : >"$work/calls"; : >"$work/rules"; : >"$work/merges"
+  out="$(env GH_CALL_LOG="$work/calls" GH_RULES_LOG="$work/rules" GH_MERGE_LOG="$work/merges" PATH="$stub:$PATH" \
+    "$1/gh-automerge" --disable 42 "$HEAD" 2>&1 >/dev/null)"
+  rc=$?
+  [ "$rc" -eq 1 ] && [ ! -s "$work/calls" ] && ! merged
 }
 
 # Control: the gh the wrapper reaches is the stub, and the merge call lands in
@@ -741,7 +752,7 @@ for c in settings allowed_tools new_skill body_only unrelated diff_fail agent em
   preamble hunk_dash enc_path gg_args view_fail view_null moved_base slash_base bad_branch ref_fail tip_null compare_range truncated changed_nan changed_300 \
   rules_default rules_count0 rules_nodismiss rules_norule rules_empty rules_strictest rules_lax_combo rules_split \
   rules_fail rules_shape rules_types rules_100 rules_bypass rules_slash rules_order rules_then_gate \
-  sha_equal sha_diff sha_bad disable_extra; do
+  sha_equal sha_diff sha_lax_rules sha_bad disable_extra; do
   if "check_$c" "$bindir"; then echo "ok: gh-automerge gate: $c"
   else echo "FAIL: gh-automerge gate: $c rc=$rc out=$out merges=$(cat "$work/merges")"; fail=1; fi
 done
@@ -871,6 +882,8 @@ mutant nonumcheck check_rules_types 's/ | type == "number"/ | type != "x"/'
 mutant rulesexit1 check_rules_count0 's/^  exit 7$/  exit 1/'
 mutant rulesbase check_rules_slash 's#rules/branches/\$base_ref?#rules/branches/main?#'
 mutant noshaeq check_sha_diff 's/\[ "\$head_oid" != "\$want_sha" \]/false/'
+mutant shalaxrules check_sha_lax_rules 's/^{ \[ "\$rules_count" -ge 1 \]/[ -n "$want_sha" ] || { [ "$rules_count" -ge 1 ]/'
+mutant norulesguard check_rules_shape 's/^\[\[ "\$rules_seen" =~ .* \\$/true \\/'
 mutant shaexit1 check_sha_diff 's/^  exit 6$/  exit 1/'
 mutant shaignored check_sha_diff 's/^  want_sha="\$2"$/  :/'
 mutant noshacheck check_sha_bad 's/\[\[ ! "\$2" =~ \^\[0-9a-f\]{40}\$ \]\]/false/'
