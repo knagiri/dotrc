@@ -45,14 +45,14 @@ jobs:
       - name: shellcheck
         run: |
           shellcheck -S warning \
+            bin/agent-review \
+            bin/agent-spinoff \
+            bin/agent-stop-bg \
+            bin/agent-worktree \
             bin/claude-digest \
             bin/claude-hook-git-guard \
-            bin/claude-review \
             bin/claude-schedule \
             bin/claude-session \
-            bin/claude-spinoff \
-            bin/claude-stop-bg \
-            bin/claude-worktree \
             bin/codex-review \
             bin/codex-review-tally \
             bin/db-query \
@@ -72,6 +72,7 @@ jobs:
             bin/gh-resolve-thread \
             bin/git-reap-gone \
             bin/git-set-commit-sign \
+            bin/lib/agent-env.sh \
             bin/lib/agent-role.sh \
             bin/lib/agy-rules-sync.sh \
             bin/lib/claude-queue-db.sh \

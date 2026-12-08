@@ -25,6 +25,7 @@ commit() { git -C "$1" -c user.email=t@t -c user.name=t commit -q --allow-empty 
 scriptrepo="$tmp/scriptrepo"
 mkdir -p "$scriptrepo/bin"
 cp "$src" "$scriptrepo/bin/claude-spinoff"
+cp -R "$here/../bin/lib" "$scriptrepo/bin/"
 chmod +x "$scriptrepo/bin/claude-spinoff"
 git -C "$scriptrepo" init -q && commit "$scriptrepo"
 so="$scriptrepo/bin/claude-spinoff"
@@ -265,6 +266,66 @@ err="$(cd "$cwdrepo" && PATH="$notmux" "$notmux/bash" "$so" -- p 2>&1 >/dev/null
 if [ "$rc" -ne 0 ] && grep -q 'tmux not found' <<<"$err"; then
   echo "ok: missing tmux exits non-zero with the reason on stderr"
 else echo "FAIL: missing tmux rc=$rc err=$err"; fail=1; fi
+
+# --- multi-agent (agy) --------------------------------------------------------
+cat >"$stubbin/agy" <<'EOF'
+#!/usr/bin/env bash
+{ printf '%s\n' "$@"; } >"$AGY_STUB_ARGV"
+pwd -P >"$AGY_STUB_CWD"
+env >"$AGY_STUB_ENV"
+EOF
+chmod +x "$stubbin/agy"
+export AGY_STUB_ARGV="$tmp/agy.argv" AGY_STUB_CWD="$tmp/agy.cwd" AGY_STUB_ENV="$tmp/agy.env"
+
+# Explicit --agent agy with --model launches `agy --mode auto --model <m> -i <prompt>`,
+# strips ANTIGRAVITY_* session markers + AGENT_DELEGATOR_* on BOTH tmux and pane,
+# while preserving ANTIGRAVITY_APP_DATA_DIR.
+reset_logs
+rm -f "$AGY_STUB_ARGV" "$AGY_STUB_CWD" "$AGY_STUB_ENV"
+out="$(cd "$cwdrepo" && \
+  ANTIGRAVITY_CONVERSATION_ID=aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001 \
+  ANTIGRAVITY_TRAJECTORY_ID=traj-1 \
+  ANTIGRAVITY_AGENT=1 \
+  ANTIGRAVITY_APP_DATA_DIR="$tmp/custom-agy-app" \
+  AGENT_DELEGATOR_SESSION_ID=parent-1 \
+  TMUX_STUB_HAS=0 "$so" --agent agy --model gemini-pro -- "$prompt" 2>&1)"; rc=$?
+if [ "$rc" -eq 0 ] \
+   && [ "$(cat "$AGY_STUB_CWD")" = "$(real "$cwdrepo")" ] \
+   && [ "$(paste -sd'|' <"$AGY_STUB_ARGV")" = "--mode|auto|--model|gemini-pro|-i|$prompt" ] \
+   && grep -qF 'agent    : agy' <<<"$out" \
+   && grep -qF 'agy running with auto' <<<"$out"; then
+  echo "ok: --agent agy launches agy --mode auto --model <m> -i <prompt>"
+else
+  echo "FAIL: spinoff agy rc=$rc out=$out argv=$(paste -sd'|' <"$AGY_STUB_ARGV" 2>/dev/null)"; fail=1
+fi
+
+if ! grep -qE '^(ANTIGRAVITY_CONVERSATION_ID|ANTIGRAVITY_TRAJECTORY_ID|ANTIGRAVITY_AGENT|AGENT_DELEGATOR_SESSION_ID)=' "$AGY_STUB_ENV" \
+   && ! grep -qE '^(ANTIGRAVITY_CONVERSATION_ID|ANTIGRAVITY_TRAJECTORY_ID|ANTIGRAVITY_AGENT|AGENT_DELEGATOR_SESSION_ID)=' "$TMUX_STUB_ENV" \
+   && grep -qxF "ANTIGRAVITY_APP_DATA_DIR=$tmp/custom-agy-app" "$AGY_STUB_ENV"; then
+  echo "ok: spinoff strips ANTIGRAVITY_* session markers and preserves ANTIGRAVITY_APP_DATA_DIR"
+else
+  echo "FAIL: spinoff agy env isolation"; grep -E '^(ANTIGRAVITY|AGENT_DELEGAT)' "$AGY_STUB_ENV" "$TMUX_STUB_ENV" 2>/dev/null; fail=1
+fi
+
+# Inherit caller from ANTIGRAVITY_CONVERSATION_ID when --agent is omitted.
+reset_logs
+rm -f "$AGY_STUB_ARGV" "$AGY_STUB_CWD" "$AGY_STUB_ENV"
+out="$(cd "$cwdrepo" && ANTIGRAVITY_CONVERSATION_ID=aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001 \
+  TMUX_STUB_HAS=0 "$so" -- "$prompt" 2>&1)"; rc=$?
+if [ "$rc" -eq 0 ] && [ "$(paste -sd'|' <"$AGY_STUB_ARGV")" = "--mode|auto|-i|$prompt" ]; then
+  echo "ok: spinoff inherits agy from ANTIGRAVITY_CONVERSATION_ID"
+else
+  echo "FAIL: spinoff inherit agy rc=$rc out=$out"; fail=1
+fi
+
+# Invalid --agent is rejected without launching.
+reset_logs
+rm -f "$AGY_STUB_ARGV"
+if (cd "$cwdrepo" && "$so" --agent bogus -- p) >/dev/null 2>&1 || [ -e "$AGY_STUB_ARGV" ]; then
+  echo "FAIL: spinoff accepted invalid --agent"; fail=1
+else
+  echo "ok: spinoff rejects invalid --agent"
+fi
 
 [ "$fail" -eq 0 ] && echo "ALL OK" || echo "SOME FAILED"
 exit "$fail"

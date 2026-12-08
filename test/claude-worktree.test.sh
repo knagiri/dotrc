@@ -21,6 +21,7 @@ trap 'sandbox_cleanup; git -C "$tmp" worktree prune 2>/dev/null; rm -rf "$tmp"' 
 scriptrepo="$tmp/scriptrepo"
 mkdir -p "$scriptrepo/bin"
 cp "$src" "$scriptrepo/bin/claude-worktree"
+cp -R "$here/../bin/lib" "$scriptrepo/bin/"
 chmod +x "$scriptrepo/bin/claude-worktree"
 git -C "$scriptrepo" init -q
 git -C "$scriptrepo" -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
@@ -1454,10 +1455,12 @@ for mode in in out; do
     export PATH="$stubbin:$PATH" TMUX_STUB_LOG="$log"
     [ "$mode" = out ] || export TMUX=fake TMUX_PANE=%9
     "$wt" --tmux "miseprefixtmux$mode" -- "$prompt"; } 2>&1)"; rc=$?
-  want="-c ${cwdrepo}/.worktrees/miseprefixtmux$mode mise exec -C ${cwdrepo}/.worktrees/miseprefixtmux$mode -- "
+  want="mise exec -C ${cwdrepo}/.worktrees/miseprefixtmux$mode -- "
   [ "$mode" = out ] && want="${want}claude " || want="${want}bash -c "
-  if [ "$rc" -eq 0 ] && grep -Fq -- "$want" <<<"$(tr '\n' ' ' <"$log" 2>/dev/null)"; then
-    echo "ok: --tmux ($mode of tmux) launch carries the mise exec prefix"
+  if [ "$rc" -eq 0 ] \
+     && grep -Fq -- "-c ${cwdrepo}/.worktrees/miseprefixtmux$mode env " <<<"$(tr '\n' ' ' <"$log" 2>/dev/null)" \
+     && grep -Fq -- "$want" <<<"$(tr '\n' ' ' <"$log" 2>/dev/null)"; then
+    echo "ok: --tmux ($mode of tmux) launch carries the env-strip + mise exec prefix"
   else echo "FAIL: --tmux $mode mise prefix rc=$rc argv=$(tr '\n' ' ' <"$log" 2>/dev/null)"; fail=1; fi
 done
 
@@ -1517,5 +1520,165 @@ got="$(tail -n 1 "$log" 2>/dev/null)"
 if [ "$got" = "ssh -i /nonexistent/id_test -o BatchMode=yes" ]; then
   echo "ok: a caller-supplied GIT_SSH_COMMAND is preserved and BatchMode appended"
 else echo "FAIL: preset GIT_SSH_COMMAND composed '$got' want 'ssh -i /nonexistent/id_test -o BatchMode=yes'"; fail=1; fi
+
+# --- multi-agent (--agent agy, inherit role, .agent/worktree-seed) ------------
+
+# .agent/worktree-seed is read alongside .claude/worktree-seed (deduplicated).
+mkdir -p "$cwdrepo/.agent"
+printf 'agent-only.local\n' >"$cwdrepo/.agent/worktree-seed"
+printf 'secret-from-agent\n' >"$cwdrepo/agent-only.local"
+wt_agent_seed="$(cd "$cwdrepo" && "$wt" agentseed 2>/dev/null)"; rc=$?
+if [ "$rc" -eq 0 ] && [ "$(cat "$wt_agent_seed/agent-only.local" 2>/dev/null)" = "secret-from-agent" ]; then
+  echo "ok: .agent/worktree-seed entries are seeded into the new worktree"
+else
+  echo "FAIL: .agent/worktree-seed rc=$rc path=$wt_agent_seed"; fail=1
+fi
+rm -f "$cwdrepo/.agent/worktree-seed" "$cwdrepo/agent-only.local"
+
+# Invalid --agent is rejected before creating the worktree.
+if (cd "$cwdrepo" && "$wt" --agent bogus badagent -- "p") >/dev/null 2>&1 || [ -d "$cwdrepo/.worktrees/badagent" ]; then
+  echo "FAIL: invalid --agent should fail before worktree creation"; fail=1
+else
+  echo "ok: invalid --agent is rejected before worktree creation"
+fi
+
+# --agent agy (unattended default): launches detached tmux session with
+# `agy --mode auto --model <m> -i <prompt>`, injects AGENT_DELEGATOR_SESSION_ID
+# ONLY into the pane command, strips caller ANTIGRAVITY_* on outer tmux while
+# preserving ANTIGRAVITY_APP_DATA_DIR, and appends the `.delegate/report.md`
+# protocol block to the prompt.
+agy_tmux_env="$tmp/agy-tmux-outer.env"
+agy_tmux_log="$tmp/agy-tmux-argv.log"
+cat >"$stubbin/tmux" <<'EOF'
+#!/usr/bin/env bash
+case "$1" in
+  has-session) [ "${TMUX_STUB_HAS:-0}" = 1 ]; exit ;;
+  new-session)
+    [ -n "${TMUX_STUB_ENV:-}" ] && env >"$TMUX_STUB_ENV"
+    printf '%s\n' "$@" >"$TMUX_STUB_LOG" ;;
+esac
+EOF
+chmod +x "$stubbin/tmux"
+
+out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
+  export PATH="$stubbin:$PATH" TMUX_STUB_LOG="$agy_tmux_log" TMUX_STUB_ENV="$agy_tmux_env" \
+    ANTIGRAVITY_CONVERSATION_ID="aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001" \
+    ANTIGRAVITY_TRAJECTORY_ID="traj-99" \
+    ANTIGRAVITY_APP_DATA_DIR="$tmp/custom-app"
+  "$wt" --agent agy --model gemini-pro agyunattended -- "implement feature"; } 2>&1)"; rc=$?
+if [ "$rc" -eq 0 ] \
+   && grep -Fxq 'agy' "$agy_tmux_log" \
+   && grep -A1 -Fx -- '--mode' "$agy_tmux_log" | grep -Fxq 'auto' \
+   && grep -A1 -Fx -- '--model' "$agy_tmux_log" | grep -Fxq 'gemini-pro' \
+   && grep -Fxq -- '-i' "$agy_tmux_log" \
+   && grep -Fxq 'AGENT_DELEGATOR_SESSION_ID=aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001' "$agy_tmux_log" \
+   && grep -Fxq 'AGENT_DELEGATE_BRANCH=agyunattended' "$agy_tmux_log" \
+   && grep -Fq '.delegate/report.md' "$agy_tmux_log" \
+   && grep -Fq 'agent-queue memo' "$agy_tmux_log" \
+   && grep -qF 'agent    : agy' <<<"$out" \
+   && grep -qF 'agy running with auto' <<<"$out"; then
+  echo "ok: --agent agy unattended launches agy --mode auto -i with auto-link env and report protocol"
+else
+  echo "FAIL: --agent agy unattended rc=$rc out=$out"; sed 's/^/  argv| /' "$agy_tmux_log" 2>/dev/null; fail=1
+fi
+
+if ! grep -qE '^(ANTIGRAVITY_CONVERSATION_ID|ANTIGRAVITY_TRAJECTORY_ID|AGENT_DELEGATOR_SESSION_ID)=' "$agy_tmux_env" \
+   && grep -qxF "ANTIGRAVITY_APP_DATA_DIR=$tmp/custom-app" "$agy_tmux_env"; then
+  echo "ok: --agent agy strips caller ANTIGRAVITY_* on outer tmux while preserving ANTIGRAVITY_APP_DATA_DIR"
+else
+  echo "FAIL: --agent agy outer tmux env leak"; grep -E '^(ANTIGRAVITY|AGENT_DELEGAT)' "$agy_tmux_env" 2>/dev/null; fail=1
+fi
+
+# --agent agy --tmux inside tmux: uses accept-edits and pane-return wrapper.
+agy_tmux_in="$tmp/agy-tmux-in.log"
+out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
+  export PATH="$stubbin:$PATH" TMUX_STUB_LOG="$agy_tmux_in" TMUX=fake TMUX_PANE=%7
+  "$wt" --agent agy --tmux agyinteractive -- "design together"; } 2>&1)"; rc=$?
+if [ "$rc" -eq 0 ] \
+   && grep -Fq 'agy --mode accept-edits -i "$1"' "$agy_tmux_in" \
+   && grep -Fq 'tmux switch-client -c "$c" -t "$2"' "$agy_tmux_in" \
+   && grep -Fxq '%7' "$agy_tmux_in" \
+   && grep -qF 'agy running with accept-edits' <<<"$out"; then
+  echo "ok: --agent agy --tmux inside tmux uses accept-edits and pane-return wrapper"
+else
+  echo "FAIL: --agent agy --tmux rc=$rc out=$out"; sed 's/^/  argv| /' "$agy_tmux_in" 2>/dev/null; fail=1
+fi
+
+# Inherit role: omitting --agent inside an agy session selects agy automatically.
+agy_inherit_log="$tmp/agy-inherit.log"
+out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
+  export PATH="$stubbin:$PATH" TMUX_STUB_LOG="$agy_inherit_log" \
+    ANTIGRAVITY_CONVERSATION_ID="aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001"
+  "$wt" agyinherit -- "do task"; } 2>&1)"; rc=$?
+if [ "$rc" -eq 0 ] && grep -Fxq 'agy' "$agy_inherit_log" && grep -qF 'agent    : agy' <<<"$out"; then
+  echo "ok: omitting --agent inside an agy session inherits agy via AGENT_ROLE_DELEGATE"
+else
+  echo "FAIL: agy role inherit rc=$rc out=$out"; fail=1
+fi
+
+# Existing tmux session blocks a second --agent agy launch.
+if (cd "$cwdrepo" && PATH="$stubbin:$PATH" TMUX_STUB_HAS=1 TMUX_STUB_LOG="$tmp/agy-dup.log" \
+    "$wt" --agent agy agydup -- "dup") >/dev/null 2>&1; then
+  echo "FAIL: existing tmux session should block --agent agy launch"; fail=1
+else
+  echo "ok: existing tmux session blocks second --agent agy launch"
+fi
+
+# Repo basename containing '.' has its tmux session name sanitized to '_'.
+dotrepo="$tmp/my.dot.repo"
+mkdir -p "$dotrepo"
+git -C "$dotrepo" init -q
+git -C "$dotrepo" -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
+dot_log="$tmp/dot-sess.log"
+out="$(cd "$dotrepo" && { unset TMUX TMUX_PANE
+  export PATH="$stubbin:$PATH" TMUX_STUB_LOG="$dot_log"
+  "$wt" --agent agy task1 -- "work"; } 2>&1)"; rc=$?
+if [ "$rc" -eq 0 ] && grep -A1 -Fx -- '-s' "$dot_log" | grep -Fxq 'my_dot_repo_task1'; then
+  echo "ok: '.' in repo basename is sanitized to '_' in worktree tmux session name"
+else
+  echo "FAIL: dot repo session sanitize rc=$rc out=$out"; sed 's/^/  argv| /' "$dot_log" 2>/dev/null; fail=1
+fi
+
+# Cross-agent delegation (agy -> claude --bg): ANTIGRAVITY_* caller markers must
+# be stripped before reaching claude --bg so an on-demand Claude daemon never
+# inherits ANTIGRAVITY_CONVERSATION_ID and misidentifies itself as agy.
+cross_env_bin="$tmp/cross-env-bin"
+mkdir -p "$cross_env_bin"
+cross_env_log="$tmp/cross-claude.env"
+cat >"$cross_env_bin/claude" <<'EOF'
+#!/usr/bin/env bash
+if [ "$1" = agents ]; then printf '[]\n'; exit 0; fi
+env >"$CROSS_CLAUDE_ENV"
+printf 'backgrounded · beef1234\n'
+EOF
+chmod +x "$cross_env_bin/claude"
+out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
+  export PATH="$cross_env_bin:$stubbin:$PATH" CROSS_CLAUDE_ENV="$cross_env_log" \
+    ANTIGRAVITY_CONVERSATION_ID="aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001" \
+    ANTIGRAVITY_AGENT=1 \
+    ANTIGRAVITY_APP_DATA_DIR="$tmp/custom-app"
+  "$wt" --agent claude crossbg -- "cross task"; } 2>&1)"; rc=$?
+if [ "$rc" -eq 0 ] \
+   && ! grep -qE '^(ANTIGRAVITY_CONVERSATION_ID|ANTIGRAVITY_AGENT|AGENT_DELEGATOR_SESSION_ID)=' "$cross_env_log" \
+   && grep -qxF "ANTIGRAVITY_APP_DATA_DIR=$tmp/custom-app" "$cross_env_log"; then
+  echo "ok: agy -> claude --bg strips ANTIGRAVITY_* session markers while preserving ANTIGRAVITY_APP_DATA_DIR"
+else
+  echo "FAIL: agy -> claude --bg env leak rc=$rc out=$out"; grep -E '^(ANTIGRAVITY|AGENT_DELEGAT)' "$cross_env_log" 2>/dev/null; fail=1
+fi
+
+# Nameless Claude session delegating to agy: CLAUDE_CODE_SESSION_ID is still
+# passed as AGENT_DELEGATOR_SESSION_ID so SessionStart creates session_links
+# (allowing agent-stop-bg to close the child).
+nameless_agy_log="$tmp/nameless-claude-to-agy.log"
+out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
+  export PATH="$stubbin:$PATH" TMUX_STUB_LOG="$nameless_agy_log" \
+    CLAUDE_STUB_ROSTER="$emptyroster" \
+    CLAUDE_CODE_SESSION_ID="11111111-2222-3333-4444-555555555555"
+  "$wt" --agent agy fromnameless -- "cross to agy"; } 2>&1)"; rc=$?
+if [ "$rc" -eq 0 ] && grep -Fxq 'AGENT_DELEGATOR_SESSION_ID=11111111-2222-3333-4444-555555555555' "$nameless_agy_log"; then
+  echo "ok: nameless Claude -> agy still passes CLAUDE_CODE_SESSION_ID for auto-link"
+else
+  echo "FAIL: nameless Claude -> agy rc=$rc out=$out"; sed 's/^/  argv| /' "$nameless_agy_log" 2>/dev/null; fail=1
+fi
 
 exit "$fail"

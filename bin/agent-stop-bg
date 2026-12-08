@@ -1,0 +1,295 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# agent-stop-bg -- close a delegated agent session by its short id: mark its
+# work done in the queue DB, then stop it if it is still running.
+# (Legacy alias: `claude-stop-bg` symlink.)
+#
+# Safety boundary:
+#   - Claude sessions: refuses anything that is not kind=="background" (from
+#     `claude agents --json` when running, or the queue DB when not running).
+#     A refusal writes nothing. Ambiguous prefixes and foreign config dirs are
+#     refused too.
+#   - Antigravity CLI (`agy`) sessions: `agy` has no background daemon and runs
+#     as an interactive process in a detached tmux session. Refuses any `agy`
+#     session that is NOT recorded as a delegated child in `session_links`, so
+#     a human's own interactive `agy` session can never be stopped. Running
+#     processes are located via `/proc/<pid>/comm == "agy"` +
+#     `presence/<full-id>.lock` and stopped with SIGTERM (up to 10s wait).
+#
+# The done mark is always written BEFORE stopping so a stop that looks like a
+# host shutdown never leaves the work open. If the mark fails on a running
+# session, the session is still stopped and the script exits 3 (or the stop's
+# non-zero exit code).
+#
+# Usage:
+#   agent-stop-bg <short-id>        # 8 hex chars, as printed by agent-worktree
+
+if command -v readlink >/dev/null 2>&1 && command -v dirname >/dev/null 2>&1; then
+  script_dir="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+else
+  script_dir="${BASH_SOURCE[0]%/*}"
+fi
+# shellcheck source=bin/lib/claude-queue-db.sh
+. "$script_dir/lib/claude-queue-db.sh"
+# shellcheck source=bin/lib/agent-env.sh
+. "$script_dir/lib/agent-env.sh"
+
+prog="${0##*/}"
+
+usage() {
+  awk '/^#!/ {next} /^#/ {sub(/^# ?/, ""); print; seen=1; next} seen {exit}' "$0"
+  exit "${1:-1}"
+}
+
+[ $# -eq 1 ] || usage 1
+case "$1" in -h|--help) usage 0 ;; esac
+id="$1"
+
+# Validate the shape before touching any roster or DB. The realistic mistake is
+# passing the full UUID (which `claude stop` itself rejects), and catching it
+# here gives a message that names the actual problem.
+if [[ ! "$id" =~ ^[0-9a-f]{8}$ ]]; then
+  echo "$prog: not a short session id (want 8 hex chars): $id" >&2
+  exit 1
+fi
+
+# mark_done writes the work-done mark (cascading to the session's own
+# delegates). Returns non-zero when the mark was not written. A running session
+# is stopped regardless (a ledger that does not know the id, or a missing
+# queue binary, must not keep it alive), but a session that is not running has
+# nothing else to do, so there the failure is the command's failure.
+mark_done() {
+  local qcmd
+  if ! qcmd="$(agent_queue_cmd)"; then
+    echo "$prog: agent-queue / claude-queue not found; $id not marked done in the queue DB" >&2
+    return 1
+  fi
+  "$qcmd" "done" "$id" >/dev/null || {
+    echo "$prog: could not mark $id done in the queue DB" >&2
+    return 1
+  }
+}
+
+# find_agy_pids <full-id> -- prints PIDs of live `agy` processes holding
+# <appDataDir>/presence/<full-id>.lock (matching both raw and symlink-resolved
+# paths, and stripping Linux's ` (deleted)` suffix). AGENT_STOP_BG_PROC_ROOT
+# lets tests supply a fixture /proc tree while exercising real kill -TERM / kill -0.
+find_agy_pids() {
+  local full_id="$1" proc_root app_data presence_dir real_presence_dir want_lock want_real_lock p comm pid fd target
+  proc_root="${AGENT_STOP_BG_PROC_ROOT:-/proc}"
+  app_data="${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}"
+  presence_dir="${app_data%/}/presence"
+  want_lock="${presence_dir}/${full_id}.lock"
+  want_real_lock=""
+  if command -v readlink >/dev/null 2>&1 && real_presence_dir="$(readlink -f "$presence_dir" 2>/dev/null)" && [ -n "$real_presence_dir" ]; then
+    want_real_lock="${real_presence_dir%/}/${full_id}.lock"
+  fi
+  for p in "$proc_root"/[0-9]*; do
+    pid="${p##*/}"
+    [[ "$pid" =~ ^[0-9]+$ ]] || continue
+    [ -r "$p/comm" ] || continue
+    IFS= read -r comm <"$p/comm" || continue
+    [ "$comm" = agy ] || continue
+    for fd in "$p"/fd/*; do
+      [ -L "$fd" ] || continue
+      target="$(readlink "$fd" 2>/dev/null || true)"
+      target="${target% (deleted)}"
+      if [ "$target" = "$want_lock" ] || { [ -n "$want_real_lock" ] && [ "$target" = "$want_real_lock" ]; }; then
+        printf '%s\n' "$pid"
+        break
+      fi
+    done
+  done
+}
+
+stop_agy_session() {
+  local link_rc full_ids id_count full_id marked stop_rc pid timeout_secs loops i
+  local app_data real_app_data transcripts tp
+  local -a pids=()
+
+  if cq_is_delegated_child "$id"; then
+    link_rc=0
+  else
+    link_rc=$?
+  fi
+  if [ "$link_rc" -eq 1 ]; then
+    echo "$prog: refusing to stop a non-delegated agy session: $id" >&2
+    exit 1
+  elif [ "$link_rc" -ne 0 ]; then
+    echo "$prog: could not verify delegation link for agy session: $id" >&2
+    exit 1
+  fi
+
+  if ! full_ids="$(cq_session_ids_for "$id")"; then
+    echo "$prog: could not read session id from the queue DB for $id" >&2
+    exit 1
+  fi
+  id_count="$(printf '%s' "$full_ids" | grep -c . || true)"
+  if [ "$id_count" -ne 1 ]; then
+    echo "$prog: no unique agy session matching $id" >&2
+    exit 1
+  fi
+  full_id="$full_ids"
+
+  while IFS= read -r pid; do
+    [ -n "$pid" ] || continue
+    pids+=("$pid")
+  done < <(find_agy_pids "$full_id")
+
+  if [ "${#pids[@]}" -eq 0 ]; then
+    app_data="${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}"
+    app_data="${app_data%/}"
+    real_app_data=""
+    if command -v readlink >/dev/null 2>&1; then
+      real_app_data="$(readlink -f "$app_data" 2>/dev/null || true)"
+      real_app_data="${real_app_data%/}"
+    fi
+    if ! transcripts="$(cq_transcripts_for "$id")"; then
+      echo "$prog: $id is not running, and the queue DB cannot be read to check its app data dir" >&2
+      exit 1
+    fi
+    while IFS= read -r tp; do
+      [ -n "$tp" ] || continue
+      case "$tp" in
+        "$app_data"/*) ;;
+        *)
+          if [ -z "$real_app_data" ] || [[ "$tp" != "$real_app_data"/* ]]; then
+            echo "$prog: $id is recorded under another app data dir; not marking it done" >&2
+            exit 1
+          fi ;;
+      esac
+    done <<<"$transcripts"
+    mark_done || exit 1
+    echo "$prog: $id (agy) is not running; marked done" >&2
+    exit 0
+  fi
+
+  marked=0
+  mark_done || marked=1
+
+  stop_rc=0
+  timeout_secs="${AGENT_STOP_BG_STOP_TIMEOUT:-10}"
+  loops=$(( timeout_secs * 5 ))
+  for pid in "${pids[@]}"; do
+    kill -TERM "$pid" 2>/dev/null || true
+  done
+  for pid in "${pids[@]}"; do
+    i=0
+    while [ "$i" -lt "$loops" ] && kill -0 "$pid" 2>/dev/null; do
+      sleep 0.2
+      i=$(( i + 1 ))
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      echo "$prog: agy session $id (pid $pid) did not exit within ${timeout_secs}s" >&2
+      stop_rc=1
+    fi
+  done
+
+  if [ "$marked" -ne 0 ]; then
+    echo "$prog: $id stopped but NOT marked done; its work stays open in the queue DB" >&2
+    [ "$stop_rc" -ne 0 ] || stop_rc=3
+  fi
+  exit "$stop_rc"
+}
+
+# If the queue DB is readable and identifies the session as `agy` (or as
+# ambiguous across multiple agents), dispatch before requiring the `claude` CLI
+# so an agy-only host can still close delegated agy sessions.
+db_agent=""
+if cq_sqlite_available; then
+  db_agent="$(cq_agent_for "$id")" || db_agent=""
+fi
+case "$db_agent" in
+  ambiguous)
+    echo "$prog: $id matches queue DB sessions of more than one agent; not guessing" >&2
+    exit 1
+    ;;
+  agy)
+    stop_agy_session
+    ;;
+esac
+
+command -v claude >/dev/null 2>&1 || {
+  echo "$prog: the claude CLI is required" >&2
+  exit 1
+}
+
+command -v jq >/dev/null 2>&1 || {
+  echo "$prog: jq is required to verify the session kind" >&2
+  exit 1
+}
+
+# Fetch the roster and parse it as two separate steps (rather than piping
+# straight into jq) so a roster-fetch failure gets its own diagnostic instead
+# of `set -e` exiting silently with no output at all.
+roster="$(claude agents --json 2>/dev/null)" || {
+  echo "$prog: could not read the \`claude agents\` listing" >&2
+  exit 1
+}
+
+# Resolve the id against the roster and read its kind: "none" for no match,
+# "" for more than one. Several matches are a refusal, because stopping the
+# wrong session cannot be undone.
+kind="$(jq -r --arg id "$id" \
+  '[.[] | select(.sessionId | startswith($id))] | if length == 1 then .[0].kind elif length == 0 then "none" else "" end' \
+  <<<"$roster")"
+
+case "$kind" in
+  background)
+    marked=0
+    mark_done || marked=1
+    stop_rc=0
+    claude stop "$id" || stop_rc=$?
+    if [ "$marked" -ne 0 ]; then
+      echo "$prog: $id stopped but NOT marked done; its work stays open in the queue DB" >&2
+      # Exit 3 = stopped but not marked, so a caller can tell it apart from a
+      # refusal (1) and not report a stopped session as skipped. A failed stop
+      # keeps its own code.
+      [ "$stop_rc" -ne 0 ] || stop_rc=3
+    fi
+    exit "$stop_rc"
+    ;;
+  none) ;;
+  "") echo "$prog: no unique live session matching $id" >&2; exit 1 ;;
+  *)  echo "$prog: refusing to stop a $kind session: $id" >&2; exit 1 ;;
+esac
+
+# Not running. Nothing to stop, but the work may still be open in the ledger,
+# and whether it may be closed is the ledger's kind to decide -- the roster no
+# longer has one. An unreadable ledger is a refusal, not "no such session".
+if ! lkind="$(cq_kind_for "$id")"; then
+  echo "$prog: $id is not running, and the queue DB cannot be read to check its kind" >&2
+  exit 1
+fi
+case "$lkind" in
+  background)
+    # The roster above covers only this environment's config dir, so "not in
+    # the roster" does not mean "not running": a session of another config dir
+    # is absent too, and marking it done would leave its process running with
+    # nothing (the done-but-running sweep reads this roster as well) to stop it.
+    # claude keeps a session's transcript under its own config dir's projects/,
+    # so a transcript recorded elsewhere means it belongs to another dir. A row
+    # with no transcript path gives no such evidence.
+    cfg="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+    cfg="${cfg%/}"
+    if ! transcripts="$(cq_transcripts_for "$id")"; then
+      echo "$prog: $id is not running, and the queue DB cannot be read to check its config dir" >&2
+      exit 1
+    fi
+    while IFS= read -r tp; do
+      [ -n "$tp" ] || continue
+      case "$tp" in
+        "$cfg"/projects/*) ;;
+        *) echo "$prog: $id is recorded under another config dir; not marking it done" >&2; exit 1 ;;
+      esac
+    done <<<"$transcripts"
+    mark_done || exit 1
+    echo "$prog: $id is not running; marked done" >&2
+    ;;
+  none)
+    echo "$prog: $id is neither running nor in the queue DB; nothing to do" >&2
+    ;;
+  ambiguous) echo "$prog: $id matches queue DB sessions of more than one kind; not guessing" >&2; exit 1 ;;
+  *) echo "$prog: refusing to stop a $lkind session: $id" >&2; exit 1 ;;
+esac
