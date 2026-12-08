@@ -686,7 +686,7 @@ check_rules_types() {
 check_rules_100() {
   local pad="" i; for i in $(seq 1 99); do pad="$pad{\"type\":\"deletion\"},"; done
   refused7 "$1" "[${pad}$(pr_rule 1 true)]" || return 1  # 100 elements
-  pad=""; for i in $(seq 1 98); do pad="$pad{\"type\":\"deletion\"},"; done
+  pad=""; for _ in $(seq 1 98); do pad="$pad{\"type\":\"deletion\"},"; done
   passed_rules "$1" "[${pad}$(pr_rule 1 true)]"
 }
 check_rules_bypass() {  # a bypass field is not a reason to refuse or to accept
