@@ -399,6 +399,7 @@ cmd_check() {
   local prev_state='{"alerts":{}}'
   if [ -r "$alert_state_file" ]; then
     prev_state="$(jq -c 'if type == "object" and (.alerts | type) == "object" then . else {alerts:{}} end' "$alert_state_file" 2>/dev/null || printf '{"alerts":{}}')"
+    [ -n "$prev_state" ] || prev_state='{"alerts":{}}'
   fi
 
   local eval_json
@@ -500,6 +501,7 @@ cmd_check() {
                   | ($hits | map(.resets_at) | unique) as $windows
                   | if ($windows | length) >= $h5_daily_hits then
                       ($hits | map(.used_pct) | max | round2) as $max_pct
+                      | ($windows | sort | .[-1]) as $latest_window
                       | {
                           rule: "5h-frequent",
                           bucket: $b,
@@ -511,7 +513,7 @@ cmd_check() {
                           windows: $windows,
                           resets_at: $last.resets_at,
                           ts: $last.ts,
-                          dedup_key: "\($b)|5h-frequent|\($utc_date)",
+                          dedup_key: "\($b)|5h-frequent|\($latest_window)",
                           detail: "\($windows | length) distinct 5h windows >= \($h5_high_pct)% in last 24h (max \($max_pct)%)"
                         }
                     else empty end

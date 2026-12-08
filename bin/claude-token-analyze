@@ -74,24 +74,21 @@ def to_int(val: Any) -> int:
     return 0
 
 
-def load_subagent_meta(jsonl_path: Path) -> tuple[str, str | None]:
+def load_subagent_meta(jsonl_path: Path) -> str:
     meta_path = jsonl_path.with_suffix(".meta.json")
     if not meta_path.is_file():
-        return "unknown", None
+        return "unknown"
     try:
         with meta_path.open("r", encoding="utf-8") as fh:
             data = json.load(fh)
     except (OSError, json.JSONDecodeError):
-        return "unknown", None
+        return "unknown"
     if not isinstance(data, dict):
-        return "unknown", None
+        return "unknown"
     agent_type = data.get("agentType")
     if not isinstance(agent_type, str) or not agent_type.strip():
-        agent_type = "unknown"
-    meta_model = data.get("model")
-    if not isinstance(meta_model, str) or not meta_model.strip():
-        meta_model = None
-    return agent_type, meta_model
+        return "unknown"
+    return agent_type
 
 
 def compute_p90(values: list[int]) -> float:
@@ -128,9 +125,8 @@ def parse_file_records(
     project = parts[0] if len(parts) > 1 else "."
     in_subagents_dir = "subagents" in parts[:-1]
     agent_type = "unknown"
-    meta_model: str | None = None
     if in_subagents_dir:
-        agent_type, meta_model = load_subagent_meta(jsonl_path)
+        agent_type = load_subagent_meta(jsonl_path)
 
     stem = jsonl_path.stem
     dedup_by_req: dict[str, dict[str, Any]] = {}
@@ -209,7 +205,6 @@ def parse_file_records(
                     "project": project,
                     "is_subagent": is_subagent,
                     "agent_type": agent_type if is_subagent else None,
-                    "meta_model": meta_model if is_subagent else None,
                     "model": model,
                     "ts_local": ts_local,
                     "input_tokens": inp,

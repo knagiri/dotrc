@@ -67,7 +67,7 @@ Claude Code の `statusLine` は応答ごとに高頻度で呼ばれるため、
 
 1. `weekly-high`: 週次バケット（`claude-7d`, `gemini-weekly`, `3p-weekly`）の最新記録が鮮度内かつ `used_pct >= WEEKLY_HIGH_PCT`。抑止キーは `<bucket>|weekly-high|<resets_at または UTC 日付>`。
 2. `weekly-pace`: 週次バケットの最新記録が鮮度内かつ `resets_at` が未来（残時間 `0 < rem <= 7d`）、経過率 `elapsed_pct >= WEEKLY_PACE_MIN_ELAPSED`、`used_pct >= WEEKLY_PACE_MIN_USED`、`used_pct - elapsed_pct >= WEEKLY_PACE_MARGIN`。抑止キーは `<bucket>|weekly-pace|<resets_at または UTC 日付>`。
-3. `5h-frequent`: 5h バケット（`claude-5h`, `gemini-5h`, `3p-5h`）で、直近 24 時間内に `used_pct >= 5H_HIGH_PCT` を記録したユニークな非 `null` の `resets_at` ウィンドウ数が `>= 5H_DAILY_HITS`。抑止キーは `<bucket>|5h-frequent|<UTC 日付>`。
+3. `5h-frequent`: 5h バケット（`claude-5h`, `gemini-5h`, `3p-5h`）で、直近 24 時間内に `used_pct >= 5H_HIGH_PCT` を記録したユニークな非 `null` の `resets_at` ウィンドウ数が `>= 5H_DAILY_HITS`。抑止キーは `<bucket>|5h-frequent|<該当ウィンドウ群のうち最新の resets_at>`。
 
 ### 観測 issue の自動起票と失敗時挙動
 

@@ -277,7 +277,7 @@ if jq -e '
   (.alerts | has("stale-bucket|weekly-high|2026-10-01T00:00:00Z") | not)
   and (.alerts | has("claude-7d|weekly-high|2026-12-13T12:00:00Z"))
   and (.alerts | has("claude-7d|weekly-pace|2026-12-13T12:00:00Z"))
-  and (.alerts | has("claude-5h|5h-frequent|2026-12-08"))
+  and (.alerts | has("claude-5h|5h-frequent|2026-12-08T11:00:00Z"))
 ' "$st_chk/quota-alert-state.json" >/dev/null; then
   pass "alert state records dedup keys and prunes entries older than 30 days"
 else
@@ -336,6 +336,76 @@ if [ "$rc_cfg" -eq 2 ] && [[ "$out_cfg" == *"ALERT: [weekly-high] claude-7d"* ]]
   pass "check reads thresholds via dotrc_config (~/.config/dotrc/config)"
 else
   nope "dotrc_config threshold override failed (rc=$rc_cfg out='$out_cfg')"
+fi
+
+# 3e. 5h-frequent fired at 21:00 JST (12:00Z, UTC day D) is suppressed next morning
+#     at 12:00 JST (03:00Z, UTC day D+1) while the same 2 windows remain in 24h,
+#     and fires again once a newer 3rd high-utilization window appears.
+st_5h="$tmp/st_5h"
+mkdir -p "$st_5h"
+cat >"$st_5h/quota-history.jsonl" <<'JSONL'
+{"ts":"2026-12-08T05:00:00Z","host":"h1","source":"claude","bucket":"claude-5h","used_pct":90,"resets_at":"2026-12-08T08:00:00Z"}
+{"ts":"2026-12-08T10:00:00Z","host":"h1","source":"claude","bucket":"claude-5h","used_pct":92,"resets_at":"2026-12-08T13:00:00Z"}
+JSONL
+# 2026-12-09T03:00:00Z (12:00 JST next day) = NOW + 15h = 1796785200
+NEXT_NOON_JST=$((NOW + 15 * 3600))
+cnt_before="$(cat "$issue_log.count")"
+AGENT_QUOTA_STATE_DIR="$st_5h" AGENT_QUOTA_NOW="$NOW" GH_ISSUE_FILE_BIN="$stub_dir/gh-issue-file-stub" \
+  "$sut" check >/dev/null
+rc_5h_pm=$?
+cnt_after_pm="$(cat "$issue_log.count")"
+out_5h_am="$(AGENT_QUOTA_STATE_DIR="$st_5h" AGENT_QUOTA_NOW="$NEXT_NOON_JST" GH_ISSUE_FILE_BIN="$stub_dir/gh-issue-file-stub" \
+  "$sut" check --exit-code)"
+rc_5h_am=$?
+cnt_after_am="$(cat "$issue_log.count")"
+if [ "$rc_5h_pm" -eq 0 ] && [ "$cnt_after_pm" -eq $((cnt_before + 1)) ] \
+  && [ "$rc_5h_am" -eq 0 ] && [ "$cnt_after_am" -eq "$cnt_after_pm" ] \
+  && [[ "$out_5h_am" == *"0 new alerts (1 suppressed)"* ]] \
+  && jq -e '.alerts | has("claude-5h|5h-frequent|2026-12-08T13:00:00Z")' "$st_5h/quota-alert-state.json" >/dev/null; then
+  pass "5h-frequent suppresses duplicate filing across UTC midnight at next 12:00 JST check"
+else
+  nope "5h-frequent cross-midnight dedup failed (rc_pm=$rc_5h_pm rc_am=$rc_5h_am cnt=$cnt_before->$cnt_after_pm->$cnt_after_am out='$out_5h_am')"
+fi
+
+# Adding a newer high-utilization window advances latest resets_at and triggers a new alert
+printf '{"ts":"2026-12-09T02:00:00Z","host":"h1","source":"claude","bucket":"claude-5h","used_pct":89,"resets_at":"2026-12-09T05:00:00Z"}\n' \
+  >>"$st_5h/quota-history.jsonl"
+out_5h_new="$(AGENT_QUOTA_STATE_DIR="$st_5h" AGENT_QUOTA_NOW="$NEXT_NOON_JST" GH_ISSUE_FILE_BIN="$stub_dir/gh-issue-file-stub" \
+  "$sut" check --exit-code)"
+rc_5h_new=$?
+cnt_after_new="$(cat "$issue_log.count")"
+if [ "$rc_5h_new" -eq 2 ] && [ "$cnt_after_new" -eq $((cnt_after_am + 1)) ] \
+  && [[ "$out_5h_new" == *"ALERT: [5h-frequent] claude-5h"* ]] \
+  && jq -e '.alerts | has("claude-5h|5h-frequent|2026-12-09T05:00:00Z")' "$st_5h/quota-alert-state.json" >/dev/null; then
+  pass "5h-frequent fires again when a newer high-utilization window appears"
+else
+  nope "5h-frequent new-window trigger failed (rc=$rc_5h_new cnt=$cnt_after_am->$cnt_after_new out='$out_5h_new')"
+fi
+
+# 3f. 0-byte and whitespace-only quota-alert-state.json fall back cleanly
+st_empty_state="$tmp/st_empty_state"
+mkdir -p "$st_empty_state"
+printf '{"ts":"2026-12-08T11:30:00Z","host":"h1","source":"claude","bucket":"claude-7d","used_pct":88,"resets_at":"2026-12-13T12:00:00Z"}\n' \
+  >"$st_empty_state/quota-history.jsonl"
+: >"$st_empty_state/quota-alert-state.json"
+out_es="$(AGENT_QUOTA_STATE_DIR="$st_empty_state" AGENT_QUOTA_NOW="$NOW" GH_ISSUE_FILE_BIN="$stub_dir/gh-issue-file-stub" \
+  "$sut" check 2>"$tmp/err_es")"
+rc_es=$?
+if [ "$rc_es" -eq 0 ] && [ ! -s "$tmp/err_es" ] && [[ "$out_es" == *"ALERT: [weekly-high] claude-7d"* ]] \
+  && jq -e '.alerts | has("claude-7d|weekly-high|2026-12-13T12:00:00Z")' "$st_empty_state/quota-alert-state.json" >/dev/null; then
+  pass "check recovers from 0-byte quota-alert-state.json"
+else
+  nope "0-byte alert state failed (rc=$rc_es err='$(cat "$tmp/err_es")' out='$out_es')"
+fi
+
+printf '   \n\t\n' >"$st_empty_state/quota-alert-state.json"
+out_ws="$(AGENT_QUOTA_STATE_DIR="$st_empty_state" AGENT_QUOTA_NOW="$NOW" \
+  "$sut" check --no-issue --exit-code 2>"$tmp/err_ws")"
+rc_ws=$?
+if [ "$rc_ws" -eq 2 ] && [ ! -s "$tmp/err_ws" ] && [[ "$out_ws" == *"ALERT: [weekly-high] claude-7d"* ]]; then
+  pass "check recovers from whitespace-only quota-alert-state.json"
+else
+  nope "whitespace-only alert state failed (rc=$rc_ws err='$(cat "$tmp/err_ws")' out='$out_ws')"
 fi
 
 # --- 4. prune -----------------------------------------------------------------

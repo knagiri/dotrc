@@ -65,11 +65,13 @@ jq_extract='
   end
 '
 
-fields=()
-if ! mapfile -t fields < <(printf '%s' "$input" | jq -r "$jq_extract" 2>/dev/null); then
+jq_out=""
+if ! jq_out="$(printf '%s' "$input" | jq -r "$jq_extract" 2>/dev/null)"; then
   printf '\n'
   exit 0
 fi
+fields=()
+mapfile -t fields <<<"$jq_out"
 
 display="${fields[0]:-}"
 fh_pct="${fields[1]:-}"
@@ -107,6 +109,7 @@ record_quota_locked() {
   local last_json='null'
   if [ -r "$last_file" ]; then
     last_json="$(jq -c 'if type == "object" then . else null end' "$last_file" 2>/dev/null || printf 'null')"
+    [ -n "$last_json" ] || last_json='null'
   fi
 
   local decision_json

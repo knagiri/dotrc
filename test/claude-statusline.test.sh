@@ -199,5 +199,32 @@ else
 fi
 chmod 700 "$ro_parent"
 
+# --- 12. 0-byte and whitespace-only last state file recover cleanly -----------
+st_empty_last="$tmp/st_empty_last"
+mkdir -p "$st_empty_last"
+: >"$st_empty_last/quota-statusline-last.json"
+run_sl "$st_empty_last" 1796710000 "$payload_full"
+if [ "$rc" -eq 0 ] && [ -z "$err" ] \
+  && [ -f "$st_empty_last/quota-history.jsonl" ] \
+  && [ "$(wc -l <"$st_empty_last/quota-history.jsonl")" -eq 2 ] \
+  && jq -e '.ts_epoch == 1796710000' "$st_empty_last/quota-statusline-last.json" >/dev/null; then
+  pass "recovers from 0-byte quota-statusline-last.json and records snapshot"
+else
+  nope "0-byte last state failed (rc=$rc err='$err')"
+fi
+
+st_ws_last="$tmp/st_ws_last"
+mkdir -p "$st_ws_last"
+printf '   \n\t\n' >"$st_ws_last/quota-statusline-last.json"
+run_sl "$st_ws_last" 1796710000 "$payload_full"
+if [ "$rc" -eq 0 ] && [ -z "$err" ] \
+  && [ -f "$st_ws_last/quota-history.jsonl" ] \
+  && [ "$(wc -l <"$st_ws_last/quota-history.jsonl")" -eq 2 ] \
+  && jq -e '.ts_epoch == 1796710000' "$st_ws_last/quota-statusline-last.json" >/dev/null; then
+  pass "recovers from whitespace-only quota-statusline-last.json and records snapshot"
+else
+  nope "whitespace-only last state failed (rc=$rc err='$err')"
+fi
+
 [ "$fail" = 0 ] && echo "all passed"
 exit "$fail"
