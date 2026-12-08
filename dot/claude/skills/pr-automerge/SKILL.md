@@ -128,8 +128,8 @@ grant 変更があれば merge を撃たずに exit 5 で返す（判定条件�
    そこで人間へ返すのが正しい。
 2. **approve の依頼と auto-merge 有効化**: `has_failure` が `false` なら、下の PR 本文の確認を済ませたうえで次の順に実行する。
    1. `<APPROVE_GATE>` が `ok` なら `gh-request-approval <PR> <HEAD_SHA>` を実行する。終了コードは問わず、
-      approve を待たずに先へ進む（0 は workflow の起動が受け付けられただけ。非 0 は repo が対象外・ゲートの
-      拒否・起動失敗のいずれかで、意味は `bin/gh-request-approval` のヘッダ）。終了コードと stderr の 1 行を
+      approve を待たずに先へ進む（0 は workflow の起動が受け付けられただけ。非 0 の意味は
+      `bin/gh-request-approval` のヘッダの Exit codes）。終了コードと stderr の 1 行を
       手順 4 / 5 の報告に書く。`ok` でなければ実行せず、その値を報告に書く。
    2. `gh-automerge <PR> <HEAD_SHA>` を実行する（clean 拒否のときだけ同じ SHA 固定の `gh pr merge --merge` へ
       fallback する）。exit 5 / 6 / 7 なら auto-merge は設定されていないので、人の merge に戻す旨を手順 5 で
