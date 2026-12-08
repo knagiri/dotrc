@@ -187,7 +187,7 @@ hook 側では次の 2 つのフィルタを必ず通す。
 ### Picker 表示と `annotate`
 
 - 既存の隠し列（6〜9 列目）のインデックス契約を壊さないよう、agent 識別タグ（`[C]` / `[G]`）は 1 列目または title 列先頭へ置き、fzf の `--nth` 検索対象に含める。
-- `agent-queue pin` / `memo` / `unpin` / `follow` / `unfollow` は `--session` 省略時に `CLAUDE_CODE_SESSION_ID` → `ANTIGRAVITY_CONVERSATION_ID` の順で解決する。
+- `agent-queue pin` / `memo` / `unpin` / `follow` / `unfollow` は `--session` 省略時に `ANTIGRAVITY_CONVERSATION_ID` → `CLAUDE_CODE_SESSION_ID` の順で解決する（`bin/lib/agent-role.sh` と統一し、Claude 由来 env の継承誤判定を防ぐ）。
 
 ## 3. 委譲・クロスレビュー・セッション引き継ぎ
 

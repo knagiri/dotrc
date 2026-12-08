@@ -461,6 +461,7 @@ printf '## Claude Only\n' >"$arepo/dot/claude/rules/claude-settings.md"
 printf '%s\n' '---' 'name: shared-skill' '---' >"$arepo/dot/claude/skills/shared-skill/SKILL.md"
 printf '%s\n' '---' 'name: schedule-session' '---' >"$arepo/dot/claude/skills/schedule-session/SKILL.md"
 printf '# Subagent\n' >"$arepo/dot/gemini-config/agents/impl.md"
+printf '{"agent-queue":{}}\n' >"$arepo/dot/gemini-config/hooks.json"
 printf '{"permissions":{}}\n' >"$arepo/dot/agy-cli/settings.json"
 cp "$src" "$arepo/bin/deploy.sh"
 cp "$here/../bin/lib/agy-rules-sync.sh" "$arepo/bin/lib/agy-rules-sync.sh"
@@ -477,6 +478,7 @@ check "dot/agent/AGENTS.md links into both ~/.claude and ~/.gemini/config, with 
      then echo 0; else echo 1; fi)"
 check "dot/gemini-config and dot/agy-cli merge-link without replacing runtime dirs or creating dotfiles" \
   "$(if links_to "$home_k/.gemini/config/agents" "$arepo/dot/gemini-config/agents" \
+       && links_to "$home_k/.gemini/config/hooks.json" "$arepo/dot/gemini-config/hooks.json" \
        && links_to "$home_k/.gemini/antigravity-cli/settings.json" "$arepo/dot/agy-cli/settings.json" \
        && [ -d "$home_k/.gemini/antigravity-cli/brain" ] \
        && [ ! -e "$home_k/.gemini-config" ] && [ ! -e "$home_k/.agy-cli" ]

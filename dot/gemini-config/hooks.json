@@ -1,0 +1,37 @@
+{
+  "agent-queue": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "agent-queue hook --agent agy SessionStart",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "agent-queue hook --agent agy PreInvocation",
+        "timeout": 5
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agent-queue hook --agent agy PostToolUse",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "agent-queue hook --agent agy Stop",
+        "timeout": 5
+      }
+    ]
+  }
+}
