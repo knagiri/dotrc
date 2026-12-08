@@ -577,29 +577,34 @@ done
 # ---- discrimination (evidence-over-guesswork §4) ----------------------------
 # The gate is new code, so each condition is broken one at a time and the
 # fixture covering it must fail. `cmp` catches a sed that matched nothing.
-mutant() {  # mutant <name> <check fn> <sed expression>...
+# The gate's verdict lives in bin/lib/grant-gate.sh, so a mutant names the file it
+# breaks with -f <path under bin/> (default gh-automerge); the whole bin/ is copied,
+# so gh-automerge sources the mutated lib.
+mutant() {  # mutant [-f <path under bin/>] <name> <check fn> <sed expression>...
+  local target=gh-automerge
+  if [ "$1" = -f ]; then target="$2"; shift 2; fi
   local name="$1" check="$2" d="$work/mutant-$1"; shift 2
   local args=() e
   for e in "$@"; do args+=(-e "$e"); done
   rm -rf "$d"; mkdir -p "$d"; cp -a "$bindir/." "$d/"
-  sed "${args[@]}" "$bindir/gh-automerge" >"$d/gh-automerge"; chmod +x "$d/gh-automerge"
-  if cmp -s "$bindir/gh-automerge" "$d/gh-automerge"; then
+  sed "${args[@]}" "$bindir/$target" >"$d/$target"
+  if cmp -s "$bindir/$target" "$d/$target"; then
     echo "FAIL: mutant '$name' is identical; the check is a no-op"; fail=1
-  elif ! bash -n "$d/gh-automerge" 2>/dev/null; then
+  elif ! bash -n "$d/$target" 2>/dev/null; then
     echo "FAIL: mutant '$name' does not parse; it would be caught for the wrong reason"; fail=1
   elif ! "$check" "$d"; then echo "ok: mutant '$name' is caught by $check"
   else echo "FAIL: mutant '$name' still passes $check"; fail=1; fi
 }
-mutant nosettings check_settings 's/^is_settings() { .*/is_settings() { false; }/'
-mutant nofmfile check_allowed_tools 's/^  \[\[ "\${b,,}" == skill.md \]\] && return 0/  false/'
-mutant nofmfile_agent check_agent 's#^  \[\[ "\$p" =~ (^|/)agents/\.+\\\.md\$ \]\] && return 0#  :#'
-mutant nocompare check_allowed_tools 's/\[ "\$fb" = "\$fh" \] ||/true ||/'
+mutant -f lib/grant-gate.sh nosettings check_settings 's/^gg_is_settings() { .*/gg_is_settings() { false; }/'
+mutant -f lib/grant-gate.sh nofmfile check_allowed_tools 's/^  \[\[ "\${b,,}" == skill.md \]\] && return 0/  false/'
+mutant -f lib/grant-gate.sh nofmfile_agent check_agent 's#^  \[\[ "\$p" =~ (^|/)agents/\.+\\\.md\$ \]\] && return 0#  :#'
+mutant -f lib/grant-gate.sh nocompare check_allowed_tools 's/\[ "\$fb" = "\$fh" \] ||/true ||/'
 # Extraction that finds nothing and still succeeds (two edits: awk's exit 3 on a file
 # without frontmatter would otherwise stop it for another reason).
-mutant nofmextract check_allowed_tools 's/^    NR == 1 { l = \$0;/    NR == 1 { exit 0; l = $0;/' \
+mutant -f lib/grant-gate.sh nofmextract check_allowed_tools 's/^    NR == 1 { l = \$0;/    NR == 1 { exit 0; l = $0;/' \
   's/END { if (!open) exit 3; if (!closed) exit 2 }/END { }/'
 mutant nodifffail check_diff_fail 's/|| gate_refuse "could not read the diff/|| true "could not read the diff/'
-mutant noempty check_empty 's/^\[ "\$nfiles" -gt 0 \] ||/true ||/'
+mutant -f lib/grant-gate.sh noempty check_empty 's/^  \[ "\$gg_nfiles" -gt 0 \] ||/  true ||/'
 mutant exit1 check_settings 's/^  exit 5$/  exit 1/'
 mutant nopin check_unrelated 's/ --match-head-commit "\$head_oid" "\$pr" 2>/ "$pr" 2>/'
 mutant nopin_fallback check_fallback_pin 's/^gh_mise pr merge --merge --match-head-commit "\$head_oid" "\$pr"$/gh_mise pr merge --merge "$pr"/'
@@ -607,51 +612,51 @@ mutant nopin_fallback check_fallback_pin 's/^gh_mise pr merge --merge --match-he
 # path-mismatch branch (the old path is empty) and the base-side fetch failing
 # (fail closed). Breaking one leaves the PR stopped for another reason, which
 # only the reason text tells apart; all three together must let it merge.
-mutant nocreated check_new_skill \
-  's/^  if \[ "\$f_created" -eq 1 \] || \[ -z "\$old" \]; then/  if false; then/'
+mutant -f lib/grant-gate.sh nocreated check_new_skill \
+  's/^  if \[ "\$gg_f_created" -eq 1 \] || \[ -z "\$old" \]; then/  if false; then/'
 check_new_skill_stops() { run "$1" new_skill; [ "$rc" -eq 5 ] && ! merged; }
-mutant nonewfile check_new_skill_stops \
-  's/^  if \[ "\$f_created" -eq 1 \] || \[ -z "\$old" \]; then/  if false; then/' \
-  's/^  if \[ "\$f_renamed" -eq 1 \] || \[ "\$old" != "\$new" \]; then/  if false; then/' \
-  's/^    reasons+=("\$new: frontmatter could not be compared/    true || reasons+=("$new: frontmatter could not be compared/'
+mutant -f lib/grant-gate.sh nonewfile check_new_skill_stops \
+  's/^  if \[ "\$gg_f_created" -eq 1 \] || \[ -z "\$old" \]; then/  if false; then/' \
+  's/^  if \[ "\$gg_f_renamed" -eq 1 \] || \[ "\$old" != "\$new" \]; then/  if false; then/' \
+  's/^    gg_reasons+=("\$new: frontmatter could not be compared/    true || gg_reasons+=("$new: frontmatter could not be compared/'
 
 # ---- mutants for the cases a review round added -----------------------------
 # `claude/commands` without the dot (this repo's dot/claude/ layout) and agents in a subdirectory.
-mutant nocmd_nodot check_cmd_fm 's#\.?claude/commands#.claude/commands#'
-mutant noagent_subdir check_agent_sub 's#agents/\.+\\\.md#agents/[^/]+\\.md#'
+mutant -f lib/grant-gate.sh nocmd_nodot check_cmd_fm 's#\.?claude/commands#.claude/commands#'
+mutant -f lib/grant-gate.sh noagent_subdir check_agent_sub 's#agents/\.+\\\.md#agents/[^/]+\\.md#'
 # Frontmatter not found must not read as "equal". Not-found is stopped twice in awk (no
 # line 1 opener, then never closed), so both go.
-mutant nofm_failclosed check_blank_first 's/END { if (!open) exit 3; if (!closed) exit 2 }/END { }/'
-mutant nosymlink check_symlink 's/reasons+=("symlink (mode 120000): \$f_hdr") ;;/: ;;/'
-mutant nosymlink_other check_symlink_other 's/reasons+=("symlink (mode 120000): \$f_hdr") ;;/: ;;/'
-mutant noflush_on_header check_multi 's/^    flush_file$/    :/'
-mutant norename_to check_rename_settings 's/^    "rename to "\*) .*/    "rename to "*)       : ;;/'
-mutant norename_to_skill check_rename_skill 's/^    "rename to "\*) .*/    "rename to "*)       : ;;/'
-mutant nocopy_to check_copy_skill 's/^    "copy to "\*) .*/    "copy to "*)         : ;;/'
-mutant nocompare_reason check_head_404 \
-  's/^    reasons+=("\$new: frontmatter could not be compared/    true || reasons+=("$new: frontmatter could not be compared/'
-mutant narrow_settings check_settings_names \
-  's/^is_settings() { .*/is_settings() { [[ "${1##*\/}" =~ ^settings\\.json$ ]]; }/'
+mutant -f lib/grant-gate.sh nofm_failclosed check_blank_first 's/END { if (!open) exit 3; if (!closed) exit 2 }/END { }/'
+mutant -f lib/grant-gate.sh nosymlink check_symlink 's/gg_reasons+=("symlink (mode 120000): \$gg_f_hdr") ;;/: ;;/'
+mutant -f lib/grant-gate.sh nosymlink_other check_symlink_other 's/gg_reasons+=("symlink (mode 120000): \$gg_f_hdr") ;;/: ;;/'
+mutant -f lib/grant-gate.sh noflush_on_header check_multi 's/^      gg_flush_file$/      :/'
+mutant -f lib/grant-gate.sh norename_to check_rename_settings 's/^      "rename to "\*) .*/      "rename to "*)       : ;;/'
+mutant -f lib/grant-gate.sh norename_to_skill check_rename_skill 's/^      "rename to "\*) .*/      "rename to "*)       : ;;/'
+mutant -f lib/grant-gate.sh nocopy_to check_copy_skill 's/^      "copy to "\*) .*/      "copy to "*)         : ;;/'
+mutant -f lib/grant-gate.sh nocompare_reason check_head_404 \
+  's/^    gg_reasons+=("\$new: frontmatter could not be compared/    true || gg_reasons+=("$new: frontmatter could not be compared/'
+mutant -f lib/grant-gate.sh narrow_settings check_settings_names \
+  's/^gg_is_settings() { .*/gg_is_settings() { [[ "${1##*\/}" =~ ^settings\\.json$ ]]; }/'
 # The old shape, a pipe into awk, is hit by SIGPIPE on big_body (see the fixture's comment).
-mutant pipe_into_awk check_big_body "s/frontmatter <<<\"\\\$c\"/printf '%s' \"\\\$c\" | frontmatter/"
-mutant nodeleted check_deleted_skill \
-  's/^  if \[ "\$f_deleted" -eq 1 \] || \[ -z "\$new" \]; then/  if false; then/'
+mutant -f lib/grant-gate.sh pipe_into_awk check_big_body "s/gg_frontmatter <<<\"\\\$gg_c\"/printf '%s' \"\\\$gg_c\" | gg_frontmatter/"
+mutant -f lib/grant-gate.sh nodeleted check_deleted_skill \
+  's/^  if \[ "\$gg_f_deleted" -eq 1 \] || \[ -z "\$new" \]; then/  if false; then/'
 # A deleted file is stopped by the deleted branch, the path mismatch and the failing
 # head-side fetch; only removing all three lets it merge.
-mutant nodeleted_all check_deleted_skill_stops \
-  's/^  if \[ "\$f_deleted" -eq 1 \] || \[ -z "\$new" \]; then/  if false; then/' \
-  's/^  if \[ "\$f_renamed" -eq 1 \] || \[ "\$old" != "\$new" \]; then/  if false; then/' \
-  's/^    reasons+=("\$new: frontmatter could not be compared/    true || reasons+=("$new: frontmatter could not be compared/'
-mutant nohdr_recover check_mode_settings \
+mutant -f lib/grant-gate.sh nodeleted_all check_deleted_skill_stops \
+  's/^  if \[ "\$gg_f_deleted" -eq 1 \] || \[ -z "\$new" \]; then/  if false; then/' \
+  's/^  if \[ "\$gg_f_renamed" -eq 1 \] || \[ "\$old" != "\$new" \]; then/  if false; then/' \
+  's/^    gg_reasons+=("\$new: frontmatter could not be compared/    true || gg_reasons+=("$new: frontmatter could not be compared/'
+mutant -f lib/grant-gate.sh nohdr_recover check_mode_settings \
   's/^      \[ "\${rest:0:n} b\/\${rest:0:n}" = "\$rest" \] && old=/      false \&\& old=/'
-mutant noquoted check_quoted 's/^  case "\$old\$new" in .*/  :/'
-mutant nounparseable check_weird_line 's/^    "--- "\*|"+++ "\*) *reasons+=.*/    "--- "*|"+++ "*)     : ;;/'
-mutant nopreamble check_preamble 's/^  \[ -n "\$f_hdr" \] || { reasons+=.*/  :/'
-mutant nohunk check_hunk_dash 's/^  \[ "\$in_hunk" -eq 1 \] && continue/  :/'
+mutant -f lib/grant-gate.sh noquoted check_quoted 's/^  case "\$old\$new" in .*/  :/'
+mutant -f lib/grant-gate.sh nounparseable check_weird_line 's/^      "--- "\*|"+++ "\*) *gg_reasons+=.*/      "--- "*|"+++ "*)     : ;;/'
+mutant -f lib/grant-gate.sh nopreamble check_preamble 's/^    \[ -n "\$gg_f_hdr" \] || { gg_reasons+=.*/    :/'
+mutant -f lib/grant-gate.sh nohunk check_hunk_dash 's/^    \[ "\$gg_in_hunk" -eq 1 \] && continue/    :/'
 mutant noviewfail check_view_fail 's/|| gate_refuse "could not read the base branch and head commit/|| true "could not read the base branch and head commit/'
 mutant nooid check_view_null 's/^\[\[ "\${head_oid:-}" =~ .* \\$/true \\/'
-mutant nocount check_truncated 's/^\[ "\$nfiles" -eq "\$changed_files" \] *\\$/true \\/'
-mutant nocap300 check_changed_300 's/^\[ "\$changed_files" -lt 300 \] *\\$/true \\/'
+mutant -f lib/grant-gate.sh nocount check_truncated 's/^  \[ "\$gg_nfiles" -eq "\$gg_expected" \] *\\$/  true \\/'
+mutant -f lib/grant-gate.sh nocap300 check_changed_300 's/^  \[ "\$gg_expected" -lt 300 \] *\\$/  true \\/'
 mutant nonumeric check_changed_nan 's/^\[\[ "\${changed_files:-}" =~ \^\[0-9\]+\$ \]\] *\\$/true \\/'
 mutant twodot_compare check_compare_range 's#compare/\$base_oid\.\.\.\$head_oid#compare/$base_oid..$head_oid#'
 mutant swapped_compare check_compare_range 's#compare/\$base_oid\.\.\.\$head_oid#compare/$head_oid...$base_oid#'
