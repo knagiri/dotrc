@@ -1,0 +1,641 @@
+#!/usr/bin/env python3
+"""claude-token-analyze -- on-demand analyzer for local Claude Code JSONL logs.
+
+Scans ~/.claude/projects/**/*.jsonl (Python 3 standard library only), deduplicates
+streaming assistant records by requestId (keeping the final occurrence), and reports
+weighted-equivalent token consumption (wEq), model mix, SubAgent breakdown, 200k+
+context ratio, 1h ephemeral cache write ratio, and top projects/sessions.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+from datetime import date, datetime, time, timedelta, timezone
+import json
+import math
+import os
+from pathlib import Path
+import sys
+from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+
+def default_projects_dir() -> Path:
+    env_proj = os.environ.get("CLAUDE_PROJECTS_DIR")
+    if env_proj:
+        return Path(env_proj).expanduser()
+    env_cfg = os.environ.get("CLAUDE_CONFIG_DIR")
+    if env_cfg:
+        return Path(env_cfg).expanduser() / "projects"
+    return Path.home() / ".claude" / "projects"
+
+
+def parse_now(tz: ZoneInfo) -> datetime:
+    raw = os.environ.get("CLAUDE_TOKEN_ANALYZE_NOW")
+    if not raw:
+        return datetime.now(tz)
+    raw = raw.strip()
+    if raw.isdigit():
+        return datetime.fromtimestamp(int(raw), tz=timezone.utc).astimezone(tz)
+    dt = parse_iso_timestamp(raw)
+    if dt is None:
+        raise ValueError(f"invalid CLAUDE_TOKEN_ANALYZE_NOW: {raw}")
+    return dt.astimezone(tz)
+
+
+def parse_iso_timestamp(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw:
+        return None
+    s = raw.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def parse_ymd(raw: str, flag: str) -> date:
+    try:
+        return date.fromisoformat(raw)
+    except ValueError as exc:
+        raise ValueError(f"{flag} must be YYYY-MM-DD (got: {raw})") from exc
+
+
+def to_int(val: Any) -> int:
+    if isinstance(val, bool) or val is None:
+        return 0
+    if isinstance(val, (int, float)):
+        return int(val)
+    return 0
+
+
+def load_subagent_meta(jsonl_path: Path) -> tuple[str, str | None]:
+    meta_path = jsonl_path.with_suffix(".meta.json")
+    if not meta_path.is_file():
+        return "unknown", None
+    try:
+        with meta_path.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return "unknown", None
+    if not isinstance(data, dict):
+        return "unknown", None
+    agent_type = data.get("agentType")
+    if not isinstance(agent_type, str) or not agent_type.strip():
+        agent_type = "unknown"
+    meta_model = data.get("model")
+    if not isinstance(meta_model, str) or not meta_model.strip():
+        meta_model = None
+    return agent_type, meta_model
+
+
+def compute_p90(values: list[int]) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    idx = min(len(ordered) - 1, max(0, math.ceil(0.9 * len(ordered)) - 1))
+    return float(ordered[idx])
+
+
+def safe_ratio(num: float, den: float) -> float:
+    return (num / den) if den > 0 else 0.0
+
+
+def fmt_tokens(val: float) -> str:
+    if val >= 1_000_000:
+        return f"{val / 1_000_000:.2f}M"
+    if val >= 1_000:
+        return f"{val / 1_000:.1f}k"
+    return f"{val:.0f}"
+
+
+def fmt_pct(ratio: float) -> str:
+    return f"{ratio * 100:.1f}%"
+
+
+def parse_file_records(
+    jsonl_path: Path,
+    rel_path: Path,
+    tz: ZoneInfo,
+) -> list[dict[str, Any]]:
+    """Read one JSONL file, keeping the last occurrence per non-empty requestId."""
+    parts = rel_path.parts
+    project = parts[0] if len(parts) > 1 else "."
+    in_subagents_dir = "subagents" in parts[:-1]
+    agent_type = "unknown"
+    meta_model: str | None = None
+    if in_subagents_dir:
+        agent_type, meta_model = load_subagent_meta(jsonl_path)
+
+    stem = jsonl_path.stem
+    dedup_by_req: dict[str, dict[str, Any]] = {}
+    no_req_records: list[dict[str, Any]] = []
+
+    try:
+        with jsonl_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(rec, dict) or rec.get("type") != "assistant":
+                    continue
+                msg = rec.get("message")
+                if not isinstance(msg, dict):
+                    continue
+                usage = msg.get("usage")
+                if not isinstance(usage, dict):
+                    continue
+
+                ts = parse_iso_timestamp(rec.get("timestamp"))
+                if ts is None:
+                    continue
+                ts_local = ts.astimezone(tz)
+
+                model = msg.get("model")
+                if not isinstance(model, str) or not model.strip():
+                    model = "unknown"
+
+                is_subagent = in_subagents_dir or (rec.get("isSidechain") is True)
+                raw_sid = rec.get("sessionId")
+                raw_aid = rec.get("agentId")
+                if is_subagent:
+                    disp_id = (
+                        raw_aid
+                        if isinstance(raw_aid, str) and raw_aid
+                        else stem
+                    )
+                else:
+                    disp_id = (
+                        raw_sid
+                        if isinstance(raw_sid, str) and raw_sid
+                        else stem
+                    )
+
+                inp = to_int(usage.get("input_tokens"))
+                out = to_int(usage.get("output_tokens"))
+                cache_read = to_int(usage.get("cache_read_input_tokens"))
+                cw_total = to_int(usage.get("cache_creation_input_tokens"))
+                cc = usage.get("cache_creation")
+                if isinstance(cc, dict):
+                    eph_5m = to_int(cc.get("ephemeral_5m_input_tokens"))
+                    eph_1h = to_int(cc.get("ephemeral_1h_input_tokens"))
+                else:
+                    eph_5m = 0
+                    eph_1h = 0
+                cw_other = max(0, cw_total - eph_5m - eph_1h)
+                cw_denom = eph_5m + eph_1h + cw_other
+                weq = (
+                    inp * 1.0
+                    + eph_5m * 1.25
+                    + eph_1h * 2.0
+                    + cw_other * 1.25
+                    + cache_read * 0.1
+                    + out * 5.0
+                )
+                ctx = inp + cache_read + cw_total
+
+                entry = {
+                    "session_key": str(rel_path),
+                    "display_id": disp_id[:8],
+                    "project": project,
+                    "is_subagent": is_subagent,
+                    "agent_type": agent_type if is_subagent else None,
+                    "meta_model": meta_model if is_subagent else None,
+                    "model": model,
+                    "ts_local": ts_local,
+                    "input_tokens": inp,
+                    "output_tokens": out,
+                    "cache_read_tokens": cache_read,
+                    "ephemeral_5m_tokens": eph_5m,
+                    "ephemeral_1h_tokens": eph_1h,
+                    "cw_other_tokens": cw_other,
+                    "cw_denom": cw_denom,
+                    "weq": weq,
+                    "ctx": ctx,
+                }
+
+                req_id = rec.get("requestId")
+                if isinstance(req_id, str) and req_id:
+                    dedup_by_req[req_id] = entry
+                else:
+                    no_req_records.append(entry)
+    except OSError:
+        return []
+
+    return list(dedup_by_req.values()) + no_req_records
+
+
+def analyze(
+    projects_dir: Path,
+    since_date: date,
+    until_date: date,
+    tz: ZoneInfo,
+    group_by: str,
+    top_n: int,
+    include_synthetic: bool,
+) -> dict[str, Any]:
+    since_dt = datetime.combine(since_date, time.min, tzinfo=tz)
+    until_excl_dt = datetime.combine(until_date + timedelta(days=1), time.min, tzinfo=tz)
+    mtime_cutoff = (since_dt - timedelta(days=1)).timestamp()
+
+    records: list[dict[str, Any]] = []
+    if projects_dir.is_dir():
+        for root, _dirs, files in os.walk(projects_dir):
+            root_path = Path(root)
+            for fname in files:
+                if not fname.endswith(".jsonl"):
+                    continue
+                fpath = root_path / fname
+                try:
+                    st = fpath.stat()
+                except OSError:
+                    continue
+                if st.st_mtime < mtime_cutoff:
+                    continue
+                rel_path = fpath.relative_to(projects_dir)
+                for entry in parse_file_records(fpath, rel_path, tz):
+                    if not include_synthetic and entry["model"] == "<synthetic>":
+                        continue
+                    ts_l = entry["ts_local"]
+                    if ts_l < since_dt or ts_l >= until_excl_dt:
+                        continue
+                    records.append(entry)
+
+    parent_sessions: set[str] = set()
+    subagent_sessions: set[str] = set()
+    total_weq = 0.0
+    sub_weq = 0.0
+    total_output = 0
+    total_eph_1h = 0
+    total_cw_denom = 0
+    over_200k_reqs = 0
+    over_200k_weq = 0.0
+    ctx_list: list[int] = []
+
+    trend_buckets: dict[str, dict[str, Any]] = defaultdict(
+        lambda: {
+            "parent_sessions": set(),
+            "subagents": set(),
+            "requests": 0,
+            "weq": 0.0,
+            "sub_weq": 0.0,
+            "ctx_sum": 0,
+            "over_200k_reqs": 0,
+            "eph_1h": 0,
+            "cw_denom": 0,
+            "output_tokens": 0,
+        }
+    )
+    by_model: dict[str, dict[str, Any]] = defaultdict(lambda: {"requests": 0, "weq": 0.0})
+    by_subagent: dict[tuple[str, str], dict[str, Any]] = defaultdict(
+        lambda: {"runs": set(), "requests": 0, "weq": 0.0}
+    )
+    by_project: dict[str, dict[str, Any]] = defaultdict(lambda: {"requests": 0, "weq": 0.0})
+    by_session: dict[str, dict[str, Any]] = {}
+
+    for rec in records:
+        skey = rec["session_key"]
+        is_sub = rec["is_subagent"]
+        weq = rec["weq"]
+        ctx = rec["ctx"]
+        out_tok = rec["output_tokens"]
+        eph_1h = rec["ephemeral_1h_tokens"]
+        cw_denom = rec["cw_denom"]
+        is_200k = ctx >= 200_000
+
+        if is_sub:
+            subagent_sessions.add(skey)
+            sub_weq += weq
+        else:
+            parent_sessions.add(skey)
+
+        total_weq += weq
+        total_output += out_tok
+        total_eph_1h += eph_1h
+        total_cw_denom += cw_denom
+        ctx_list.append(ctx)
+        if is_200k:
+            over_200k_reqs += 1
+            over_200k_weq += weq
+
+        d = rec["ts_local"].date()
+        if group_by == "week":
+            period_key = (d - timedelta(days=d.weekday())).isoformat()
+        else:
+            period_key = d.isoformat()
+
+        tb = trend_buckets[period_key]
+        if is_sub:
+            tb["subagents"].add(skey)
+            tb["sub_weq"] += weq
+        else:
+            tb["parent_sessions"].add(skey)
+        tb["requests"] += 1
+        tb["weq"] += weq
+        tb["ctx_sum"] += ctx
+        if is_200k:
+            tb["over_200k_reqs"] += 1
+        tb["eph_1h"] += eph_1h
+        tb["cw_denom"] += cw_denom
+        tb["output_tokens"] += out_tok
+
+        bm = by_model[rec["model"]]
+        bm["requests"] += 1
+        bm["weq"] += weq
+
+        if is_sub:
+            sub_k = (rec["agent_type"] or "unknown", rec["model"])
+            bs = by_subagent[sub_k]
+            bs["runs"].add(skey)
+            bs["requests"] += 1
+            bs["weq"] += weq
+
+        bp = by_project[rec["project"]]
+        bp["requests"] += 1
+        bp["weq"] += weq
+
+        sess = by_session.get(skey)
+        if sess is None:
+            sess = {
+                "kind": "subagent" if is_sub else "parent",
+                "session_id": rec["display_id"],
+                "project": rec["project"],
+                "requests": 0,
+                "max_ctx": 0,
+                "ephemeral_1h_tokens": 0,
+                "weq": 0.0,
+            }
+            by_session[skey] = sess
+        sess["requests"] += 1
+        if ctx > sess["max_ctx"]:
+            sess["max_ctx"] = ctx
+        sess["ephemeral_1h_tokens"] += eph_1h
+        sess["weq"] += weq
+
+    req_count = len(records)
+    summary = {
+        "since": since_date.isoformat(),
+        "until": until_date.isoformat(),
+        "tz": str(tz),
+        "group_by": group_by,
+        "parent_sessions": len(parent_sessions),
+        "subagents": len(subagent_sessions),
+        "requests": req_count,
+        "weq": round(total_weq, 2),
+        "subagent_weq_ratio": round(safe_ratio(sub_weq, total_weq), 4),
+        "avg_ctx": round(sum(ctx_list) / req_count, 1) if req_count else 0.0,
+        "p90_ctx": round(compute_p90(ctx_list), 1),
+        "over_200k_req_ratio": round(safe_ratio(over_200k_reqs, req_count), 4),
+        "over_200k_weq_ratio": round(safe_ratio(over_200k_weq, total_weq), 4),
+        "cw_1h_ratio": round(safe_ratio(total_eph_1h, total_cw_denom), 4),
+        "output_tokens": total_output,
+    }
+
+    trend = []
+    for period in sorted(trend_buckets.keys()):
+        tb = trend_buckets[period]
+        t_req = tb["requests"]
+        trend.append(
+            {
+                "period": period,
+                "parent_sessions": len(tb["parent_sessions"]),
+                "subagents": len(tb["subagents"]),
+                "requests": t_req,
+                "weq": round(tb["weq"], 2),
+                "subagent_weq_ratio": round(safe_ratio(tb["sub_weq"], tb["weq"]), 4),
+                "avg_ctx": round(tb["ctx_sum"] / t_req, 1) if t_req else 0.0,
+                "over_200k_req_ratio": round(safe_ratio(tb["over_200k_reqs"], t_req), 4),
+                "cw_1h_ratio": round(safe_ratio(tb["eph_1h"], tb["cw_denom"]), 4),
+                "output_tokens": tb["output_tokens"],
+            }
+        )
+
+    models_out = [
+        {
+            "model": m,
+            "requests": d["requests"],
+            "weq": round(d["weq"], 2),
+            "ratio": round(safe_ratio(d["weq"], total_weq), 4),
+        }
+        for m, d in sorted(by_model.items(), key=lambda kv: (-kv[1]["weq"], kv[0]))
+    ]
+
+    subagents_out = [
+        {
+            "agent_type": k[0],
+            "model": k[1],
+            "runs": len(d["runs"]),
+            "requests": d["requests"],
+            "weq": round(d["weq"], 2),
+            "ratio": round(safe_ratio(d["weq"], total_weq), 4),
+        }
+        for k, d in sorted(by_subagent.items(), key=lambda kv: (-kv[1]["weq"], kv[0]))
+    ]
+
+    projects_out = [
+        {
+            "project": p,
+            "requests": d["requests"],
+            "weq": round(d["weq"], 2),
+            "ratio": round(safe_ratio(d["weq"], total_weq), 4),
+        }
+        for p, d in sorted(by_project.items(), key=lambda kv: (-kv[1]["weq"], kv[0]))[:top_n]
+    ]
+
+    top_sessions_out = [
+        {**s, "weq": round(s["weq"], 2)}
+        for s in sorted(
+            by_session.values(),
+            key=lambda s: (-s["weq"], s["session_id"]),
+        )[:top_n]
+    ]
+
+    return {
+        "summary": summary,
+        "trend": trend,
+        "by_model": models_out,
+        "by_subagent_type": subagents_out,
+        "by_project": projects_out,
+        "top_sessions": top_sessions_out,
+    }
+
+
+def render_text(result: dict[str, Any]) -> str:
+    s = result["summary"]
+    lines: list[str] = []
+    lines.append(f"== Summary ({s['since']} .. {s['until']}, tz={s['tz']}, group={s['group_by']}) ==")
+    lines.append(
+        f"Parent Sessions: {s['parent_sessions']}  SubAgents: {s['subagents']}  "
+        f"Requests: {s['requests']}  wEq: {fmt_tokens(s['weq'])}  "
+        f"Sub wEq%: {fmt_pct(s['subagent_weq_ratio'])}"
+    )
+    lines.append(
+        f"Avg Ctx: {fmt_tokens(s['avg_ctx'])}  P90 Ctx: {fmt_tokens(s['p90_ctx'])}  "
+        f"200k+ req%: {fmt_pct(s['over_200k_req_ratio'])}  "
+        f"200k+ wEq%: {fmt_pct(s['over_200k_weq_ratio'])}  "
+        f"1h CW%: {fmt_pct(s['cw_1h_ratio'])}  "
+        f"Output: {fmt_tokens(s['output_tokens'])}"
+    )
+
+    lines.append("")
+    lines.append("== Trend ==")
+    if not result["trend"]:
+        lines.append("  (no records)")
+    else:
+        lines.append(
+            f"  {'PERIOD':<10} {'PARENT':>6} {'SUB':>5} {'REQ':>6} {'WEQ':>8} "
+            f"{'SUB%':>6} {'AVG_CTX':>8} {'200K+%':>7} {'1H_CW%':>7} {'OUTPUT':>8}"
+        )
+        for row in result["trend"]:
+            lines.append(
+                f"  {row['period']:<10} {row['parent_sessions']:>6} {row['subagents']:>5} "
+                f"{row['requests']:>6} {fmt_tokens(row['weq']):>8} "
+                f"{fmt_pct(row['subagent_weq_ratio']):>6} {fmt_tokens(row['avg_ctx']):>8} "
+                f"{fmt_pct(row['over_200k_req_ratio']):>7} {fmt_pct(row['cw_1h_ratio']):>7} "
+                f"{fmt_tokens(row['output_tokens']):>8}"
+            )
+
+    lines.append("")
+    lines.append("== By Model ==")
+    if not result["by_model"]:
+        lines.append("  (no records)")
+    else:
+        lines.append(f"  {'MODEL':<32} {'REQ':>6} {'WEQ':>8} {'SHARE':>7}")
+        for row in result["by_model"]:
+            lines.append(
+                f"  {row['model']:<32} {row['requests']:>6} "
+                f"{fmt_tokens(row['weq']):>8} {fmt_pct(row['ratio']):>7}"
+            )
+
+    lines.append("")
+    lines.append("== By SubAgent Type ==")
+    if not result["by_subagent_type"]:
+        lines.append("  (no records)")
+    else:
+        lines.append(f"  {'AGENT_TYPE':<28} {'MODEL':<24} {'RUNS':>5} {'WEQ':>8} {'SHARE':>7}")
+        for row in result["by_subagent_type"]:
+            lines.append(
+                f"  {row['agent_type']:<28} {row['model']:<24} {row['runs']:>5} "
+                f"{fmt_tokens(row['weq']):>8} {fmt_pct(row['ratio']):>7}"
+            )
+
+    lines.append("")
+    lines.append("== By Project ==")
+    if not result["by_project"]:
+        lines.append("  (no records)")
+    else:
+        lines.append(f"  {'PROJECT':<40} {'REQ':>6} {'WEQ':>8} {'SHARE':>7}")
+        for row in result["by_project"]:
+            lines.append(
+                f"  {row['project']:<40} {row['requests']:>6} "
+                f"{fmt_tokens(row['weq']):>8} {fmt_pct(row['ratio']):>7}"
+            )
+
+    lines.append("")
+    lines.append("== Top Sessions ==")
+    if not result["top_sessions"]:
+        lines.append("  (no records)")
+    else:
+        lines.append(
+            f"  {'KIND':<8} {'SESSION':<8} {'REQ':>5} {'MAX_CTX':>8} {'1H_CW':>8} {'WEQ':>8}"
+        )
+        for row in result["top_sessions"]:
+            lines.append(
+                f"  {row['kind']:<8} {row['session_id']:<8} {row['requests']:>5} "
+                f"{fmt_tokens(row['max_ctx']):>8} "
+                f"{fmt_tokens(row['ephemeral_1h_tokens']):>8} {fmt_tokens(row['weq']):>8}"
+            )
+
+    return "\n".join(lines)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="claude-token-analyze",
+        description="Analyze Claude Code local JSONL token consumption logs.",
+    )
+    p.add_argument(
+        "--projects-dir",
+        type=Path,
+        default=None,
+        help="Path to Claude projects directory (default: $CLAUDE_PROJECTS_DIR or ~/.claude/projects)",
+    )
+    p.add_argument("--days", type=int, default=14, help="Lookback days when --since is unset (default: 14)")
+    p.add_argument("--since", type=str, default=None, help="Start date YYYY-MM-DD (inclusive, in --tz)")
+    p.add_argument("--until", type=str, default=None, help="End date YYYY-MM-DD (inclusive, in --tz)")
+    p.add_argument("--group-by", choices=("day", "week"), default="day", help="Trend granularity (default: day)")
+    p.add_argument("--tz", type=str, default="Asia/Tokyo", help="IANA timezone name (default: Asia/Tokyo)")
+    p.add_argument("--top", type=int, default=10, help="Top N entries for projects/sessions (default: 10)")
+    p.add_argument(
+        "--include-synthetic",
+        action="store_true",
+        help="Include model == '<synthetic>' records (excluded by default)",
+    )
+    p.add_argument("--json", action="store_true", help="Output structured JSON")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.days < 1:
+        print("claude-token-analyze: --days must be >= 1", file=sys.stderr)
+        return 2
+    if args.top < 1:
+        print("claude-token-analyze: --top must be >= 1", file=sys.stderr)
+        return 2
+
+    try:
+        tz = ZoneInfo(args.tz)
+    except ZoneInfoNotFoundError:
+        print(f"claude-token-analyze: unknown timezone: {args.tz}", file=sys.stderr)
+        return 2
+
+    try:
+        now_local = parse_now(tz)
+        until_date = parse_ymd(args.until, "--until") if args.until else now_local.date()
+        if args.since:
+            since_date = parse_ymd(args.since, "--since")
+        else:
+            since_date = until_date - timedelta(days=args.days - 1)
+    except ValueError as exc:
+        print(f"claude-token-analyze: {exc}", file=sys.stderr)
+        return 2
+
+    if since_date > until_date:
+        print(
+            f"claude-token-analyze: --since ({since_date}) is after --until ({until_date})",
+            file=sys.stderr,
+        )
+        return 2
+
+    projects_dir = args.projects_dir.expanduser() if args.projects_dir else default_projects_dir()
+    result = analyze(
+        projects_dir=projects_dir,
+        since_date=since_date,
+        until_date=until_date,
+        tz=tz,
+        group_by=args.group_by,
+        top_n=args.top,
+        include_synthetic=args.include_synthetic,
+    )
+
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        print(render_text(result))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
