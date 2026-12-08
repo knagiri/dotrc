@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# agent-spinoff -- spin a task that is out of the current session's scope off
+# into a NEW, independent interactive agent session (`claude` or `agy`), handed
+# only a summary. (Legacy alias: `claude-spinoff` symlink.)
+#
+# Keeping the original session on its own task keeps its title honest and its
+# life short; following the tangent in place grows a long-lived session full of
+# context the new task does not need. The spin-off-session skill decides WHEN to
+# use this (vs. delegate-to-worktree or filing an issue); this script only
+# launches.
+#
+# The session runs in the MAIN working tree, even when this is called from a
+# linked worktree. It is placed in the tmux session named after the main
+# checkout (`.` and `:` sanitized to `_`) as a new detached window if the
+# session exists, or as a new detached session if not. The caller's client is
+# never switched. No `## 委譲元` block is injected and no `agent-queue link` is
+# recorded: a spin-off is an independent root.
+#
+# Usage:
+#   agent-spinoff [--agent claude|agy] [--global] [--model <alias>] -- <prompt...>
+#
+#   --agent <claude|agy>
+#                  agent to launch (overrides AGENT_ROLE_SPINOFF / AGENT_DEFAULT).
+#   --global       anchor to the repo this script lives in (e.g. your dotfiles
+#                  repo), not cwd. Same meaning and spelling as in
+#                  agent-worktree.
+#   --model <alias>
+#                  pass --model <alias> to the launched agent. Omitted means the
+#                  inherited default; an empty value is rejected.
+#   -- <prompt>    the handoff prompt (required, non-empty).
+
+script_dir="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+# shellcheck source=bin/lib/agent-role.sh
+. "$script_dir/lib/agent-role.sh"
+# shellcheck source=bin/lib/agent-env.sh
+. "$script_dir/lib/agent-env.sh"
+
+prog="$(basename "$0")"
+
+usage() {
+  # Print the first contiguous "# " comment block, stripping the leading "# ".
+  awk '/^#!/ {next} /^#/ {sub(/^# ?/, ""); print; seen=1; next} seen {exit}' "$0"
+  exit "${1:-1}"
+}
+
+prompt=""
+have_prompt=0
+anchor_global=0
+model=""
+explicit_agent=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) usage 0 ;;
+    --agent)
+      shift; [ $# -gt 0 ] || usage 1
+      if ! agent_is_valid "$1"; then
+        echo "$prog: --agent must be claude or agy (got: $1)" >&2
+        exit 1
+      fi
+      explicit_agent="$1"; shift ;;
+    # Empty is rejected for the same reason as in agent-worktree: it is almost
+    # always an unset variable at the call site, not a request for the default.
+    --model)
+      shift; [ $# -gt 0 ] || usage 1
+      [ -n "$1" ] || { echo "$prog: --model needs a non-empty alias" >&2; exit 1; }
+      model="$1"; shift ;;
+    --global) anchor_global=1; shift ;;
+    --) shift; prompt="$*"; have_prompt=1; break ;;
+    *) echo "$prog: unexpected argument: $1" >&2; usage 1 ;;
+  esac
+done
+if [ "$have_prompt" = 0 ] || [ -z "$prompt" ]; then
+  echo "$prog: a prompt is required after --" >&2
+  usage 1
+fi
+
+target_agent="$(agent_resolve_role SPINOFF "$explicit_agent")" || exit 1
+
+command -v tmux >/dev/null 2>&1 || { echo "$prog: tmux not found on PATH" >&2; exit 1; }
+
+repo_dir="."
+if [ "$anchor_global" = 1 ]; then
+  repo_dir="$script_dir"
+fi
+# The common dir's parent is the main toplevel from any linked worktree too
+# (same resolution as agent-worktree's main_top).
+if ! common_git="$(git -C "$repo_dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; then
+  echo "$prog: $repo_dir is not inside a git checkout" >&2
+  exit 1
+fi
+main_top="$(dirname "$common_git")"
+
+# `.` and `:` are target delimiters in `tmux -t`; replace them the way
+# agent-queue does (src/agent-queue/internal/multiplexer/tmux.go,
+# sanitizeSessionName), so both name the same session.
+session="$(agent_sanitize_tmux_session "$(basename "$main_top")")"
+
+# Strip both Claude and Antigravity session markers (preserving config/data dir
+# overrides) from tmux itself -- so starting a fresh tmux server never poisons
+# its global env -- and from the pane command.
+agent_populate_strip_env
+launch_env=("${AGENT_STRIP_ENV[@]}")
+if command -v mise >/dev/null 2>&1; then
+  launch_env+=(mise exec -C "$main_top" --)
+fi
+
+# Prompt and model ride as separate argv elements -- tmux preserves argv -- so
+# quotes in the handoff cannot break the command.
+if [ "$target_agent" = agy ]; then
+  agent_cmd=(agy --mode auto)
+  [ -z "$model" ] || agent_cmd+=(--model "$model")
+  agent_cmd+=(-i "$prompt")
+else
+  agent_cmd=(claude --permission-mode auto)
+  [ -z "$model" ] || agent_cmd+=(--model "$model")
+  agent_cmd+=("$prompt")
+fi
+
+# -P -F prints the created window's coordinates, so the caller can be pointed at
+# that window rather than at a shared session holding many. Tab-separated: the
+# session name is a repo basename and may contain spaces.
+fmt=$'#{session_name}:#{window_index}\t#{window_id}\t#{pane_id}'
+if "${AGENT_STRIP_ENV[@]}" tmux has-session -t "=$session" 2>/dev/null; then
+  how="new-window"
+  # Trailing ':' makes the target a session, so the window gets the next free
+  # index rather than colliding with an existing one.
+  if ! created="$("${AGENT_STRIP_ENV[@]}" tmux new-window -d -P -F "$fmt" -t "=$session:" -c "$main_top" "${launch_env[@]}" "${agent_cmd[@]}")"; then
+    echo "$prog: tmux new-window in session '$session' failed" >&2
+    exit 1
+  fi
+else
+  how="new-session"
+  if ! created="$("${AGENT_STRIP_ENV[@]}" tmux new-session -d -P -F "$fmt" -s "$session" -c "$main_top" "${launch_env[@]}" "${agent_cmd[@]}")"; then
+    echo "$prog: tmux new-session '$session' failed" >&2
+    exit 1
+  fi
+fi
+IFS=$'\t' read -r win_target win_id pane_id <<<"$created" || true
+
+# A pane id target takes a client to that session, window AND pane, both for
+# switch-client (documented in tmux(1)) and for attach-session (measured on
+# tmux 3.x). gts takes only a session name, so it cannot land on the window.
+echo "repo-dir : $main_top"
+[ "$target_agent" = claude ] || echo "agent    : $target_agent"
+echo "tmux     : $session ($how; detached, $target_agent running with auto)"
+[ -z "$model" ] || echo "model    : $model"
+if [[ "$pane_id" == %* && "$win_id" == @* && -n "$win_target" ]]; then
+  echo "window   : $win_target ($win_id, $pane_id)"
+  attach_target="$pane_id"
+else
+  # The launch itself succeeded; only the report is degraded.
+  echo "$prog: could not read the new window from tmux (got: '$created'); pointing at the session" >&2
+  attach_target="=$session"
+fi
+if [ -n "${TMUX:-}" ]; then
+  echo "attach   : tmux switch-client -t $attach_target"
+else
+  echo "attach   : tmux attach -t $attach_target"
+fi

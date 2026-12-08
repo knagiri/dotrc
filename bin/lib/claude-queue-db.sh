@@ -77,3 +77,56 @@ cq_transcripts_for() {
     "SELECT transcript_path FROM sessions
        WHERE substr(session_id, 1, 8) = '$short' AND COALESCE(transcript_path, '') <> ''" 2>/dev/null
 }
+
+# cq_agent_for <short-id> -- the agent recorded for sessions whose id starts
+# with short-id: claude, agy, none, or ambiguous. Tolerates legacy schemas
+# lacking the `agent` column (any matching row reads as claude).
+#
+# Exit 1, printing nothing, when the queue DB cannot be read or the query fails.
+cq_agent_for() {
+  local short="${1-}" db has_col out
+  [[ "$short" =~ ^[0-9a-f]{8}$ ]] || return 1
+  cq_sqlite_available || return 1
+  db="$(cq_db_path)"
+  has_col="$(sqlite3 "$db" "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = 'agent'" 2>/dev/null)" || return 1
+  if [ "${has_col:-0}" -gt 0 ]; then
+    out="$(sqlite3 "$db" \
+      "SELECT DISTINCT COALESCE(NULLIF(agent, ''), 'claude')
+         FROM sessions WHERE substr(session_id, 1, 8) = '$short'" 2>/dev/null)" || return 1
+  else
+    out="$(sqlite3 "$db" \
+      "SELECT DISTINCT 'claude'
+         FROM sessions WHERE substr(session_id, 1, 8) = '$short'" 2>/dev/null)" || return 1
+  fi
+  case "$(printf '%s' "$out" | grep -c .)" in
+    0) echo none ;;
+    1) printf '%s\n' "$out" ;;
+    *) echo ambiguous ;;
+  esac
+}
+
+# cq_session_ids_for <short-id> -- full session_id values matching short-id,
+# one per line on stdout. Exit 1 when the queue DB cannot be read.
+cq_session_ids_for() {
+  local short="${1-}"
+  [[ "$short" =~ ^[0-9a-f]{8}$ ]] || return 1
+  cq_sqlite_available || return 1
+  sqlite3 "$(cq_db_path)" \
+    "SELECT session_id FROM sessions WHERE substr(session_id, 1, 8) = '$short'" 2>/dev/null
+}
+
+# cq_is_delegated_child <short-id> -- returns 0 when session_links records
+# short-id as a delegated child, 1 when it does not (or the table does not
+# exist), and 2 when the queue DB cannot be read or the query fails.
+cq_is_delegated_child() {
+  local short="${1-}" db has_tbl found
+  [[ "$short" =~ ^[0-9a-f]{8}$ ]] || return 2
+  cq_sqlite_available || return 2
+  db="$(cq_db_path)"
+  has_tbl="$(sqlite3 "$db" \
+    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'session_links'" 2>/dev/null)" || return 2
+  [ "${has_tbl:-0}" -gt 0 ] || return 1
+  found="$(sqlite3 "$db" \
+    "SELECT COUNT(*) FROM session_links WHERE child_short = '$short'" 2>/dev/null)" || return 2
+  [ "${found:-0}" -gt 0 ]
+}
