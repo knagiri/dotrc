@@ -45,6 +45,7 @@ jobs:
       - name: shellcheck
         run: |
           shellcheck -S warning \
+            bin/agent-quota \
             bin/agent-review \
             bin/agent-spinoff \
             bin/agent-stop-bg \
@@ -53,6 +54,7 @@ jobs:
             bin/claude-hook-git-guard \
             bin/claude-schedule \
             bin/claude-session \
+            bin/claude-statusline \
             bin/codex-review \
             bin/codex-review-tally \
             bin/db-query \
@@ -81,6 +83,7 @@ jobs:
             bin/lib/issue-repo.sh \
             githooks/post-merge \
             githooks/pre-commit \
+            test/agent-quota.test.sh \
             test/agent-role.test.sh \
             test/agy-rules-sync.test.sh \
             test/claude-digest.test.sh \
@@ -90,10 +93,13 @@ jobs:
             test/claude-schedule.test.sh \
             test/claude-session.test.sh \
             test/claude-spinoff.test.sh \
+            test/claude-statusline.test.sh \
             test/claude-stop-bg.test.sh \
+            test/claude-token-analyze.test.sh \
             test/claude-worktree.test.sh \
             test/codex-review.test.sh \
             test/codex-review-tally.test.sh \
+            test/context-size-limits.test.sh \
             test/db-query.test.sh \
             test/deploy.test.sh \
             test/dotrc-config.test.sh \
