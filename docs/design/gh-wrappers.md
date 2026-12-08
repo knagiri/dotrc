@@ -24,7 +24,7 @@ allowlist にどう載せるかは `dot/claude/rules/claude-settings.md`「gh �
 
 ## grant を最小化するためにラッパーを置く
 
-自律的な review→merge ループ（`pr-review-loop` / `pr-automerge`）の判定役・修正役は、信頼できない
+自律的な review→merge ループ（`pr-review-loop` / `pr-automerge`）のレビュー役・修正役は、信頼できない
 PR コメントを読んで自律実行する。raw な `gh pr merge *` / `gh api graphql *` / `gh pr edit *` を
 allow すると、prompt injection 1 つで任意の mutation・protection バイパス・PR の書き換えに届く。
 そこで操作を 1 種類に固定したラッパーだけを allow する。

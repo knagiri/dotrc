@@ -30,7 +30,7 @@ allowlist（grant）の変更は agent に委譲してよい。ただし **grant
 呼ばせない。merge は人間が approve してから行う。
 
 review まで止めないのは、merge を見送る理由は review を見送る理由にならないためである。
-review の独立性（author とは別文脈の判定役）は grant 変更を含む PR でも同じだけ要り、ここで
+review の独立性（author とは別文脈のレビュー役）は grant 変更を含む PR でも同じだけ要り、ここで
 止めると人間は review を経ていない差分を approve することになる。
 
 禁じたいのは agent が grant 行を書くこと自体ではなく、**権限を広げる変更が人間のレビューを
