@@ -8,10 +8,12 @@ const (
 	Ended            = "ended"
 )
 
-// table maps Claude Code hook event names to the resulting state.
+// table maps hook event names (Claude Code and Antigravity CLI) to the
+// resulting state.
 var table = map[string]string{
 	"SessionStart":       Working,
 	"UserPromptSubmit":   Working,
+	"PreInvocation":      Working, // agy equivalent of UserPromptSubmit
 	"PermissionRequest":  AwaitingApproval,
 	"PermissionDenied":   Working,
 	"PostToolUse":        Working,

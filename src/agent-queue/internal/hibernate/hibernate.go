@@ -7,6 +7,7 @@ import (
 
 	"github.com/knagiri/dotrc/src/agent-queue/internal/db"
 	"github.com/knagiri/dotrc/src/agent-queue/internal/multiplexer"
+	"github.com/knagiri/dotrc/src/agent-queue/internal/provider"
 	"github.com/knagiri/dotrc/src/agent-queue/internal/reconcile"
 	"github.com/knagiri/dotrc/src/agent-queue/internal/roster"
 	"github.com/knagiri/dotrc/src/agent-queue/internal/sessionproc"
@@ -40,11 +41,25 @@ type Deps struct {
 	// Candidates saw, because a session that ran a whole turn since then is
 	// idle again by status alone.
 	LatestEvent func(sessionID string) (state string, createdAt int64, found bool, err error)
+
+	// Optional multi-provider overrides. When nil, the single-provider fields
+	// above are used (preserving compatibility with existing unit tests).
+	ListFor            func(agent string) ([]roster.Agent, error)
+	EndFor             func(agent string, pid int, sessionID string) error
+	StopFor            func(agent, sessionID string) error
+	RequiresIdleStatus func(agent string) bool
+	HasSessionEnd      func(agent string) bool
+	TerminateSession   func(sessionID string) error
 }
 
-// RealDeps wires Deps to tmux, signals, `claude stop`, the `claude agents`
-// listing and the ledger behind conn.
+// RealDeps wires Deps to tmux, signals, registered providers and the ledger
+// behind conn.
 func RealDeps(conn *sql.DB) Deps {
+	return RealDepsWithRegistry(conn, provider.DefaultRegistry())
+}
+
+// RealDepsWithRegistry wires Deps against reg.
+func RealDepsWithRegistry(conn *sql.DB, reg *provider.Registry) Deps {
 	mux := multiplexer.Tmux()
 	return Deps{
 		FindPane:       mux.FindPane,
@@ -57,6 +72,38 @@ func RealDeps(conn *sql.DB) Deps {
 		List:           roster.List,
 		LatestEvent: func(id string) (string, int64, bool, error) {
 			return db.LatestEvent(conn, id)
+		},
+		ListFor: func(agent string) ([]roster.Agent, error) {
+			p, err := reg.Lookup(agent)
+			if err != nil {
+				return nil, err
+			}
+			return p.List()
+		},
+		EndFor: func(agent string, pid int, sessionID string) error {
+			p, err := reg.Lookup(agent)
+			if err != nil {
+				return err
+			}
+			return sessionproc.EndWithList(pid, sessionID, p.List)
+		},
+		StopFor: func(agent, sessionID string) error {
+			p, err := reg.Lookup(agent)
+			if err != nil {
+				return err
+			}
+			return p.StopBackground(sessionID)
+		},
+		RequiresIdleStatus: func(agent string) bool {
+			p, ok := reg.Get(agent)
+			return !ok || p.RequiresIdleStatus()
+		},
+		HasSessionEnd: func(agent string) bool {
+			p, ok := reg.Get(agent)
+			return !ok || p.HasSessionEnd()
+		},
+		TerminateSession: func(sessionID string) error {
+			return db.TerminateSession(conn, sessionID)
 		},
 	}
 }
@@ -105,15 +152,32 @@ func Hibernate(c Candidate, deps Deps) error {
 	if err != nil {
 		return err
 	}
+	agent := db.NormalizeAgent(c.Agent)
 	if c.Kind == roster.KindBackground {
+		if deps.StopFor != nil {
+			return deps.StopFor(agent, c.SessionID)
+		}
 		return deps.Stop(c.SessionID)
 	}
-	if err := deps.End(c.PID, c.SessionID); err != nil {
-		return fmt.Errorf("%w; pane %s left open", err, pane)
+	endErr := error(nil)
+	if deps.EndFor != nil {
+		endErr = deps.EndFor(agent, c.PID, c.SessionID)
+	} else {
+		endErr = deps.End(c.PID, c.SessionID)
+	}
+	if endErr != nil {
+		return fmt.Errorf("%w; pane %s left open", endErr, pane)
 	}
 	if deps.PaneExists(pane) {
 		if err := deps.KillPane(pane); err != nil {
 			return fmt.Errorf("process stopped, but closing pane %s failed: %w", pane, err)
+		}
+	}
+	// Providers without a SessionEnd hook (agy) would otherwise stay marked
+	// running in the ledger until the next reconcile pass.
+	if deps.HasSessionEnd != nil && !deps.HasSessionEnd(agent) && deps.TerminateSession != nil {
+		if err := deps.TerminateSession(c.SessionID); err != nil {
+			return fmt.Errorf("process stopped, but recording gone state failed: %w", err)
 		}
 	}
 	return nil
@@ -132,7 +196,14 @@ func Check(c Candidate, deps Deps) error {
 func check(c Candidate, deps Deps) (string, error) {
 	// Re-read the status: Candidates' read is older by every earlier stop in
 	// the same pass. Applies to both kinds, ahead of the kind switch.
-	agents, err := deps.List()
+	agent := db.NormalizeAgent(c.Agent)
+	var agents []roster.Agent
+	var err error
+	if deps.ListFor != nil {
+		agents, err = deps.ListFor(agent)
+	} else {
+		agents, err = deps.List()
+	}
 	if err != nil {
 		return "", &SkipError{Reason: fmt.Sprintf("cannot re-read the `claude agents` listing to confirm the session is idle: %v", err)}
 	}
@@ -140,7 +211,8 @@ func check(c Candidate, deps Deps) (string, error) {
 	if n != 1 {
 		return "", &SkipError{Reason: fmt.Sprintf("session is listed %d times in the `claude agents` listing on re-check, not once", n)}
 	}
-	if a.Status != roster.StatusIdle {
+	needIdle := deps.RequiresIdleStatus == nil || deps.RequiresIdleStatus(agent)
+	if needIdle && a.Status != roster.StatusIdle {
 		return "", &SkipError{Reason: fmt.Sprintf("status is %q on re-check, not idle", a.Status)}
 	}
 	state, at, found, err := deps.LatestEvent(c.SessionID)

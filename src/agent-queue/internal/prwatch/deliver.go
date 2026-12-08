@@ -11,6 +11,7 @@ import (
 	"github.com/knagiri/dotrc/src/agent-queue/internal/hibernate"
 	"github.com/knagiri/dotrc/src/agent-queue/internal/multiplexer"
 	"github.com/knagiri/dotrc/src/agent-queue/internal/picker"
+	"github.com/knagiri/dotrc/src/agent-queue/internal/provider"
 	"github.com/knagiri/dotrc/src/agent-queue/internal/roster"
 	"github.com/knagiri/dotrc/src/agent-queue/internal/transcript"
 )
@@ -53,6 +54,10 @@ type Deps struct {
 	TmuxServerRunning func() bool
 	// DaemonRunning reports whether the claude daemon is up (DaemonRunning).
 	DaemonRunning func() (bool, error)
+	// Registry selects the provider (claude / agy) for p.Agent. When nil, the
+	// legacy Claude-only fields above (Transcript, InConfigDir, WindowName)
+	// are used so existing unit tests keep working unchanged.
+	Registry *provider.Registry
 	// Run starts argv in dir with env (the full environment) and waits for it
 	// to return: tmux and `claude --bg` both return once the long-lived part
 	// is running.
@@ -60,8 +65,13 @@ type Deps struct {
 }
 
 // RealDeps wires Deps to gh, the ledger behind hd's LatestEvent, tmux and
-// claude.
+// the registered providers.
 func RealDeps(hd hibernate.Deps, runningDelegates func() (map[string]int, error)) Deps {
+	return RealDepsWithRegistry(hd, runningDelegates, provider.DefaultRegistry())
+}
+
+// RealDepsWithRegistry wires Deps against reg.
+func RealDepsWithRegistry(hd hibernate.Deps, runningDelegates func() (map[string]int, error), reg *provider.Registry) Deps {
 	return Deps{
 		Poll:                func(pr, dir string) (Activity, error) { return Poll(pr, dir, GhRunner) },
 		Hibernate:           hd,
@@ -78,6 +88,7 @@ func RealDeps(hd hibernate.Deps, runningDelegates func() (map[string]int, error)
 			return ok
 		},
 		DaemonRunning: DaemonRunning,
+		Registry:      reg,
 		Run: func(argv, env []string, dir string) error {
 			cmd := exec.Command(argv[0], argv[1:]...)
 			cmd.Env, cmd.Dir = env, dir
@@ -173,29 +184,64 @@ func Deliver(p db.PRWatch, msg string, deps Deps) error {
 	if n := delegates[p.SessionID]; n > 0 {
 		return &hibernate.SkipError{Reason: fmt.Sprintf("%d delegate(s) still running with open work", n)}
 	}
-	// A transcript the ledger names wrongly but that is on disk elsewhere is
-	// used from there. A missing or ambiguous one, or a failed lookup, skips.
-	switch l := deps.Transcript(p.TranscriptPath, p.SessionID); l.Status {
-	case transcript.Found:
-		p.TranscriptPath = l.Path
-	case transcript.Ambiguous:
-		return &hibernate.SkipError{Reason: fmt.Sprintf("cannot resume: transcript is in several project dirs (%s)", strings.Join(l.Candidates, ", "))}
-	case transcript.Unknown:
-		return &hibernate.SkipError{Reason: fmt.Sprintf("cannot resume: transcript lookup failed: %v", l.Err)}
-	default:
-		if p.TranscriptPath == "" {
-			return &hibernate.SkipError{Reason: "cannot resume: no transcript recorded and none found under the config dir"}
+	agent := db.NormalizeAgent(p.Agent)
+	var prov provider.Provider
+	var idx provider.Index
+	if deps.Registry != nil {
+		var err error
+		prov, err = deps.Registry.Lookup(agent)
+		if err != nil {
+			return &hibernate.SkipError{Reason: fmt.Sprintf("cannot resume: %v", err)}
 		}
-		return &hibernate.SkipError{Reason: fmt.Sprintf("cannot resume: transcript %q is not on disk", p.TranscriptPath)}
-	}
-	if !deps.InConfigDir(p.TranscriptPath) {
-		return &hibernate.SkipError{Reason: fmt.Sprintf("cannot resume: transcript %q is outside the current config dir", p.TranscriptPath)}
+		idx = prov.NewIndex()
+		switch l := idx.ResolveResume(p.TranscriptPath, p.SessionID); l.Status {
+		case transcript.Found:
+			p.TranscriptPath = l.TranscriptPath
+			if l.Foreign {
+				return &hibernate.SkipError{Reason: fmt.Sprintf("cannot resume: transcript %q is outside the current config dir", l.ResumePath)}
+			}
+		case transcript.Ambiguous:
+			return &hibernate.SkipError{Reason: fmt.Sprintf("cannot resume: transcript is in several project dirs (%s)", strings.Join(l.Candidates, ", "))}
+		case transcript.Unknown:
+			return &hibernate.SkipError{Reason: fmt.Sprintf("cannot resume: conversation lookup failed: %v", l.Err)}
+		default:
+			if l.ResumePath != "" {
+				return &hibernate.SkipError{Reason: fmt.Sprintf("cannot resume: conversation %q is not on disk", l.ResumePath)}
+			}
+			return &hibernate.SkipError{Reason: "cannot resume: no conversation recorded and none found"}
+		}
+	} else {
+		// A transcript the ledger names wrongly but that is on disk elsewhere is
+		// used from there. A missing or ambiguous one, or a failed lookup, skips.
+		switch l := deps.Transcript(p.TranscriptPath, p.SessionID); l.Status {
+		case transcript.Found:
+			p.TranscriptPath = l.Path
+		case transcript.Ambiguous:
+			return &hibernate.SkipError{Reason: fmt.Sprintf("cannot resume: transcript is in several project dirs (%s)", strings.Join(l.Candidates, ", "))}
+		case transcript.Unknown:
+			return &hibernate.SkipError{Reason: fmt.Sprintf("cannot resume: transcript lookup failed: %v", l.Err)}
+		default:
+			if p.TranscriptPath == "" {
+				return &hibernate.SkipError{Reason: "cannot resume: no transcript recorded and none found under the config dir"}
+			}
+			return &hibernate.SkipError{Reason: fmt.Sprintf("cannot resume: transcript %q is not on disk", p.TranscriptPath)}
+		}
+		if !deps.InConfigDir(p.TranscriptPath) {
+			return &hibernate.SkipError{Reason: fmt.Sprintf("cannot resume: transcript %q is outside the current config dir", p.TranscriptPath)}
+		}
 	}
 	if p.Cwd == "" || !deps.IsDir(p.Cwd) {
 		return &hibernate.SkipError{Reason: fmt.Sprintf("cannot resume: working directory %q no longer exists", p.Cwd)}
 	}
 
-	agents, err := deps.Hibernate.List()
+	var agents []roster.Agent
+	if deps.Hibernate.ListFor != nil {
+		agents, err = deps.Hibernate.ListFor(agent)
+	} else if prov != nil {
+		agents, err = prov.List()
+	} else {
+		agents, err = deps.Hibernate.List()
+	}
 	if err != nil {
 		return &hibernate.SkipError{Reason: fmt.Sprintf("cannot read the listing: %v", err)}
 	}
@@ -211,6 +257,9 @@ func Deliver(p db.PRWatch, msg string, deps Deps) error {
 			return goneListed(p, err)
 		}
 		background = c.Kind == roster.KindBackground
+	}
+	if prov != nil && !prov.NeedsDaemon(db.KindBackground) {
+		background = false
 	}
 	if err := hostUp(p, background, deps); err != nil {
 		// Only a session the listing has disagrees with the ledger's gone.
@@ -236,9 +285,24 @@ func Deliver(p db.PRWatch, msg string, deps Deps) error {
 		}
 	}
 
+	kind := db.KindInteractive
 	if background {
-		argv := []string{"claude", "--bg", "--resume", p.SessionID, msg}
-		return deps.Run(argv, os.Environ(), p.Cwd)
+		kind = db.KindBackground
+	}
+	var launch []string
+	if prov != nil {
+		launch, err = prov.ResumeArgs(p.SessionID, kind, msg)
+		if err != nil {
+			return &hibernate.SkipError{Reason: fmt.Sprintf("cannot resume: %v", err)}
+		}
+	} else if background {
+		launch = []string{"claude", "--bg", "--resume", p.SessionID, msg}
+	} else {
+		launch = []string{"claude", "--resume", p.SessionID, msg}
+	}
+
+	if background {
+		return deps.Run(launch, os.Environ(), p.Cwd)
 	}
 	name := deps.SessionName(p.Cwd)
 	if name == "" || !deps.SessionExists(name) {
@@ -248,8 +312,16 @@ func Deliver(p db.PRWatch, msg string, deps Deps) error {
 		}
 		name = last
 	}
-	launch := []string{"claude", "--resume", p.SessionID, msg}
-	tmux := append([]string{"tmux"}, multiplexer.DetachedOpenArgs(name, deps.WindowName(p.TranscriptPath, p.SessionID), p.Cwd, launch)...)
+	winName := ""
+	if idx != nil {
+		winName = idx.WindowLabel(p.TranscriptPath, p.SessionID)
+		if winName == "" {
+			winName = "resume-" + short(p.SessionID)
+		}
+	} else {
+		winName = deps.WindowName(p.TranscriptPath, p.SessionID)
+	}
+	tmux := append([]string{"tmux"}, multiplexer.DetachedOpenArgs(name, winName, p.Cwd, launch)...)
 	return deps.Run(tmux, os.Environ(), p.Cwd)
 }
 
@@ -315,6 +387,7 @@ func candidate(p db.PRWatch, agents []roster.Agent, hd hibernate.Deps) (hibernat
 	}
 	return hibernate.Candidate{
 		SessionID:      p.SessionID,
+		Agent:          db.NormalizeAgent(p.Agent),
 		Kind:           found[0].Kind,
 		Cwd:            p.Cwd,
 		TranscriptPath: p.TranscriptPath,

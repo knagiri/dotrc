@@ -55,7 +55,13 @@ const readBufBytes = 64 << 10
 // resumed conversation next to its original -- and the suffix is what keeps
 // tmux's `new-window -S` dedupe keyed on the session rather than on the topic.
 func Resolve(transcriptPath, sessionID string) string {
-	lbl := Sanitize(rawTitle(transcriptPath))
+	return FormatWindowName(rawTitle(transcriptPath), sessionID)
+}
+
+// FormatWindowName turns an arbitrary raw title string into a tmux-safe window
+// name suffixed with the 8-char session id, or "" when raw has no usable text.
+func FormatWindowName(raw, sessionID string) string {
+	lbl := Sanitize(raw)
 	if lbl == "" {
 		return ""
 	}
@@ -80,7 +86,13 @@ func Resolve(transcriptPath, sessionID string) string {
 // path in hidden columns behind the visible ones, so a tab or a newline in a
 // title would shift those four and the pick would act on another session.
 func DisplayTitle(transcriptPath string, cols int) string {
-	return runewidth.Truncate(flatten(rawTitle(transcriptPath)), cols, "")
+	return FlattenTitle(rawTitle(transcriptPath), cols)
+}
+
+// FlattenTitle strips row separators and control characters from raw and
+// truncates it to cols terminal columns.
+func FlattenTitle(raw string, cols int) string {
+	return runewidth.Truncate(flatten(raw), cols, "")
 }
 
 // flatten replaces the characters that would break a tab-delimited row with a

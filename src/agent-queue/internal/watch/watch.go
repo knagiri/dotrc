@@ -19,6 +19,7 @@ import (
 
 	"github.com/knagiri/dotrc/src/agent-queue/internal/db"
 	"github.com/knagiri/dotrc/src/agent-queue/internal/hibernate"
+	"github.com/knagiri/dotrc/src/agent-queue/internal/provider"
 	"github.com/knagiri/dotrc/src/agent-queue/internal/prref"
 	"github.com/knagiri/dotrc/src/agent-queue/internal/prwatch"
 	"github.com/knagiri/dotrc/src/agent-queue/internal/reconcile"
@@ -46,7 +47,10 @@ type Deps struct {
 	Sweep                func(*sql.DB) (reconcile.Result, error)
 	List                 func() ([]roster.Agent, error)
 	LastTurnSendsMessage func(transcriptPath string) (bool, error)
-	Hibernate            func(hibernate.Candidate) error
+	// Candidates overrides hibernate.Candidates when set (used by RealDeps for
+	// multi-provider hibernation).
+	Candidates func(conn *sql.DB, now int64, idle time.Duration) ([]hibernate.Candidate, []hibernate.Skip, error)
+	Hibernate  func(hibernate.Candidate) error
 	// Check is Hibernate's read-only half, which a dry run asks instead.
 	Check func(hibernate.Candidate) error
 	// PRWatch is prwatch.Pass: it returns the sessions it resumed.
@@ -56,17 +60,21 @@ type Deps struct {
 	Now    func() time.Time
 }
 
-// RealDeps wires Deps to the real reconcile, rosters, transcripts and stops.
+// RealDeps wires Deps to the real reconcile, providers, transcripts and stops.
 func RealDeps(conn *sql.DB) Deps {
-	hd := hibernate.RealDeps(conn)
+	reg := provider.DefaultRegistry()
+	hd := hibernate.RealDepsWithRegistry(conn, reg)
 	return Deps{
-		Sweep:                reconcile.Sweep,
+		Sweep:                func(c *sql.DB) (reconcile.Result, error) { return reconcile.SweepWithRegistry(c, reg) },
 		List:                 roster.List,
 		LastTurnSendsMessage: hibernate.LastTurnSendsMessage,
-		Hibernate:            func(c hibernate.Candidate) error { return hibernate.Hibernate(c, hd) },
-		Check:                func(c hibernate.Candidate) error { return hibernate.Check(c, hd) },
+		Candidates: func(c *sql.DB, now int64, idle time.Duration) ([]hibernate.Candidate, []hibernate.Skip, error) {
+			return hibernate.CandidatesWithRegistry(c, now, idle, reg)
+		},
+		Hibernate: func(c hibernate.Candidate) error { return hibernate.Hibernate(c, hd) },
+		Check:     func(c hibernate.Candidate) error { return hibernate.Check(c, hd) },
 		PRWatch: func(conn *sql.DB, now time.Time, debounce time.Duration, out io.Writer) map[string]bool {
-			pd := prwatch.RealDeps(hd, func() (map[string]int, error) { return db.RunningDelegateCounts(conn) })
+			pd := prwatch.RealDepsWithRegistry(hd, func() (map[string]int, error) { return db.RunningDelegateCounts(conn) }, reg)
 			return prwatch.Pass(conn, now, debounce, pd, out)
 		},
 		PRRefs: func(c *sql.DB, out io.Writer) { prref.Pass(c, prwatch.GhRunner, out) },
@@ -93,6 +101,9 @@ func Pass(conn *sql.DB, opts Options, deps Deps, out io.Writer) {
 		if err != nil {
 			fmt.Fprintln(out, "reconcile: close/stop/revive failed:", err)
 		} else {
+			for _, name := range res.SortedProviderErrorNames() {
+				fmt.Fprintf(out, "reconcile (%s): close/stop/revive failed: %v\n", name, res.ProviderErrors[name])
+			}
 			for _, e := range res.StopErrors {
 				fmt.Fprintln(out, "reconcile: stop failed:", e)
 			}
@@ -120,7 +131,16 @@ func Pass(conn *sql.DB, opts Options, deps Deps, out io.Writer) {
 	}
 
 	now := deps.Now()
-	cands, skips, err := hibernate.Candidates(conn, now.Unix(), opts.Idle, deps.List, deps.LastTurnSendsMessage)
+	var (
+		cands []hibernate.Candidate
+		skips []hibernate.Skip
+		err   error
+	)
+	if deps.Candidates != nil {
+		cands, skips, err = deps.Candidates(conn, now.Unix(), opts.Idle)
+	} else {
+		cands, skips, err = hibernate.Candidates(conn, now.Unix(), opts.Idle, deps.List, deps.LastTurnSendsMessage)
+	}
 	if err != nil {
 		fmt.Fprintln(out, "hibernate: failed:", err)
 		return

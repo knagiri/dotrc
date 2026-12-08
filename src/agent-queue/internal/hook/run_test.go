@@ -180,3 +180,75 @@ func TestRunArgsGuards(t *testing.T) {
 		}
 	})
 }
+
+func TestRunArgs_AgyEndToEndAndAutoLink(t *testing.T) {
+	dbFile := filepath.Join(t.TempDir(), "q.db")
+	noopMux := func() multiplexer.Multiplexer { return multiplexer.Detect() }
+	reg := provider.DefaultRegistry()
+
+	const parentID = "11111111-2222-3333-4444-555555555555"
+	const childID = "aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001"
+
+	var out bytes.Buffer
+	env := func(k string) string {
+		switch k {
+		case "AGENT_DELEGATOR_SESSION_ID":
+			return parentID
+		case "AGENT_DELEGATE_REPO":
+			return "example-org/example-repo"
+		case "AGENT_DELEGATE_BRANCH":
+			return "feat/agy-delegate"
+		default:
+			return ""
+		}
+	}
+	payload := `{"conversationId":"` + childID + `","rootConversationId":"` + childID + `","cwd":"/repo","hookEventName":"SessionStart"}`
+	runArgs([]string{"--agent", "agy", "SessionStart"}, strings.NewReader(payload), &out, reg, env, func() string { return dbFile }, noopMux)
+	if out.String() != "{}\n" {
+		t.Fatalf("stdout = %q, want %q", out.String(), "{}\n")
+	}
+
+	// PreInvocation transitions to working and records PreInvocation event_type.
+	out.Reset()
+	prePayload := `{"conversationId":"` + childID + `","rootConversationId":"` + childID + `","cwd":"/repo","hookEventName":"PreInvocation"}`
+	runArgs([]string{"--agent", "agy", "PreInvocation"}, strings.NewReader(prePayload), &out, reg, func(string) string { return "" }, func() string { return dbFile }, noopMux)
+	if out.String() != "{}\n" {
+		t.Fatalf("PreInvocation stdout = %q, want %q", out.String(), "{}\n")
+	}
+
+	conn, err := db.Open(dbFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	rows, err := db.ListRows(conn, db.ListOpts{ShowWorking: true})
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("ListRows = %+v (err=%v), want 1 row", rows, err)
+	}
+	r := rows[0]
+	if r.Agent != db.AgentAgy || r.EffectiveState != "working" || r.EventType != "PreInvocation" {
+		t.Errorf("row = %+v, want agent=agy state=working event=PreInvocation", r)
+	}
+	if !r.ParentSessionID.Valid || r.ParentSessionID.String != parentID {
+		t.Errorf("auto-link ParentSessionID = %+v, want %q", r.ParentSessionID, parentID)
+	}
+	ok, err := db.PromptSince(conn, childID, 0)
+	if err != nil || !ok {
+		t.Errorf("PromptSince(PreInvocation) = (%v, %v), want true", ok, err)
+	}
+
+	// Re-firing SessionStart (e.g. on resume) must preserve the original link's created_at.
+	if _, err := conn.Exec(`UPDATE session_links SET created_at = 12345 WHERE child_short = ?`, childID[:8]); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	runArgs([]string{"--agent", "agy", "SessionStart"}, strings.NewReader(payload), &out, reg, env, func() string { return dbFile }, noopMux)
+	var createdAt int64
+	if err := conn.QueryRow(`SELECT created_at FROM session_links WHERE child_short = ?`, childID[:8]).Scan(&createdAt); err != nil {
+		t.Fatal(err)
+	}
+	if createdAt != 12345 {
+		t.Errorf("re-fired SessionStart overwrote created_at = %d, want 12345", createdAt)
+	}
+}

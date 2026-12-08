@@ -305,6 +305,20 @@ func DoneButRunning(conn *sql.DB) ([]string, error) {
 	return ids, nil
 }
 
+// DoneButRunningForAgent is DoneButRunning filtered to sessions owned by agent.
+func DoneButRunningForAgent(conn *sql.DB, agent string) ([]string, error) {
+	ids, err := sessionIDs(conn, `
+		SELECT session_id FROM sessions
+		WHERE done_at IS NOT NULL AND terminated_at IS NULL AND kind = ?
+		  AND COALESCE(NULLIF(agent, ''), 'claude') = ?
+		ORDER BY started_at, session_id
+	`, KindBackground, NormalizeAgent(agent))
+	if err != nil {
+		return nil, fmt.Errorf("done but running (%s): %w", agent, err)
+	}
+	return ids, nil
+}
+
 // GC deletes the sessions (and their events and PR watches) whose work has been done for
 // longer than maxAgeSec, and the delegation links older than that with no open
 // session at either end. Until then a done session can be reopened (Reopen);

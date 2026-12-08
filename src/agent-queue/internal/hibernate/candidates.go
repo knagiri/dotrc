@@ -40,6 +40,8 @@ func Minutes(d time.Duration) string {
 // Candidate is a session that passed every gate and may be stopped.
 type Candidate struct {
 	SessionID string
+	// Agent is sessions.agent ('claude' or 'agy'); empty normalizes to claude.
+	Agent string
 	// Kind is the roster's kind (roster.KindInteractive / KindBackground): it
 	// decides how the session is stopped.
 	Kind string
@@ -97,6 +99,47 @@ type Skip struct {
 // A pin does not hold a session back. A session waiting on something external
 // is exactly the one whose process has nothing to do until that resolves.
 func Candidates(conn *sql.DB, now int64, idle time.Duration, list func() ([]roster.Agent, error), lastTurnSendsMessage func(transcriptPath string) (bool, error)) ([]Candidate, []Skip, error) {
+	return candidates(conn, now, idle,
+		func(string) ([]roster.Agent, error) { return list() },
+		func(string) bool { return true },
+		func(_, path string) (bool, error) { return lastTurnSendsMessage(path) },
+	)
+}
+
+// CandidatesWithRegistry is Candidates across every provider registered in reg.
+// Each provider's live roster is read lazily and independently, so a failure
+// in one provider only skips that provider's sessions.
+func CandidatesWithRegistry(conn *sql.DB, now int64, idle time.Duration, reg *provider.Registry) ([]Candidate, []Skip, error) {
+	return candidates(conn, now, idle,
+		func(agent string) ([]roster.Agent, error) {
+			p, err := reg.Lookup(agent)
+			if err != nil {
+				return nil, err
+			}
+			return p.List()
+		},
+		func(agent string) bool {
+			p, ok := reg.Get(agent)
+			return !ok || p.RequiresIdleStatus()
+		},
+		func(agent, path string) (bool, error) {
+			p, err := reg.Lookup(agent)
+			if err != nil {
+				return false, err
+			}
+			return p.LastTurnSendsMessage(path)
+		},
+	)
+}
+
+func candidates(
+	conn *sql.DB,
+	now int64,
+	idle time.Duration,
+	listFor func(agent string) ([]roster.Agent, error),
+	requiresIdleStatus func(agent string) bool,
+	lastTurnSendsMessage func(agent, transcriptPath string) (bool, error),
+) ([]Candidate, []Skip, error) {
 	rows, err := db.ListRows(conn, db.ListOpts{ShowWorking: true})
 	if err != nil {
 		return nil, nil, err
@@ -114,19 +157,21 @@ func Candidates(conn *sql.DB, now int64, idle time.Duration, list func() ([]rost
 		return nil, nil, err
 	}
 
-	// The roster is read at most once per call, and only when some session
-	// gets as far as needing it.
-	var (
-		rosterRead bool
-		agents     []roster.Agent
-		rosterErr  error
-	)
-	read := func() ([]roster.Agent, error) {
-		if !rosterRead {
-			agents, rosterErr = list()
-			rosterRead = true
+	// Each provider's roster is read at most once per call, and only when some
+	// session of that provider gets as far as needing it.
+	type rosterEntry struct {
+		agents []roster.Agent
+		err    error
+	}
+	rosters := map[string]rosterEntry{}
+	read := func(agent string) ([]roster.Agent, error) {
+		agent = db.NormalizeAgent(agent)
+		if entry, ok := rosters[agent]; ok {
+			return entry.agents, entry.err
 		}
-		return agents, rosterErr
+		agents, err := listFor(agent)
+		rosters[agent] = rosterEntry{agents: agents, err: err}
+		return agents, err
 	}
 
 	var cands []Candidate
@@ -139,6 +184,7 @@ func Candidates(conn *sql.DB, now int64, idle time.Duration, list func() ([]rost
 			continue
 		}
 		id := r.SessionID
+		agent := db.NormalizeAgent(r.Agent)
 		if r.RawState != "idle_done" {
 			skip(id, "latest event is %s, not idle_done", r.RawState)
 			continue
@@ -152,7 +198,7 @@ func Candidates(conn *sql.DB, now int64, idle time.Duration, list func() ([]rost
 			skip(id, "%d delegate(s) still running with open work (their reports would have no one to land on)", n)
 			continue
 		}
-		agents, err := read()
+		agents, err := read(agent)
 		if err != nil {
 			skip(id, "the `claude agents` listing is unreadable: %v", err)
 			continue
@@ -169,7 +215,7 @@ func Candidates(conn *sql.DB, now int64, idle time.Duration, list func() ([]rost
 			skip(id, "listed %d times in the `claude agents` listing", n)
 			continue
 		}
-		if a.Status != roster.StatusIdle {
+		if requiresIdleStatus(agent) && a.Status != roster.StatusIdle {
 			skip(id, "status in the `claude agents` listing is %q, not idle", a.Status)
 			continue
 		}
@@ -183,7 +229,7 @@ func Candidates(conn *sql.DB, now int64, idle time.Duration, list func() ([]rost
 				skip(id, "no transcript to check for a pending question")
 				continue
 			}
-			sent, err := lastTurnSendsMessage(r.TranscriptPath.String)
+			sent, err := lastTurnSendsMessage(agent, r.TranscriptPath.String)
 			if err != nil {
 				skip(id, "transcript unreadable: %v", err)
 				continue
@@ -195,6 +241,7 @@ func Candidates(conn *sql.DB, now int64, idle time.Duration, list func() ([]rost
 		}
 		cands = append(cands, Candidate{
 			SessionID:      id,
+			Agent:          agent,
 			Kind:           a.Kind,
 			Pane:           r.TmuxPane.String,
 			Cwd:            r.Cwd.String,

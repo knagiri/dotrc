@@ -8,6 +8,7 @@ import (
 
 	"github.com/knagiri/dotrc/src/agent-queue/internal/db"
 	"github.com/knagiri/dotrc/src/agent-queue/internal/multiplexer"
+	"github.com/knagiri/dotrc/src/agent-queue/internal/provider"
 	"github.com/knagiri/dotrc/src/agent-queue/internal/roster"
 )
 
@@ -26,12 +27,15 @@ func recordJump(conn *sql.DB, originPane, sessionID string) {
 }
 
 // navDeps are walkHistory's side doors, injected so a test can drive the walk
-// without a tmux server or a claude binary.
+// without a tmux server or agent CLI.
 type navDeps struct {
 	// Mux answers the pane lookups reachablePane makes.
 	Mux multiplexer.Multiplexer
-	// List reads the roster (roster.List).
+	// List reads the roster (legacy single-provider hook used by tests).
 	List func() ([]roster.Agent, error)
+	// ListFor reads the roster for a specific agent provider ('claude' / 'agy').
+	// When nil, List is used.
+	ListFor func(agent string) ([]roster.Agent, error)
 	// Switch moves the client to pane.
 	Switch func(pane string) error
 }
@@ -60,26 +64,37 @@ func walkHistory(conn *sql.DB, step int, curPane string, d navDeps) (bool, error
 	if step < 0 && cur != hist[idx].SessionID {
 		i = idx
 	}
-	// The roster is read at most once per walk, and only when some entry gets
-	// as far as needing it.
-	var (
-		agents     []roster.Agent
-		rosterErr  error
-		rosterRead bool
-	)
+	// Each provider's roster is read at most once per walk, lazily.
+	type rosterEntry struct {
+		agents []roster.Agent
+		err    error
+	}
+	rosters := map[string]rosterEntry{}
+	readRoster := func(agent string) ([]roster.Agent, error) {
+		agent = db.NormalizeAgent(agent)
+		if entry, ok := rosters[agent]; ok {
+			return entry.agents, entry.err
+		}
+		var agents []roster.Agent
+		var err error
+		if d.ListFor != nil {
+			agents, err = d.ListFor(agent)
+		} else {
+			agents, err = d.List()
+		}
+		rosters[agent] = rosterEntry{agents: agents, err: err}
+		return agents, err
+	}
 	for ; i >= 0 && i < len(hist); i += step {
 		sessionID := hist[i].SessionID
-		ledgerPane, found, err := db.NavTarget(conn, sessionID)
+		ledgerPane, agent, found, err := db.NavTargetWithAgent(conn, sessionID)
 		if err != nil {
 			return false, err
 		}
 		if !found {
 			continue
 		}
-		if !rosterRead {
-			agents, rosterErr = d.List()
-			rosterRead = true
-		}
+		agents, rosterErr := readRoster(agent)
 		pane := reachablePane(d.Mux, agents, sessionID, ledgerPane, rosterErr == nil)
 		if pane == "" || pane == curPane {
 			continue
@@ -129,17 +144,25 @@ func RunNav(args []string) {
 	if curPane == "" {
 		curPane = mux.CurrentPane()
 	}
+	reg := provider.DefaultRegistry()
 	moved, err := walkHistory(conn, step, curPane, navDeps{
-		Mux:    mux,
-		List:   roster.List,
+		Mux:  mux,
+		List: roster.List,
+		ListFor: func(agent string) ([]roster.Agent, error) {
+			p, err := reg.Lookup(agent)
+			if err != nil {
+				return nil, err
+			}
+			return p.List()
+		},
 		Switch: func(p string) error { return multiplexer.SwitchClient(*client, p) },
 	})
 	switch {
 	case err != nil:
-		multiplexer.DisplayMessage(*client, "claude-queue nav: "+err.Error())
+		multiplexer.DisplayMessage(*client, "agent-queue nav: "+err.Error())
 	case !moved && step < 0:
-		multiplexer.DisplayMessage(*client, "claude-queue: no earlier session to go back to")
+		multiplexer.DisplayMessage(*client, "agent-queue: no earlier session to go back to")
 	case !moved:
-		multiplexer.DisplayMessage(*client, "claude-queue: no later session to go forward to")
+		multiplexer.DisplayMessage(*client, "agent-queue: no later session to go forward to")
 	}
 }

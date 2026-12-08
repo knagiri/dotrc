@@ -56,6 +56,7 @@ package reconcile
 
 import (
 	"database/sql"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -138,6 +139,23 @@ type Result struct {
 	// StopErrors are the stops that failed, one message each. They do not fail
 	// the sweep: the session stays done, and the next sweep tries again.
 	StopErrors []string
+	// ProviderErrors records per-provider roster failures during a multi-agent
+	// sweep so a failing provider never takes down another provider's reconcile.
+	ProviderErrors map[string]error
+}
+
+// SortedProviderErrorNames returns the keys of ProviderErrors in sorted order
+// for deterministic logging.
+func (r Result) SortedProviderErrorNames() []string {
+	if len(r.ProviderErrors) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(r.ProviderErrors))
+	for name := range r.ProviderErrors {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names
 }
 
 // RevivedShort returns the 8-char prefixes of Result.Revived.
@@ -207,7 +225,105 @@ func shortID(id string) string {
 // (the candidate query or one revive) is recorded in Result.ReviveErrors and
 // does not stop the other steps or the other rows.
 func Sweep(conn *sql.DB) (Result, error) {
-	return sweep(conn, liveIDs, Stop)
+	return SweepWithRegistry(conn, provider.DefaultRegistry())
+}
+
+// SweepWithRegistry reconciles every registered provider independently so a
+// roster failure in one provider (e.g. `claude agents --json` failing) never
+// blocks closing, reviving or pruning sessions of another provider (e.g. agy).
+//
+// It returns a non-nil error only when a shared ledger query fails, or when
+// every provider that had work to judge failed its roster read. Partial
+// provider failures are surfaced in Result.ProviderErrors.
+func SweepWithRegistry(conn *sql.DB, reg *provider.Registry) (Result, error) {
+	var res Result
+	res.NoTranscript, res.NoTranscriptErr = doneWithoutTranscriptWithRegistry(conn, reg, time.Now().Unix())
+
+	tracked, err := db.LiveTranscripts(conn)
+	if err != nil {
+		return res, err
+	}
+	forced, err := db.ForcedGone(conn)
+	if err != nil {
+		res.ReviveErrors = append(res.ReviveErrors, err.Error())
+		forced = nil
+	}
+
+	providers := reg.All()
+	attempted := 0
+	succeeded := 0
+	var provErrs []error
+
+	for _, prov := range providers {
+		name := prov.Name()
+		var provTracked []string
+		for _, r := range tracked {
+			if r.Agent == name && prov.OwnsRow(r.TranscriptPath) {
+				provTracked = append(provTracked, r.SessionID)
+			}
+		}
+		var provCandidates []db.GoneSession
+		for _, g := range forced {
+			if g.Agent == name && prov.OwnsRow(g.TranscriptPath) {
+				provCandidates = append(provCandidates, g)
+			}
+		}
+		if len(provTracked) == 0 && len(provCandidates) == 0 {
+			continue
+		}
+		attempted++
+		agents, err := prov.List()
+		if err != nil {
+			if res.ProviderErrors == nil {
+				res.ProviderErrors = map[string]error{}
+			}
+			res.ProviderErrors[name] = err
+			provErrs = append(provErrs, fmt.Errorf("%s: %w", name, err))
+			continue
+		}
+		succeeded++
+		live := sessionIDs(agents)
+		for _, id := range ToClose(provTracked, live) {
+			if err := db.TerminateSession(conn, id); err != nil {
+				return res, err
+			}
+			res.Closed++
+		}
+
+		leftovers, err := db.DoneButRunningForAgent(conn, name)
+		if err != nil {
+			return res, err
+		}
+		for _, id := range leftovers {
+			if !slices.Contains(live, id) {
+				continue
+			}
+			if err := prov.StopBackground(id); err != nil {
+				res.StopErrors = append(res.StopErrors, err.Error())
+				continue
+			}
+			res.Stopped++
+		}
+
+		for _, g := range provCandidates {
+			if !slices.Contains(live, g.SessionID) {
+				continue
+			}
+			ok, err := db.Revive(conn, g.SessionID)
+			if err != nil {
+				res.ReviveErrors = append(res.ReviveErrors, err.Error())
+				continue
+			}
+			if ok {
+				res.Revived = append(res.Revived, g.SessionID)
+			}
+		}
+	}
+
+	if attempted > 0 && succeeded == 0 {
+		return res, errors.Join(provErrs...)
+	}
+	return res, nil
 }
 
 // Stop stops one background session with `claude stop <short id>`, under the
@@ -350,6 +466,43 @@ func sweep(conn *sql.DB, list func() ([]string, error), stop func(sessionID stri
 // a session that is not gone is left whatever its transcript says: its process
 // is still there to reach. Only the session itself is marked: its delegates
 // keep their own state (db.MarkGoneDone does not cascade).
+func doneWithoutTranscriptWithRegistry(conn *sql.DB, reg *provider.Registry, now int64) (int, error) {
+	gone, err := db.GoneOpen(conn)
+	if err != nil {
+		return 0, err
+	}
+	if len(gone) == 0 {
+		return 0, nil
+	}
+	n := 0
+	for _, prov := range reg.All() {
+		if !prov.StoreHealthy() {
+			continue
+		}
+		name := prov.Name()
+		var idx provider.Index
+		for _, g := range gone {
+			if g.Agent != name || !prov.OwnsRow(g.TranscriptPath) {
+				continue
+			}
+			if idx == nil {
+				idx = prov.NewIndex()
+			}
+			if idx.ResolveResume(g.TranscriptPath, g.SessionID).Status != transcript.Missing {
+				continue
+			}
+			ok, err := db.MarkGoneDone(conn, g.SessionID, now)
+			if err != nil {
+				return n, err
+			}
+			if ok {
+				n++
+			}
+		}
+	}
+	return n, nil
+}
+
 func doneWithoutTranscript(conn *sql.DB, now int64) (int, error) {
 	gone, err := db.GoneOpen(conn)
 	if err != nil {
@@ -413,6 +566,9 @@ func Run(args []string) {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "reconcile: close/stop/revive skipped:", err)
 		return
+	}
+	for _, name := range res.SortedProviderErrorNames() {
+		fmt.Fprintf(os.Stderr, "reconcile (%s): close/stop/revive skipped: %v\n", name, res.ProviderErrors[name])
 	}
 	for _, e := range res.StopErrors {
 		fmt.Fprintln(os.Stderr, "reconcile: stop failed:", e)

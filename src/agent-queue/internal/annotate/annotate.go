@@ -20,15 +20,22 @@ import (
 	"github.com/knagiri/dotrc/src/agent-queue/internal/db"
 )
 
-// sessionEnv is where Claude Code puts the id of the session a command runs in.
-const sessionEnv = "CLAUDE_CODE_SESSION_ID"
+// Session env vars checked in order when --session is omitted.
+// Matches bin/lib/agent-role.sh: ANTIGRAVITY_CONVERSATION_ID first, then
+// CLAUDE_CODE_SESSION_ID.
+const (
+	agySessionEnv    = "ANTIGRAVITY_CONVERSATION_ID"
+	claudeSessionEnv = "CLAUDE_CODE_SESSION_ID"
+	// sessionEnv kept for test compatibility.
+	sessionEnv = claudeSessionEnv
+)
 
 var usages = map[string]string{
-	"memo":     "usage: claude-queue memo [--session <id>] [--] [<text>]",
-	"pin":      "usage: claude-queue pin [--session <id>] [--note <text>]",
-	"unpin":    "usage: claude-queue unpin [--session <id>]",
-	"follow":   "usage: claude-queue follow [--session <id>] [--note <text>] --pr <owner/repo#N | PR URL>",
-	"unfollow": "usage: claude-queue unfollow [--session <id>] [--pr <owner/repo#N | PR URL>]",
+	"memo":     "usage: agent-queue memo [--session <id>] [--] [<text>]",
+	"pin":      "usage: agent-queue pin [--session <id>] [--note <text>]",
+	"unpin":    "usage: agent-queue unpin [--session <id>]",
+	"follow":   "usage: agent-queue follow [--session <id>] [--note <text>] --pr <owner/repo#N | PR URL>",
+	"unfollow": "usage: agent-queue unfollow [--session <id>] [--pr <owner/repo#N | PR URL>]",
 }
 
 // errUsage is a malformed command line; Run prints the usage for it.
@@ -64,7 +71,7 @@ func run(conn *sql.DB, cmd string, args []string, getenv func(string) string, no
 	}
 	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	fs.SetOutput(errOut)
-	session := fs.String("session", "", "session id or 8+ char prefix (default $"+sessionEnv+")")
+	session := fs.String("session", "", "session id or 8+ char prefix (default $"+agySessionEnv+" or $"+claudeSessionEnv+")")
 	var note *string
 	var pr string
 	if cmd == "pin" || cmd == "follow" {
@@ -91,10 +98,13 @@ func run(conn *sql.DB, cmd string, args []string, getenv func(string) string, no
 
 	prefix := *session
 	if prefix == "" {
-		prefix = getenv(sessionEnv)
+		prefix = getenv(agySessionEnv)
 	}
 	if prefix == "" {
-		fmt.Fprintf(errOut, "%s: no --session and $%s is not set\n", cmd, sessionEnv)
+		prefix = getenv(claudeSessionEnv)
+	}
+	if prefix == "" {
+		fmt.Fprintf(errOut, "%s: no --session and neither $%s nor $%s is set\n", cmd, agySessionEnv, claudeSessionEnv)
 		return errUsage
 	}
 	id, err := db.ResolveSessionID(conn, prefix)
