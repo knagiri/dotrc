@@ -74,7 +74,8 @@ PATH="$stubdir:$PATH" "$bindir/gh-automerge" 42 --admin >/dev/null 2>&1; [ $? -n
 #
 # The grant gate (test/gh-automerge.test.sh) reads the PR before merging, so the
 # stub answers `pr view` with a base branch and a head commit id, the base tip (`api .../git/ref/heads/...`) and the compare diff (`api .../compare/...`)
-# with a diff that has no grant change; only `pr merge` calls are logged.
+# with a diff that has no grant change, and the base branch's rules (`api .../rules/branches/...`)
+# with one strict pull_request rule; only `pr merge` calls are logged.
 amdir="$stubdir/am"; mkdir -p "$amdir"
 cat >"$amdir/gh" <<'STUB'
 #!/usr/bin/env bash
@@ -83,6 +84,7 @@ case "$1 $2" in
     echo "main $(printf 'c%.0s' {1..40}) 1" | tr c a
     exit 0 ;;
   "api repos/{owner}/{repo}/git/ref/heads/"*) printf '0%.0s' {1..40}; echo; exit 0 ;;
+  "api repos/{owner}/{repo}/rules/branches/"*) echo '[{"type":"pull_request","parameters":{"required_approving_review_count":1,"dismiss_stale_reviews_on_push":true}}]'; exit 0 ;;
   "api repos/{owner}/{repo}/compare/"*) printf '%s\n' 'diff --git a/README.md b/README.md' '--- a/README.md' '+++ b/README.md' '@@ -1 +1 @@' '-a' '+b'; exit 0 ;;
 esac
 printf '[%s]\n' "$@" >>"$GH_ARGS_FILE"
@@ -205,7 +207,8 @@ da_check_stuck() {  # still enabled after --disable-auto -> non-zero
 da_check_rejects() {  # unknown option / wrong arity -> rejected before any gh call
   local a
   for a in "--disable" "--disable 42 43" "--disable --admin 42" "--admin 42" \
-           "--disable-auto 42" "42 --disable" "--disable 4x"; do
+           "--disable-auto 42" "42 --disable" "--disable 4x" "42 43 44" \
+           "42 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "--disable 42 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; do
     # shellcheck disable=SC2086
     darun "$1" OPEN 1 1 $a; [ $? -ne 0 ] || return 1
     [ ! -s "$dadir/args" ] || return 1
@@ -247,7 +250,8 @@ da_mutant noverify 's/    "OPEN false")/    *" false")/' da_check_raced
 da_mutant noverifyexit 's/"OPEN false")/*)/' da_check_stuck
 da_mutant falsefirst '0,/"MERGED "\*|"CLOSED "\*)/s//*" false")\n      exit 0 ;;\n    "MERGED "*|"CLOSED "*)/' da_check_merged_closed
 da_mutant anyflag 's/  --disable) disable=1/  --*) disable=1/' da_check_rejects
-da_mutant noargc 's/^\[ \$# -eq 1 \] /true /' da_check_rejects
+da_mutant noargc 's/^\[ \$# -eq 1 \] || \[ \$# -eq 2 \] /true /' da_check_rejects
+da_mutant nodisableargc 's/--disable) disable=1; shift; \[ \$# -eq 1 \] || usage 1 ;;/--disable) disable=1; shift ;;/' da_check_rejects
 
 # gh-resolve-thread: valid id issues resolveReviewThread mutation with threadId.
 GH_ARGS_FILE="$stubdir/args" PATH="$stubdir:$PATH" "$bindir/gh-resolve-thread" 'PRRT_kwABC-_=' >/dev/null 2>&1; rc=$?
