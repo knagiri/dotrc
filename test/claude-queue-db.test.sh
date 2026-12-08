@@ -54,4 +54,33 @@ mkdir -p "$h2/.local/state/agent-queue"
 got="$(unset AGENT_QUEUE_DB CLAUDE_QUEUE_DB XDG_STATE_HOME; HOME="$h2" cq_db_path)"
 check "new path wins when both new and legacy exist" "$h2/.local/state/agent-queue/session-queue.db" "$got"
 
+# 6. Multi-agent DB helpers (current schema & legacy schema without agent/session_links).
+if command -v sqlite3 >/dev/null 2>&1; then
+  ndb="$tmp/new.db"
+  sqlite3 "$ndb" "
+    CREATE TABLE sessions (session_id TEXT PRIMARY KEY, agent TEXT NOT NULL DEFAULT 'claude', kind TEXT, transcript_path TEXT);
+    CREATE TABLE session_links (child_short TEXT PRIMARY KEY, parent_session_id TEXT NOT NULL);
+    INSERT INTO sessions VALUES ('aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001', 'agy', 'interactive', NULL);
+    INSERT INTO sessions VALUES ('bbbb2222-cccc-4ddd-8eee-ffffffff0002', 'claude', 'background', NULL);
+    INSERT INTO sessions VALUES ('cccc3333-dddd-4eee-8fff-aaaaaaaa0003', 'agy', 'interactive', NULL);
+    INSERT INTO sessions VALUES ('cccc3333-eeee-4fff-8000-bbbbbbbb0004', 'claude', 'background', NULL);
+    INSERT INTO session_links VALUES ('aaaa1111', 'parent-1');
+  "
+  check "cq_agent_for returns agy" "agy" "$(AGENT_QUEUE_DB="$ndb" cq_agent_for aaaa1111)"
+  check "cq_agent_for returns claude" "claude" "$(AGENT_QUEUE_DB="$ndb" cq_agent_for bbbb2222)"
+  check "cq_agent_for returns ambiguous across agents" "ambiguous" "$(AGENT_QUEUE_DB="$ndb" cq_agent_for cccc3333)"
+  check "cq_agent_for returns none for absent id" "none" "$(AGENT_QUEUE_DB="$ndb" cq_agent_for 99999999)"
+  check "cq_session_ids_for returns full id" "aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001" "$(AGENT_QUEUE_DB="$ndb" cq_session_ids_for aaaa1111)"
+  AGENT_QUEUE_DB="$ndb" cq_is_delegated_child aaaa1111; check "cq_is_delegated_child true for linked child" "0" "$?"
+  AGENT_QUEUE_DB="$ndb" cq_is_delegated_child bbbb2222; check "cq_is_delegated_child false for unlinked" "1" "$?"
+
+  ldb="$tmp/legacy.db"
+  sqlite3 "$ldb" "
+    CREATE TABLE sessions (session_id TEXT PRIMARY KEY, kind TEXT);
+    INSERT INTO sessions VALUES ('dddd4444-1111-2222-3333-444444444444', 'background');
+  "
+  check "cq_agent_for treats legacy schema row as claude" "claude" "$(AGENT_QUEUE_DB="$ldb" cq_agent_for dddd4444)"
+  AGENT_QUEUE_DB="$ldb" cq_is_delegated_child dddd4444; check "cq_is_delegated_child false without session_links table" "1" "$?"
+fi
+
 exit "$fail"
