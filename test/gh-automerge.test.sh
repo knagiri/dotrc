@@ -578,6 +578,8 @@ check_enc_path() {
 }
 # gg_scan's own argument checks, called directly (a bad argument becomes a reason).
 gg_reasons_of() {  # gg_reasons_of <lib> <gg_scan args...> -> the reasons, one per line
+  # <lib> is the real lib or a mutant's copy, so the path is not constant.
+  # shellcheck source=bin/lib/grant-gate.sh disable=SC2154
   ( set +u; . "$1"; shift; gg_fetch_file() { return 1; }; gg_scan "$@" 2>&1; printf '%s\n' "${gg_reasons[@]}" )
 }
 check_gg_args() {
