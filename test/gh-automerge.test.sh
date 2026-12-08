@@ -684,7 +684,7 @@ check_rules_types() {
     && refused7 "$1" "[$(pr_rule 1 true),$(pr_rule '"x"' true)]"  # one malformed rule among good ones
 }
 check_rules_100() {
-  local pad="" i; for i in $(seq 1 99); do pad="$pad{\"type\":\"deletion\"},"; done
+  local pad=""; for _ in $(seq 1 99); do pad="$pad{\"type\":\"deletion\"},"; done
   refused7 "$1" "[${pad}$(pr_rule 1 true)]" || return 1  # 100 elements
   pad=""; for _ in $(seq 1 98); do pad="$pad{\"type\":\"deletion\"},"; done
   passed_rules "$1" "[${pad}$(pr_rule 1 true)]"
