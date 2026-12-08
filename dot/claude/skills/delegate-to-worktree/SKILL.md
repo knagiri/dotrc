@@ -47,7 +47,7 @@ allowed-tools: Bash(claude-worktree *), Bash(claude-stop-bg *), Bash(git worktre
   作らない、外部へ送信しない。該当が無ければ節ごと省略してよい。単発の委譲でも書く。
   委譲先とその subagent は fresh context なので、委譲元の会話にしか無い制約は知り得ず、
   破壊的な制約は書き漏れがそのまま事故になる。書いた節は `implement-and-review` が実装役・
-  判定役・修正役・専門レビュー agent へ転記する（同 skill 手順 2・手順 4）。制約として転記
+  レビュー役・修正役・専門レビュー agent へ転記する（同 skill 手順 2・手順 4）。制約として転記
   されるので、破壊的・不可逆・外向きの操作に限り、他の用途（並列委譲の担当領域等）を混ぜない。
   節名は `禁止事項` で固定する。強度を名前に埋め込むと、後から非目標（やらないこと）を書く節を
   足したときに意味が被るため。
@@ -75,7 +75,7 @@ allowed-tools: Bash(claude-worktree *), Bash(claude-stop-bg *), Bash(git worktre
   なる方針。該当が無ければ節ごと省略してよい。委譲先は会話履歴を持たないので、上位方針を渡さないと
   HOW に無い論点を決める材料が無く、既存の方針から導ける論点まで人間の判断待ちとして返してくる。
   ADR のように論点のほぼ全部が設計判断の doc では特に多い。
-  この節は `implement-and-review` が実装役へ転記し、判定役へは `pr-review-loop` の `<SCOPE>` 経由で
+  この節は `implement-and-review` が実装役へ転記し、レビュー役へは `pr-review-loop` の `<SCOPE>` 経由で
   届ける（`implement-and-review` 手順 2・手順 4）。破壊的操作の制約ではないので `## 禁止事項` には混ぜない。
   実例: dotrc/docs/incidents/delegate-escalates-derivable-decisions.md
 - **add-only 例外**: 「worktree だけ作って」など、明示的に初期タスクを伴わない要求の
@@ -207,8 +207,8 @@ allowed-tools: Bash(claude-worktree *), Bash(claude-stop-bg *), Bash(git worktre
      cascade だけ。
    - **報告に判断待ちが含まれていたら、ユーザーに伝える前に仕分ける**（完了・中断・不足のどれで
      届いても同じ）。各項目について、判断の基準（委譲時の `## 判断の基準` と会話で合意した方針）と
-     doc・repo の既存の記述から答えが一意に導けるかを見る。線引きは `pr-review-loop` の判定
-     subagent prompt の担当領域の節（`<SCOPE>` の後、禁止事項の前）と同じにする。
+     doc・repo の既存の記述から答えが一意に導けるかを見る。線引きは `pr-review-loop` の
+     `reviewer-prompt.md`「担当領域（`<SCOPE>`）の線引き」と同じにする。
      - 導けるものは、委譲元の推奨する答えと根拠を添えて再委譲の候補にまとめ、ユーザーには一覧で
        確認だけを求める
      - ユーザーに選択を求めるのは、妥当な答えが複数あってトレードオフが変わるものだけにする。選択肢は番号
@@ -234,7 +234,7 @@ allowed-tools: Bash(claude-worktree *), Bash(claude-stop-bg *), Bash(git worktre
      元の目的から乖離するため。`claude-worktree` は既存の worktree dir を再利用し、拒否するのは
      その worktree で background session が動いているときだけなので、前の委譲先を閉じてあれば
      同じ worktree・branch のまま起動できる。新しい委譲先が指摘のどこまでを直すかの線引きは
-     `pr-review-loop` skill の「判定 subagent prompt」の担当領域の段落に従う。有効化済みの
+     `pr-review-loop` skill の `reviewer-prompt.md`「担当領域（`<SCOPE>`）の線引き」に従う。有効化済みの
      auto-merge は委譲先が着手直後に止める（`implement-and-review` 手順 4）。
      実例: dotrc/docs/incidents/delegate-session-reuse-drifts.md
    - **不足（質問）**: 答えられるなら SendMessage で返信する。判断がユーザーに属する質問は、
