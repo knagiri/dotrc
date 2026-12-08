@@ -1,0 +1,199 @@
+#!/usr/bin/env bash
+# claude-statusline -- Claude Code statusLine command that prints a compact
+# one-line status summary (model, context usage, 5h/7d rate limits) and
+# throttles appending rate-limit snapshots to quota-history.jsonl.
+#
+# Reads Claude Code statusLine JSON from stdin. Never crashes or writes to
+# stderr: malformed/empty input prints an empty line and exits 0; recording
+# failures are suppressed after printing the status line.
+#
+# Environment overrides:
+#   AGENT_QUOTA_STATE_DIR         State dir (default: ${XDG_STATE_HOME:-$HOME/.local/state}/dotrc)
+#   AGENT_QUOTA_NOW               Fixed Unix epoch seconds for testing
+#   AGENT_QUOTA_HOST              Host label (default: hostname -s)
+#   CLAUDE_STATUSLINE_INTERVAL_SEC  Min seconds between writes (default: 300)
+#   CLAUDE_STATUSLINE_DELTA_PCT     Min percentage-point delta to force write (default: 5)
+set -euo pipefail
+
+input="$(cat 2>/dev/null || true)"
+if [ -z "$input" ]; then
+  printf '\n'
+  exit 0
+fi
+
+# Extract display line and rate-limit snapshot fields in a single jq pass.
+# Emit 5 newline-delimited lines (display, fh_pct, fh_resets, sd_pct, sd_resets)
+# with control whitespace stripped from display so mapfile preserves empty slots.
+jq_extract='
+  def clean_str:
+    if type == "string" then gsub("[\r\n\t]+"; " ") | sub("^ +"; "") | sub(" +$"; "") else "" end;
+  def pct_num:
+    if type == "number" and (isnan | not) and (isinfinite | not) then
+      ((. * 100) | round / 100)
+      | if . < 0 then 0 elif . > 100 then 100 else . end
+    else null end;
+  def resets_iso:
+    if type == "number" and (isnan | not) and (isinfinite | not) and . > 0 then
+      (floor | todate)
+    elif type == "string" and length > 0 and . != "1970-01-01T00:00:00Z" then
+      .
+    else null end;
+
+  if type != "object" then
+    "", "", "", "", ""
+  else
+    ((.model.display_name // .model.id // "") | clean_str) as $model
+    | (.context_window.used_percentage | pct_num) as $ctx
+    | (.rate_limits.five_hour.used_percentage | pct_num) as $fh_pct
+    | (.rate_limits.five_hour.resets_at | resets_iso) as $fh_resets
+    | (.rate_limits.seven_day.used_percentage | pct_num) as $sd_pct
+    | (.rate_limits.seven_day.resets_at | resets_iso) as $sd_resets
+    | ([
+        (if $fh_pct != null then "5h \($fh_pct | round)%" else empty end),
+        (if $sd_pct != null then "7d \($sd_pct | round)%" else empty end)
+      ] | join(" ")) as $rl_seg
+    | ([
+        (if $model != "" then $model else empty end),
+        (if $ctx != null then "ctx \($ctx | round)%" else empty end),
+        (if $rl_seg != "" then $rl_seg else empty end)
+      ] | join(" | ")) as $display
+    | $display,
+      (if $fh_pct != null then ($fh_pct | tostring) else "" end),
+      ($fh_resets // ""),
+      (if $sd_pct != null then ($sd_pct | tostring) else "" end),
+      ($sd_resets // "")
+  end
+'
+
+fields=()
+if ! mapfile -t fields < <(printf '%s' "$input" | jq -r "$jq_extract" 2>/dev/null); then
+  printf '\n'
+  exit 0
+fi
+
+display="${fields[0]:-}"
+fh_pct="${fields[1]:-}"
+fh_resets="${fields[2]:-}"
+sd_pct="${fields[3]:-}"
+sd_resets="${fields[4]:-}"
+
+printf '%s\n' "$display"
+
+# Only evaluate recording when at least one rate_limits bucket has a numeric value.
+if [ -z "$fh_pct" ] && [ -z "$sd_pct" ]; then
+  exit 0
+fi
+
+record_quota_locked() {
+  local state_dir="$1"
+  local history_file="$state_dir/quota-history.jsonl"
+  local last_file="$state_dir/quota-statusline-last.json"
+
+  local now interval delta host
+  if [ -n "${AGENT_QUOTA_NOW:-}" ] && [[ "${AGENT_QUOTA_NOW}" =~ ^[0-9]+$ ]]; then
+    now="$AGENT_QUOTA_NOW"
+  else
+    now="$(date +%s)"
+  fi
+
+  interval="${CLAUDE_STATUSLINE_INTERVAL_SEC:-300}"
+  [[ "$interval" =~ ^[0-9]+$ ]] || interval=300
+
+  delta="${CLAUDE_STATUSLINE_DELTA_PCT:-5}"
+  [[ "$delta" =~ ^[0-9]+(\.[0-9]+)?$ ]] || delta=5
+
+  host="${AGENT_QUOTA_HOST:-$(hostname -s 2>/dev/null || hostname 2>/dev/null || printf 'unknown')}"
+
+  local last_json='null'
+  if [ -r "$last_file" ]; then
+    last_json="$(jq -c 'if type == "object" then . else null end' "$last_file" 2>/dev/null || printf 'null')"
+  fi
+
+  local decision_json
+  decision_json="$(jq -cn \
+    --argjson now "$now" \
+    --argjson interval "$interval" \
+    --argjson delta "$delta" \
+    --arg host "$host" \
+    --arg fh_pct_s "$fh_pct" \
+    --arg fh_resets_s "$fh_resets" \
+    --arg sd_pct_s "$sd_pct" \
+    --arg sd_resets_s "$sd_resets" \
+    --argjson last "$last_json" '
+    def opt_num: if . == "" then null else tonumber end;
+    def opt_str: if . == "" then null else . end;
+    def pct_changed($cur; $prev; $d):
+      if $cur == null then false
+      elif $prev == null then true
+      else (((($cur - $prev) | fabs) * 100) | round) >= (($d * 100) | round)
+      end;
+    def resets_changed($cur_pct; $cur_r; $prev_r):
+      if $cur_pct == null then false
+      else $cur_r != $prev_r
+      end;
+
+    ($fh_pct_s | opt_num) as $fh_pct
+    | ($fh_resets_s | opt_str) as $fh_resets
+    | ($sd_pct_s | opt_num) as $sd_pct
+    | ($sd_resets_s | opt_str) as $sd_resets
+    | ($now | todate) as $ts
+    | (
+        $last == null
+        or (($last.ts_epoch | type) != "number")
+        or (($now - $last.ts_epoch) >= $interval)
+        or pct_changed($fh_pct; $last.five_hour.used_pct; $delta)
+        or pct_changed($sd_pct; $last.seven_day.used_pct; $delta)
+        or resets_changed($fh_pct; $fh_resets; $last.five_hour.resets_at)
+        or resets_changed($sd_pct; $sd_resets; $last.seven_day.resets_at)
+      ) as $should_write
+    | {
+        should_write: $should_write,
+        records: [
+          (if $fh_pct != null then {ts: $ts, host: $host, source: "claude", bucket: "claude-5h", used_pct: $fh_pct, resets_at: $fh_resets} else empty end),
+          (if $sd_pct != null then {ts: $ts, host: $host, source: "claude", bucket: "claude-7d", used_pct: $sd_pct, resets_at: $sd_resets} else empty end)
+        ],
+        next_last: {
+          ts_epoch: $now,
+          ts: $ts,
+          five_hour: (if $fh_pct != null then {used_pct: $fh_pct, resets_at: $fh_resets} else ($last.five_hour // null) end),
+          seven_day: (if $sd_pct != null then {used_pct: $sd_pct, resets_at: $sd_resets} else ($last.seven_day // null) end)
+        }
+      }
+  ')"
+
+  [ "$(printf '%s' "$decision_json" | jq -r '.should_write')" = "true" ] || return 0
+
+  if [ -s "$history_file" ] && [ -n "$(tail -c 1 "$history_file" 2>/dev/null)" ]; then
+    printf '\n' >>"$history_file"
+  fi
+  printf '%s' "$decision_json" | jq -c '.records[]' >>"$history_file"
+
+  local tmp_last
+  tmp_last="$(mktemp "$state_dir/.quota-statusline-last.XXXXXX")"
+  if printf '%s' "$decision_json" | jq -c '.next_last' >"$tmp_last"; then
+    mv -f "$tmp_last" "$last_file"
+  else
+    rm -f "$tmp_last"
+    return 1
+  fi
+}
+
+record_quota() {
+  local state_dir="${AGENT_QUOTA_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/dotrc}"
+  mkdir -p "$state_dir" || return 1
+  local lock_file="$state_dir/quota-history.lock"
+  if command -v flock >/dev/null 2>&1; then
+    local lock_fd
+    exec {lock_fd}>"$lock_file"
+    flock "$lock_fd"
+    local rc=0
+    record_quota_locked "$state_dir" || rc=$?
+    exec {lock_fd}>&-
+    return "$rc"
+  else
+    record_quota_locked "$state_dir"
+  fi
+}
+
+( record_quota ) 2>/dev/null || true
+exit 0

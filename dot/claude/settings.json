@@ -307,6 +307,10 @@
   },
   "tui": "fullscreen",
   "theme": "dark",
+  "statusLine": {
+    "type": "command",
+    "command": "claude-statusline"
+  },
   "remoteControlAtStartup": true,
   "agentPushNotifEnabled": true
 }
