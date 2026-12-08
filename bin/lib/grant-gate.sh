@@ -6,8 +6,10 @@
 #
 # Input: <diff-file> holds the diff between two commits as GitHub's compare
 # returns it with the diff media type (`compare/<base>...<head>`, Accept:
-# application/vnd.github.diff). <base-oid> and <head-oid> are the 40-hex SHAs of
-# the two sides (frontmatter is read at them). <expected-file-count> is the
+# application/vnd.github.diff). <base-oid> is the base commit named in
+# `compare/<base>...<head>` (the base side's frontmatter is read there); the diff
+# runs from the merge base of <base-oid> and <head-oid> to <head-oid>, whose
+# frontmatter is read at <head-oid>. Both are 40-hex SHAs. <expected-file-count> is the
 # number of files the caller knows the range changes, from a source other than
 # the diff. <scratch-dir> is an existing writable directory for temporary files.
 #
@@ -37,8 +39,9 @@
 #     compared. Body-only edits of a file that has frontmatter pass;
 #   - any path with mode 120000 (symlink) on either side, whatever its name: a link
 #     named `skills/<new>` or `agents/<dir>` that points at a directory of skills or
-#     agents changes what is deployed without any file name matching the above, and
-#     the repo has no symlink to begin with, so over-detecting costs nothing.
+#     agents changes what is deployed without any file name matching the above.
+#     Symlinks are rare and seldom change, so over-detecting costs at most one
+#     human approval.
 # It fails closed: an unreadable diff or file, an empty diff, a quoted path, a
 # ---/+++ line or file header it cannot parse and text before the first file
 # header all count as a grant change. Other lines it does not know (index,
@@ -49,7 +52,7 @@
 # <expected-file-count>, and that count must be below 300 (the documented cap of
 # the compare `files` array, past which there is no completeness guarantee).
 #
-# What it does not see: it judges settings files and frontmatter only. A change
+# What it does not see: it judges settings files, frontmatter and symlinks only. A change
 # to the body of an allowlisted wrapper under bin/, to a --permission-mode or
 # --allowedTools written inside a script, to a hook's implementation or to the
 # deploy link map passes.

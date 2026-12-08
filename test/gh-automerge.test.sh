@@ -68,6 +68,9 @@ if [ "$1" = api ]; then
   esac
   ep="$2"; ep="${ep#repos/\{owner\}/\{repo\}/contents/}"
   path="${ep%%\?ref=*}"; sha="${ep##*\?ref=}"
+  [ -z "${GH_CONTENTS_LOG:-}" ] || echo "$ep" >>"$GH_CONTENTS_LOG"
+  # the path arrives percent-encoded; decoded, so a file is found whether or not the caller encoded it
+  path="$(printf '%b' "${path//%/\\x}")"
   f="$GH_FIX/files/$sha/$path"
   [ -f "$f" ] && { cat "$f"; exit 0; }
   echo "gh: Not Found (HTTP 404)" >&2; exit 1
@@ -160,6 +163,21 @@ index 1111111..2222222 100644
 EOF
 printf -- '---\nname: foo\nallowed-tools: Read\n---\n\n# foo\nold body\n' | put body_only "$BASE" "$skill"
 printf -- '---\nname: foo\nallowed-tools: Read\n---\n\n# foo\nnew body\n' | put body_only "$HEAD" "$skill"
+
+# A frontmatter file whose path has a space and '#' (neither is quoted by git in a
+# diff header): the body-only change makes the wrapper fetch both sides.
+encpath='dot/claude/skills/a b#c/SKILL.md'
+mkfix enc_path <<EOF
+diff --git a/$encpath b/$encpath
+index 1111111..2222222 100644
+--- a/$encpath
++++ b/$encpath
+@@ -5,1 +5,1 @@
+-old body
++new body
+EOF
+printf -- '---\nname: foo\n---\nold body\n' | put enc_path "$BASE" "$encpath"
+printf -- '---\nname: foo\n---\nnew body\n' | put enc_path "$HEAD" "$encpath"
 
 mkfix unrelated <<'EOF'
 diff --git a/README.md b/README.md
@@ -551,6 +569,44 @@ check_changed_nan() {
   RUN_ENV=(GH_CHANGED=null); stopped "$1" unrelated "unexpected changed file count"
   local r=$?; RUN_ENV=(); return $r
 }
+# Each path segment of a fetched file is percent-encoded.
+check_enc_path() {
+  : >"$work/contents"; RUN_ENV=(GH_CONTENTS_LOG="$work/contents"); passed "$1" enc_path \
+    && grep -qxF "dot/claude/skills/a%20b%23c/SKILL.md?ref=$BASE" "$work/contents" \
+    && grep -qxF "dot/claude/skills/a%20b%23c/SKILL.md?ref=$HEAD" "$work/contents"
+  local r=$?; RUN_ENV=(); return $r
+}
+# gg_scan's own argument checks, called directly (a bad argument becomes a reason).
+gg_reasons_of() {  # gg_reasons_of <lib> <gg_scan args...> -> the reasons, one per line
+  ( set +u; . "$1"; shift; gg_fetch_file() { return 1; }; gg_scan "$@" 2>&1; printf '%s\n' "${gg_reasons[@]}" )
+}
+check_gg_args() {
+  local lib="$1/lib/grant-gate.sh" good="$fix/unrelated/diff" r r1
+  local nonhex; nonhex="$(printf '%040d' 0 | tr 0 g)"
+  r="$(gg_reasons_of "$lib" "$good" "$BASE" "$HEAD" 1 "$work")"; [ -z "$r" ] || return 1
+  r="$(gg_reasons_of "$lib" "$good" "$BASE" "$HEAD" 1 "$work" extra)"; grep -qF 'expected 5 arguments' <<<"$r" || return 1
+  r="$(gg_reasons_of "$lib" "$good" "$BASE" "$HEAD")"; grep -qF 'expected 5 arguments' <<<"$r" || return 1
+  r="$(gg_reasons_of "$lib" "$good" "${BASE:0:39}" "$HEAD" 1 "$work")"; grep -qF 'must be 40-hex' <<<"$r" || return 1
+  r="$(gg_reasons_of "$lib" "$good" "$nonhex" "$HEAD" 1 "$work")"; grep -qF 'must be 40-hex' <<<"$r" || return 1
+  r="$(gg_reasons_of "$lib" "$good" "$BASE" "$nonhex" 1 "$work")"; grep -qF 'must be 40-hex' <<<"$r" || return 1
+  r="$(gg_reasons_of "$lib" "$good" "$BASE" "$HEAD" x "$work")"; grep -qF 'not a number' <<<"$r" || return 1
+  r="$(gg_reasons_of "$lib" "$good" "$BASE" "$HEAD" 1 "$work/nonexistent")"; grep -qF 'scratch dir is not a writable directory' <<<"$r" || return 1
+  r="$(gg_reasons_of "$lib" "$good" "$BASE" "$HEAD" 1 "$good")"; grep -qF 'scratch dir is not a writable directory' <<<"$r" || return 1
+  r="$(gg_reasons_of "$lib" "$work/nodiff" "$BASE" "$HEAD" 1 "$work")"; grep -qF 'could not read the diff file' <<<"$r" || return 1
+  r="$(gg_reasons_of "$lib" "$work" "$BASE" "$HEAD" 1 "$work")"; grep -qF 'could not read the diff file' <<<"$r" || return 1
+  # permission cases, skipped where chmod changes nothing (root)
+  mkdir -p "$work/ro"; chmod 500 "$work/ro"; cp "$good" "$work/unreadable"; chmod 000 "$work/unreadable"
+  if [ -w "$work/ro" ] || [ -r "$work/unreadable" ]; then
+    echo "skip: chmod does not restrict access here (running as root?); the permission cases of gg_scan are not run"
+  else
+    r1="$(gg_reasons_of "$lib" "$good" "$BASE" "$HEAD" 1 "$work/ro")"
+    r="$(gg_reasons_of "$lib" "$work/unreadable" "$BASE" "$HEAD" 1 "$work")"
+    chmod 700 "$work/ro"; chmod 600 "$work/unreadable"
+    grep -qF 'scratch dir is not a writable directory' <<<"$r1" && grep -qF 'could not read the diff file' <<<"$r" || return 1
+  fi
+  chmod 700 "$work/ro" 2>/dev/null; chmod 600 "$work/unreadable" 2>/dev/null
+  return 0
+}
 check_changed_300() {
   RUN_ENV=(GH_CHANGED=300); stopped "$1" unrelated "300 or more"
   local r=$?; RUN_ENV=(); return $r
@@ -569,7 +625,7 @@ else echo "FAIL: control: gh=$(PATH="$stub:$PATH" command -v gh) rc=$rc out=$out
 for c in settings allowed_tools new_skill body_only unrelated diff_fail agent empty fallback_pin \
   cmd_fm agent_sub blank_first symlink symlink_other multi rename_settings rename_skill copy_skill head_404 \
   settings_names big_body deleted_skill mode_settings mode_readme binary quoted weird_line \
-  preamble hunk_dash view_fail view_null moved_base slash_base bad_branch ref_fail tip_null compare_range truncated changed_nan changed_300; do
+  preamble hunk_dash enc_path gg_args view_fail view_null moved_base slash_base bad_branch ref_fail tip_null compare_range truncated changed_nan changed_300; do
   if "check_$c" "$bindir"; then echo "ok: gh-automerge gate: $c"
   else echo "FAIL: gh-automerge gate: $c rc=$rc out=$out merges=$(cat "$work/merges")"; fail=1; fi
 done
@@ -603,6 +659,20 @@ mutant -f lib/grant-gate.sh nocompare check_allowed_tools 's/\[ "\$fb" = "\$fh" 
 # without frontmatter would otherwise stop it for another reason).
 mutant -f lib/grant-gate.sh nofmextract check_allowed_tools 's/^    NR == 1 { l = \$0;/    NR == 1 { exit 0; l = $0;/' \
   's/END { if (!open) exit 3; if (!closed) exit 2 }/END { }/'
+mutant noencode check_enc_path 's/ map(@uri) |//'
+# gg_scan's argument checks, each replaced by a no-op (a check split over two lines
+# keeps its second line, which then runs after `true ||`)
+mutant -f lib/grant-gate.sh noargcount check_gg_args 's/^  if \[ \$# -ne 5 \]; then/  if false; then/'
+mutant -f lib/grant-gate.sh nobasehex check_gg_args 's/\[\[ "\$gg_base" =~ \^\[0-9a-f\]{40}\$ \&\& /[[ /'
+mutant -f lib/grant-gate.sh noheadhex check_gg_args 's/ \&\& "\$gg_head" =~ \^\[0-9a-f\]{40}\$ \]\]/ ]]/'
+mutant -f lib/grant-gate.sh noexpectednum check_gg_args 's/^  \[\[ "\$gg_expected" =~ \^\[0-9\]+\$ \]\] \\$/  true \\/'
+mutant -f lib/grant-gate.sh noscratchcheck check_gg_args 's/^  \[ -d "\$gg_scratch" \] && \[ -w "\$gg_scratch" \] \\$/  true \\/'
+mutant -f lib/grant-gate.sh noscratchw check_gg_args 's/ \&\& \[ -w "\$gg_scratch" \]//'
+mutant -f lib/grant-gate.sh nodiffcheck check_gg_args 's/^  \[ -f "\$gg_diff" \] && \[ -r "\$gg_diff" \] \\$/  true \\/'
+mutant -f lib/grant-gate.sh nodiffr check_gg_args 's/ \&\& \[ -r "\$gg_diff" \]//'
+# the wrapper's own call of gg_scan, and its use of the reasons
+mutant noscancall check_settings 's/^gg_scan "\$tmp\/diff" .*/:/'
+mutant norefuse check_settings 's/^\[ "\${#gg_reasons\[@\]}" -eq 0 \] || gate_refuse "\${gg_reasons\[@\]}"$/true/'
 mutant nodifffail check_diff_fail 's/|| gate_refuse "could not read the diff/|| true "could not read the diff/'
 mutant -f lib/grant-gate.sh noempty check_empty 's/^  \[ "\$gg_nfiles" -gt 0 \] ||/  true ||/'
 mutant exit1 check_settings 's/^  exit 5$/  exit 1/'

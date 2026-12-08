@@ -11,10 +11,9 @@
 # not read from the environment): the directory holding <OWNER>/<NAME>/workflow.
 # Defines gg_fetch_file for grant-gate.sh.
 #
-# Every failure goes through gra_die, which prints the reason to stderr and exits
-# with its code: 1 unexpected (arguments, gh failure or output), 3 settings
-# unusable, 4 a gate refused, 5 the head is not <SHA>, 6 the workflow did not
-# start.
+# Every failure prints its reason to stderr and exits with one of these codes:
+# 1 unexpected (arguments, gh failure or output), 3 settings unusable, 4 a gate
+# refused, 5 the head is not <SHA>, 6 the workflow did not start.
 
 gra_me=gh-request-approval
 gra_config_root=""

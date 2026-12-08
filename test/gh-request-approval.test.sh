@@ -71,7 +71,7 @@ case "$1 $2" in
     # the query must ask for each thread's first comment (its author decides who
     # started the thread); a query that does not is a different request
     case "$*" in *'comments(first:1)'*) ;; *) echo "gh stub: graphql query lacks comments(first:1)" >&2; exit 99 ;; esac
-    pop threads ;;
+    pop threads; exit "$(cat "$GRA_STATE/threads_rc")" ;;
   "api repos/"*/branches/*) emit "{\"commit\":{\"sha\":\"$(cat "$GRA_STATE/branch_sha")\"}}" ;;
   "api repos/"*compare/*)
     # head_after_compare: the PR's head moves while the compare is being read
@@ -87,7 +87,9 @@ case "$1 $2" in
     esac ;;
   "api repos/"*/contents/*)
     # contents/<path>?ref=<sha> -> files/<sha>/<path>; a missing file is a 404
-    ep="${2#repos/*/*/contents/}"; f="$GRA_STATE/files/${ep##*\?ref=}/${ep%%\?ref=*}"
+    # (the path arrives percent-encoded; decoded here, so a file is found whether or not the caller encoded it)
+    ep="${2#repos/*/*/contents/}"; dp="${ep%%\?ref=*}"; dp="$(printf '%b' "${dp//%/\\x}")"
+    f="$GRA_STATE/files/${ep##*\?ref=}/$dp"
     [ -f "$f" ] && { cat "$f"; exit 0; }
     echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
   "pr view")
@@ -144,6 +146,7 @@ reset_state() {
   echo "$base_sha" >"$state/branch_sha"
   printf '%s\n' "$no_threads" >"$state/threads"
   echo 0 >"$state/workflow_rc"
+  echo 0 >"$state/threads_rc"
   files_of docs/a.md
 }
 # pr_set <jq filter>: applies it to every queued PR-gate response (the PR fields gate 1 reads).
@@ -241,6 +244,18 @@ ck_enabled() {  # --enabled: 0 with the workflow file, 4 without, 3 unusable; ne
   [ "$rc" -eq 3 ] || return 1
   reset_state; rm "$conf/workflow"; mkdir "$conf/workflow"; gra "$1" -- --enabled
   [ "$rc" -eq 3 ] || return 1
+  # the repo's settings path is a regular file, not a directory
+  reset_state; rm -r "$conf"; : >"$conf"; gra "$1" -- --enabled
+  [ "$rc" -eq 3 ] && grep -q 'is not a directory' "$tmp/err" || return 1
+  # an unreadable workflow file (skipped where chmod 000 changes nothing, as above)
+  reset_state; chmod 000 "$conf/workflow"
+  if [ -r "$conf/workflow" ]; then
+    chmod 600 "$conf/workflow"
+    echo "skip: $conf/workflow is readable despite chmod 000 (running as root?); the unreadable-file case is not run"
+  else
+    gra "$1" -- --enabled; local r5=$rc; chmod 600 "$conf/workflow"
+    [ "$r5" -eq 3 ] && grep -q 'cannot read' "$tmp/err" || return 1
+  fi
   # a leftover file other than `workflow` plays no part
   reset_state; printf 'nothing/\n' >"$conf/paths"; gra "$1" -- 42 "$sha"
   [ "$rc" -eq 0 ] && started || return 1
@@ -265,6 +280,8 @@ ck_human() {  # human threads / CHANGES_REQUESTED -> 4; bot ones and resolved on
   local t
   for t in "$(thread_json false User)" "$(review_json CHANGES_REQUESTED User)" \
            "$(review_json CHANGES_REQUESTED null)" "$(review_json CHANGES_REQUESTED Bot)" \
+           "$(jq -c '.data.repository.pullRequest.reviewThreads.nodes = [{isResolved:false,comments:{nodes:[{author:null}]}}]' <<<"$no_threads")" \
+           "$(jq -c '.data.repository.pullRequest.reviewThreads.nodes = [{isResolved:false,comments:{nodes:[]}}]' <<<"$no_threads")" \
            "$(jq -c '.data.repository.pullRequest.latestOpinionatedReviews.pageInfo.hasNextPage = true' <<<"$no_threads")" \
            "$(jq -c '.data.repository.pullRequest.reviewThreads.pageInfo.hasNextPage = true' <<<"$no_threads")"; do
     reset_state; printf '%s\n' "$t" >"$state/threads"; gra "$1" -- 42 "$sha"
@@ -348,6 +365,20 @@ ck_content_symlink() {  # a symlink, whatever its name
   printf '%s\n' 'diff --git a/docs/link b/docs/link' 'new file mode 120000' 'index 0000000..2222222' \
     '--- /dev/null' '+++ b/docs/link' '@@ -0,0 +1 @@' '+../elsewhere' >"$state/diff"
   gra "$1" -- 42 "$sha"; refused_grant 'symlink (mode 120000)'
+}
+ck_content_encoding() {  # a path with a space and '#' is fetched percent-encoded, per segment
+  local sp='dot/claude/skills/a b#c/SKILL.md'
+  reset_state; files_of "$sp"
+  printf -- '---\nname: foo\n---\nold\n' | put "$base_sha" "$sp"
+  printf -- '---\nname: foo\n---\nnew\n' | put "$sha" "$sp"
+  gra "$1" -- 42 "$sha"
+  [ "$rc" -eq 0 ] && started \
+    && grep -qF "contents/dot/claude/skills/a%20b%23c/SKILL.md?ref=$base_sha " "$tmp/log" \
+    && grep -qF "contents/dot/claude/skills/a%20b%23c/SKILL.md?ref=$sha " "$tmp/log"
+}
+ck_graphql_fail() {  # a failing graphql call with a well-formed body -> 1, no workflow
+  reset_state; echo 1 >"$state/threads_rc"; gra "$1" -- 42 "$sha"
+  [ "$rc" -eq 1 ] && ! started && grep -q 'review threads of #42) failed' "$tmp/err"
 }
 ck_content_count() {  # the diff must hold as many files as the compare lists
   reset_state; files_of docs/a.md docs/b.md; diff_block docs/a.md >"$state/diff"
@@ -485,7 +516,7 @@ ck_graphql_null() {  # a null pullRequest or a malformed connection is no review
     [ "$rc" -eq 1 ] && ! started || return 1
   done
 }
-checks="ck_mainroot ck_args ck_enabled ck_notenabled ck_pr_gate ck_human ck_paths ck_content_settings ck_content_frontmatter ck_content_fetch_fail ck_content_symlink ck_content_count ck_diff_fail ck_head ck_workflow_fail ck_stops ck_calls ck_compare_pin ck_login ck_repoview ck_graphql_null ck_pr_short ck_repohost ck_defaultbranch ck_compare_shape ck_defaultbranch_other ck_nomise"
+checks="ck_mainroot ck_args ck_enabled ck_notenabled ck_pr_gate ck_human ck_paths ck_content_settings ck_content_frontmatter ck_content_fetch_fail ck_content_symlink ck_content_encoding ck_graphql_fail ck_content_count ck_diff_fail ck_head ck_workflow_fail ck_stops ck_calls ck_compare_pin ck_login ck_repoview ck_graphql_null ck_pr_short ck_repohost ck_defaultbranch ck_compare_shape ck_defaultbranch_other ck_nomise"
 for c in $checks; do
   if "$c" "$bindir/lib"; then echo "ok: $c"
   else echo "FAIL: $c rc=$rc log=$(cat "$tmp/log") err=$(cat "$tmp/err")"; fail=1; fi
@@ -570,6 +601,13 @@ expect_broken nomisecheck 's|if \[ -e "\$root/mise.gh.local.toml" \]|if false|' 
 expect_broken nobrokenfile 's|if \[ -L "\$workflow" \]; then gra_die 3|if false; then gra_die 3|' ck_enabled
 expect_broken nobrokendir 's|elif \[ -L "\$dir" \]; then|elif false; then|' ck_enabled
 expect_broken nosearchparent 's|if \[ -d "\$p" \] && \[ ! -x "\$p" \]; then|if false; then|' ck_enabled
+expect_broken nodirisfile 's|elif \[ -e "\$dir" \]; then|elif false; then|' ck_enabled
+# the unreadable workflow is also stopped by grep's own failure and the name check
+# below it (a triple guard), so the first guard's exit code is what is mutated
+expect_broken noreadablewf 's|gra_die 3 "cannot read \$workflow"|gra_die 7 "cannot read $workflow"|' ck_enabled
+expect_broken nodeletedauthor 's|__typename // "") != "Bot"|__typename // "Bot") != "Bot"|' ck_human
+expect_broken nographqlrc 's,|| gra_die 1 "gh api graphql (review threads of #\$3) failed",|| true,' ck_graphql_fail
+expect_broken noencode 's/ map(@uri) |//' ck_content_encoding
 expect_broken noshapecheck 's#error("unexpected review state shape")#"0 0"#' ck_graphql_null
 # the head is read before the paths and not again: the move during the compare goes unseen
 expect_broken headbeforepaths '/^  head="\$(gh_mise pr view/,/gra_die 5/d;/^  gra_check_paths "\$nwo"/i\  head="$(gh_mise pr view "$pr" -R "$nwo" --json headRefOid --jq .headRefOid)"; [ "$head" = "$sha" ] || gra_die 5 moved' ck_head

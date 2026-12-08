@@ -9,7 +9,7 @@ set -euo pipefail
 # append --admin or other protection-bypassing flags. This lets the merge grant be
 # allowlisted narrowly as `Bash(gh-automerge *)` instead of the broad `gh pr merge *`.
 # Before that call the grant gate below reads the PR (`gh pr view` and `gh api`
-# for the compare diff and the file contents, all read-only).
+# for the base branch tip, the compare diff and the file contents, all read-only).
 #
 # Clean-status fallback: GitHub's enablePullRequestAutoMerge refuses a PR whose
 # mergeStateStatus is CLEAN with "Pull request is in clean status" -- there is
@@ -35,7 +35,7 @@ set -euo pipefail
 # the newer base and then reverted a frontmatter change from it would not show that
 # file in a compare from the snapshot. A frontmatter change landed on the base after the
 # tip was read is the one case left; it is over-detected or the count check stops it.
-# The settings files and frontmatter are all it judges; the rest is covered by a
+# The settings files, frontmatter and symlinks are all it judges; the rest is covered by a
 # convention on the human side (a PR that changes grants is merged only after a
 # human approves it), not by this wrapper, and the range of the gate is not
 # widened here.
