@@ -211,7 +211,7 @@ worktree 作成（`<main-top>/.worktrees/<name>`）・`git fetch`・base 解決�
 
 `codex-review`（[codex-specialist-review.md](codex-specialist-review.md)）の安全設計を踏襲し、read-only・ephemeral・構造化出力固定の異種 agent 呼び出しラッパー `bin/agent-review-once` を設ける。
 
-- 用途: `pr-review-loop` の専門レビュー / 判定役（`AGENT_ROLE_REVIEW=opposite`）および `second-opinion`（`AGENT_ROLE_SECOND_OPINION=opposite`）で異種 agent を単発実行する。
+- 用途: `pr-review-loop` の専門レビュー / レビュー役（`AGENT_ROLE_REVIEW=opposite`）および `second-opinion`（`AGENT_ROLE_SECOND_OPINION=opposite`）で異種 agent を単発実行する。
 - allowlist 境界: 素の `agy -p *` / `claude -p *` は allow せず、`agent-review-once *` のみを allow する。
 - read-only と構造化出力: `agy` 側は `env -u TMUX_PANE AGENT_QUEUE_IGNORE=1 agy --sandbox --settings '{"permissions":{"deny":["write_file(*)"]}}' --output-format json --json-schema <schema> -p "<prompt>"` で実行する（`--mode plan` はソフト延期のためハード境界に使わない）。
 - 独立性: PR 番号や一時ディレクトリ配下のブリーフファイルのみを受け取り、author の意図や HOW を渡さない。

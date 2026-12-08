@@ -1,8 +1,12 @@
 # 専門レビューの codex 並走
 
+> **現在の状態**: `pr-review-loop` からの既定並走は終了し、現在は `--since <sha>` 指定時の増分範囲計算
+> （`codex-review --new-dir` / `--increment`）のみ `pr-review-loop` から呼び出している。`bin/codex-review` /
+> `bin/codex-review-tally` 本体は残置しており、以下はその設計仕様である。
+
 `pr-review-loop` の 1 巡目の専門レビュー（手順 2.a-0.5）で、pr-review-toolkit の agent と同じ観点の
-codex レビューを並走させ、判定役がどちらの指摘を採用したかをローカルのログに貯める仕組みの設計。
-手順は `dot/claude/skills/pr-review-loop/SKILL.md` 手順 2.a-0.5、各コマンドの契約（入力・出力・
+codex レビューを並走させ、レビュー役がどちらの指摘を採用したかをローカルのログに貯める仕組みの設計。
+増分範囲計算の呼び出しは `dot/claude/skills/pr-review-loop/SKILL.md` 手順 2.a-0.5、各コマンドの契約（入力・出力・
 終了コード）は `bin/codex-review` と `bin/codex-review-tally` のヘッダが正典である。
 
 ## 目的
@@ -11,7 +15,7 @@ codex レビューを並走させ、判定役がどちらの指摘を採用し�
 委譲 session の実測では、1 巡目の専門レビュー（toolkit の agent はすべて opus）が全体の約 10〜40% を
 占める。ただし置き換えてレビューが劣化するなら採らない。そこで今は codex を toolkit と**並走**させ、
 置き換えたときに何を失い何を得るかのデータを貯める。toolkit 側を外すかはデータを見て人間が判断し、
-別 PR で行う。判定役・修正役の codex 化は対象外である。
+別 PR で行う。レビュー役・修正役の codex 化は対象外である。
 
 同じ判断のために、codex へ渡す prompt の版も比べる。codex の 1 回は重く（input が 1 回あたり
 多くは数百万 token）、5 時間枠が尽きて比較が欠けることがある。規約を全部読ませる今の prompt
@@ -24,7 +28,7 @@ codex レビューを並走させ、判定役がどちらの指摘を採用し�
 選んだ全観点を 1 回の `codex exec` で見させる（1 PR 1 回）。観点の選び方は toolkit agent と同じ基準を
 共有し、観点の定義も toolkit の agent 定義（インストール済みの版の本文）を観点ごとの見出しの下に
 並べて codex に渡す。各 finding には要求した観点のどれで見つけたか（`perspective`）を必須で書かせ、
-orchestrator はそれで `codex:<観点>` の見出しに分けて判定役へ渡す。比較は判定役が `source` に写した
+orchestrator はそれで `codex:<観点>` の見出しに分けてレビュー役へ渡す。比較はレビュー役が `source` に写した
 見出しから数えるので、1 回にまとめても観点単位で toolkit と突き合わせられる。
 
 退けた案は 2 つある。観点ごとに `codex exec` を 1 回ずつ並列に走らせる案は、1 回の codex が 1 観点に
@@ -41,7 +45,7 @@ Claude 側の Bash 呼び出し数本の削減だけなので採らない。
 既存 PR に修正を積んで loop を回し直すとき（`pr-review-loop` に `--since <sha>` が渡されたとき）は、
 toolkit も codex も範囲を「`<sha>` の後に PR が足した分」に絞る。前の周回でレビュー済みの部分に全観点を
 掛け直すと、修正を積むたびに codex の枠を 1 巡目と同じだけ消費するため。増分の外への影響は PR 全体を
-見る判定役が拾う。
+見るレビュー役が拾う。
 増分は `git diff <sha> <head>` ではない。再委譲は base を PR へ merge するので、その diff には base 側の
 無関係な変更が混ざり、PR 全体より大きくなりうる。増分は `<sha>` に今回取り込んだ base を merge した
 tree（`git merge-tree --write-tree <sha> <merge-base(head, origin/<base>)>`）と head の差分で、PR 側の
@@ -140,7 +144,7 @@ diff と変更ファイル一覧を書く）が toolkit 側へ渡す範囲が同
   `~/.config` のような場所へ向けられるため
 
 既知の限界: 読める範囲は絞ったが、checkout と規約は読める。PR の title や diff に仕込まれた指示で
-codex がそれらの中身を findings に書く経路は残り、findings は判定役を経て PR 上の記録へ写りうる。
+codex がそれらの中身を findings に書く経路は残り、findings はレビュー役を経て PR 上の記録へ写りうる。
 git common dir を許すので、linked worktree からは main checkout の `.git`（`config` を含む）も読める。
 codex の release dir は `~/.codex` 配下にありうるので、その dir はコマンドから読めるが、readable root
 （checkout・`<config>` の規約・plugin dir）が codex の認証ファイルを含まない限り、`~/.codex` の
@@ -188,15 +192,15 @@ stderr に出して `/tmp` に作る。未設定なら黙って `/tmp` に作る
 
 ## 比較の数え方
 
-`codex-review-tally` は 1 巡目の判定 verdict から、採用された指摘（`findings_to_fix` の全件と、
-`findings_gated` のうち `blocker: true` のもの）を `source` の出所で分ける。判定役には、toolkit と
+`codex-review-tally` は 1 巡目のレビュー verdict から、採用された指摘（`findings_to_fix` の全件と、
+`findings_gated` のうち `blocker: true` のもの）を `source` の出所で分ける。レビュー役には、toolkit と
 codex が同じ問題を指摘したら 1 項目にまとめて `source` に両方を書かせる。この指示は比較を `source`
 から数えるためのもので、比較を行わない構成では不要になる。
 
 比較は両側とも成功した観点の組だけで行う。codex 側で成功した観点は、その 1 回の実行が成功したときの
 要求した観点の全部で、失敗したときは無い。片側が失敗した観点の指摘は `unpaired` として件数だけ数え、
 toolkit だけ / codex だけには入れない。codex の失敗が「codex の取りこぼし」に数えられて判断が
-偏るのを防ぐため。同じ理由で、orchestrator は toolkit と codex の両方の終了を待ってから判定役へ
+偏るのを防ぐため。同じ理由で、orchestrator は toolkit と codex の両方の終了を待ってからレビュー役へ
 進む（待たないと遅い側が恒常的に落ちる）。
 
 読み方は次のとおり。

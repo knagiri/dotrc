@@ -153,7 +153,7 @@ crawler が見ないので、人が close する。close の成立条件の限�
 - **勤務先由来の具体名が public に出る経路は、委譲先の PR だけ。** 観測を読んだ委譲先が内容を
   PR 本文・title・commit message・差分・branch 名へ写すと、public に載る。`task-<N>-<slug>` の
   slug は issue の title から作られやすい。issue repo の名前と issue の URL も public に出さない。
-  守りは 3 つある。dotrc の `CLAUDE.md` の規約、`pr-review-loop` の判定役が PR 本文・title・
+  守りは 3 つある。dotrc の `CLAUDE.md` の規約、`pr-review-loop` のレビュー役が PR 本文・title・
   branch 名・commit message・差分に具体名・issue 番号・issue repo の名前・issue の URL が無いかを
   見ること、人の merge。issue 側は private なので、観測の title と本文は具体名を含んでよいが、
   機構で書く習慣は残す
@@ -217,7 +217,7 @@ form を正典にすると本文骨格をラッパーへ再実装することに
   事前承認を足すだけで制限しない。手順から外れて素の gh で読むと、`-R` を付け忘れた場合に cwd の
   public な dotrc の同番号 issue を読みうる（読むだけで書けない）。振り分けの `claude -p` は
   `GH_REPO` を issue repo に向けて、この読み取りが public repo に落ちないようにしている
-- 委譲先が観測の内容を PR へ写す経路は、規約・判定役の観点・人の merge で守るだけで、機械的な
+- 委譲先が観測の内容を PR へ写す経路は、規約・レビュー役の観点・人の merge で守るだけで、機械的な
   歯止めが無い
 
 ## setup（人間が 1 回実行する）
