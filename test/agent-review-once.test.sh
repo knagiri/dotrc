@@ -227,7 +227,7 @@ else
   nope "--increment empty (rc=$rc out=$out err=$err)"
 fi
 
-orphan_sha="$(git -C "$repo" commit-tree -m "orphan" "$(git -C "$repo" rev-parse HEAD^{tree})")"
+orphan_sha="$(git -C "$repo" commit-tree -m "orphan" "$(git -C "$repo" rev-parse 'HEAD^{tree}')")"
 run_once -- --increment 42 "$orphan_sha" "$incdir"
 if [ "$rc" -eq 7 ] && [ -z "$out" ] && grep -q '^agent-review-once: failure: since:' <<<"$err"; then
   pass "--increment returns 7 (since) when commit is not an ancestor"
