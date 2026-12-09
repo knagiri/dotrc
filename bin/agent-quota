@@ -1,0 +1,860 @@
+#!/usr/bin/env bash
+# agent-quota -- collect, inspect, alert on, and prune account-level quota
+# utilization across Claude Code and Antigravity CLI (agy).
+#
+# Subcommands:
+#   agent-quota collect [--source all|agy|claude]
+#   agent-quota status [--days N] [--json]
+#   agent-quota check [--dry-run] [--no-issue] [--exit-code]
+#   agent-quota prune [--keep-days N]
+#
+# State files under ${AGENT_QUOTA_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/dotrc}:
+#   quota-history.jsonl     Unified JSONL history (Claude Code and agy)
+#   quota-history.lock      flock lockfile for concurrent appends/prunes
+#   quota-alert-state.json  Deduplication ledger for filed alerts (30-day retention)
+#
+# Thresholds are resolved via bin/lib/dotrc-config.sh (env -> ~/.config/dotrc/config -> default).
+set -euo pipefail
+
+here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+# shellcheck source=bin/lib/dotrc-config.sh
+. "$here/lib/dotrc-config.sh"
+
+usage() {
+  cat >&2 <<'EOF'
+usage: agent-quota <subcommand> [options]
+
+subcommands:
+  collect [--source all|agy|claude]
+  status  [--days N] [--json]
+  check   [--dry-run] [--no-issue] [--exit-code]
+  prune   [--keep-days N]
+EOF
+  exit "${1:-1}"
+}
+
+resolve_state_dir() {
+  printf '%s\n' "${AGENT_QUOTA_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/dotrc}"
+}
+
+resolve_now() {
+  if [ -n "${AGENT_QUOTA_NOW:-}" ]; then
+    if [[ ! "${AGENT_QUOTA_NOW}" =~ ^[0-9]+$ ]]; then
+      echo "agent-quota: AGENT_QUOTA_NOW must be a non-negative integer epoch (got: ${AGENT_QUOTA_NOW})" >&2
+      return 1
+    fi
+    printf '%s\n' "${AGENT_QUOTA_NOW}"
+  else
+    date +%s
+  fi
+}
+
+resolve_host() {
+  if [ -n "${AGENT_QUOTA_HOST:-}" ]; then
+    printf '%s\n' "${AGENT_QUOTA_HOST}"
+  else
+    hostname -s 2>/dev/null || hostname 2>/dev/null || printf 'unknown\n'
+  fi
+}
+
+require_num() {
+  local name="$1" val="$2"
+  if [[ ! "$val" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+    echo "agent-quota: $name must be a non-negative number (got: $val)" >&2
+    return 1
+  fi
+}
+
+require_int() {
+  local name="$1" val="$2"
+  if [[ ! "$val" =~ ^[0-9]+$ ]]; then
+    echo "agent-quota: $name must be a non-negative integer (got: $val)" >&2
+    return 1
+  fi
+}
+
+with_history_lock() {
+  local state_dir="$1"
+  shift
+  local lock_file="$state_dir/quota-history.lock"
+  if command -v flock >/dev/null 2>&1; then
+    local lock_fd rc=0
+    exec {lock_fd}>"$lock_file"
+    flock "$lock_fd"
+    "$@" || rc=$?
+    exec {lock_fd}>&-
+    return "$rc"
+  else
+    "$@"
+  fi
+}
+
+# --- collect ------------------------------------------------------------------
+
+collect_append_locked() {
+  local history_file="$1" records="$2"
+  if [ -s "$history_file" ] && [ -n "$(tail -c 1 "$history_file" 2>/dev/null)" ]; then
+    printf '\n' >>"$history_file"
+  fi
+  printf '%s\n' "$records" >>"$history_file"
+}
+
+collect_agy() {
+  local now="$1" host="$2"
+  local agy_bin="${AGY_BIN:-agy}"
+  if ! command -v "$agy_bin" >/dev/null 2>&1; then
+    echo "agent-quota collect (agy): command not found: $agy_bin" >&2
+    return 1
+  fi
+
+  local raw
+  if ! raw="$("$agy_bin" usage --json)"; then
+    echo "agent-quota collect (agy): '$agy_bin usage --json' failed" >&2
+    return 1
+  fi
+
+  local status_ok
+  if ! status_ok="$(printf '%s' "$raw" | jq -r '
+    if type != "object" then "not-object"
+    elif .status != "SUCCESS" then "bad-status:\(.status // "null")"
+    elif (.command.data.groups | type) != "array" then "missing-groups"
+    else "ok" end
+  ' 2>/dev/null)"; then
+    echo "agent-quota collect (agy): invalid JSON from '$agy_bin usage --json'" >&2
+    return 1
+  fi
+
+  if [ "$status_ok" != "ok" ]; then
+    echo "agent-quota collect (agy): unexpected payload from '$agy_bin usage --json' ($status_ok)" >&2
+    return 1
+  fi
+
+  local records
+  if ! records="$(printf '%s' "$raw" | jq -ce \
+    --argjson now "$now" \
+    --arg host "$host" '
+    ($now | todate) as $ts
+    | [
+        .command.data.groups[]
+        | select(type == "object" and (.buckets | type) == "array")
+        | .buckets[]
+        | select(type == "object" and (.id | type) == "string" and (.id | length) > 0 and (.remaining_fraction | type) == "number")
+        | {
+            ts: $ts,
+            host: $host,
+            source: "agy",
+            bucket: .id,
+            used_pct: ((((1 - .remaining_fraction) * 10000) | round / 100) | if . < 0 then 0 elif . > 100 then 100 else . end),
+            resets_at: (
+              if (.reset_time | type) == "string" and (.reset_time | length) > 0 and .reset_time != "1970-01-01T00:00:00Z" then
+                .reset_time
+              else null end
+            )
+          }
+      ]
+    | if length == 0 then error("no valid buckets found") else .[] end
+  ' 2>/dev/null)"; then
+    echo "agent-quota collect (agy): no valid buckets in '$agy_bin usage --json' response" >&2
+    return 1
+  fi
+
+  printf '%s\n' "$records"
+}
+
+collect_claude() {
+  local now="$1" host="$2"
+  local claude_bin="${CLAUDE_BIN:-claude}"
+  if ! command -v "$claude_bin" >/dev/null 2>&1; then
+    echo "agent-quota collect (claude): command not found: $claude_bin" >&2
+    return 1
+  fi
+
+  local raw
+  if ! raw="$(TZ=UTC "$claude_bin" -p "/usage" --output-format json --no-session-persistence)"; then
+    echo "agent-quota collect (claude): '$claude_bin -p /usage' failed" >&2
+    return 1
+  fi
+
+  local status_ok
+  if ! status_ok="$(printf '%s' "$raw" | jq -r '
+    if type != "object" then "not-object"
+    elif .is_error != false then "is-error:\(.is_error // "null")"
+    elif (.result | type) != "string" or (.result | length) == 0 then "missing-result"
+    else "ok" end
+  ' 2>/dev/null)"; then
+    echo "agent-quota collect (claude): invalid JSON from '$claude_bin -p /usage'" >&2
+    return 1
+  fi
+
+  if [ "$status_ok" != "ok" ]; then
+    echo "agent-quota collect (claude): unexpected payload from '$claude_bin -p /usage' ($status_ok)" >&2
+    return 1
+  fi
+
+  local records
+  if ! records="$(printf '%s' "$raw" | TZ=UTC jq -ce \
+    --argjson now "$now" \
+    --arg host "$host" '
+    def cap($re):
+      [capture($re)] | .[0];
+
+    def month_index:
+      {Jan:0, Feb:1, Mar:2, Apr:3, May:4, Jun:5, Jul:6, Aug:7, Sep:8, Oct:9, Nov:10, Dec:11}[.];
+
+    def to_24h($h_str; $m_str; $ampm):
+      ($h_str | tonumber) as $h
+      | (if ($m_str // "") == "" then 0 else ($m_str | tonumber) end) as $m
+      | if ($h < 1 or $h > 12) then error("invalid 12h hour: \($h_str)")
+        elif ($m < 0 or $m > 59) then error("invalid minute: \($m_str)")
+        else
+          {
+            h: (if $ampm == "am" then (if $h == 12 then 0 else $h end)
+                elif $ampm == "pm" then (if $h == 12 then 12 else $h + 12 end)
+                else error("invalid am/pm: \($ampm)") end),
+            m: $m
+          }
+        end;
+
+    # Returns UTC epoch or null if (y, m0, d) is not a valid calendar date
+    # (guards against mktime silently rolling over e.g. Feb 29 in non-leap years).
+    def make_utc_epoch($y; $m0; $d; $h; $min):
+      if ($d < 1 or $d > 31) then null
+      else
+        ([$y, $m0, $d, $h, $min, 0, 0, 0] | mktime) as $ep
+        | ($ep | gmtime) as $rt
+        | if $rt[0] == $y and $rt[1] == $m0 and $rt[2] == $d and $rt[3] == $h and $rt[4] == $min then
+            $ep
+          else
+            null
+          end
+      end;
+
+    def parse_resets($text; $now_ep):
+      ($text | sub("^\\s+"; "") | sub("\\s+$"; "") | sub("\\.$"; "")) as $s
+      | if $s == "" then error("empty resets clause")
+        else
+          ($now_ep | gmtime) as $ng
+          | ($ng[0]) as $cur_year
+          | ($s | cap("^(?<mon>[A-Za-z]{3})\\s+(?<day>[0-9]{1,2}),\\s*(?<year>[0-9]{4}),?\\s+(?<hour>[0-9]{1,2})(?::(?<min>[0-9]{2}))?(?<ampm>am|pm)\\s*\\(UTC\\)$")) as $m_full
+          | ($s | cap("^(?<mon>[A-Za-z]{3})\\s+(?<day>[0-9]{1,2}),?\\s+(?<hour>[0-9]{1,2})(?::(?<min>[0-9]{2}))?(?<ampm>am|pm)\\s*\\(UTC\\)$")) as $m_md
+          | ($s | cap("^(?<hour>[0-9]{1,2})(?::(?<min>[0-9]{2}))?(?<ampm>am|pm)\\s*\\(UTC\\)$")) as $m_time
+          | if $m_full != null then
+              ($m_full.mon | month_index) as $m0
+              | if $m0 == null then error("unknown month in resets: \($s)") else . end
+              | to_24h($m_full.hour; $m_full.min; $m_full.ampm) as $hm
+              | make_utc_epoch($m_full.year | tonumber; $m0; $m_full.day | tonumber; $hm.h; $hm.m) as $ep
+              | if $ep == null then error("invalid date in resets: \($s)") else ($ep | todate) end
+            elif $m_md != null then
+              ($m_md.mon | month_index) as $m0
+              | if $m0 == null then error("unknown month in resets: \($s)") else . end
+              | to_24h($m_md.hour; $m_md.min; $m_md.ampm) as $hm
+              | ($m_md.day | tonumber) as $day
+              | (
+                  make_utc_epoch($cur_year; $m0; $day; $hm.h; $hm.m)
+                  // make_utc_epoch($cur_year + 1; $m0; $day; $hm.h; $hm.m)
+                ) as $cand
+              | if $cand == null then error("invalid date in resets: \($s)") else . end
+              | (
+                  if $cand < ($now_ep - 86400) then
+                    make_utc_epoch($cur_year + 1; $m0; $day; $hm.h; $hm.m)
+                  elif $cand > ($now_ep + (180 * 86400)) then
+                    make_utc_epoch($cur_year - 1; $m0; $day; $hm.h; $hm.m)
+                  else
+                    $cand
+                  end
+                ) as $final_ep
+              | if $final_ep == null then error("invalid adjusted date in resets: \($s)") else ($final_ep | todate) end
+            elif $m_time != null then
+              to_24h($m_time.hour; $m_time.min; $m_time.ampm) as $hm
+              | make_utc_epoch($cur_year; $ng[1]; $ng[2]; $hm.h; $hm.m) as $cand
+              | if $cand == null then error("invalid time in resets: \($s)")
+                elif $cand < ($now_ep - 300) then (($cand + 86400) | todate)
+                else ($cand | todate) end
+            else
+              error("unrecognized resets format: \($s)")
+            end
+        end;
+
+    def parse_line($bucket; $rest; $ts; $host; $now_ep):
+      ($rest | cap("^(?<pct>-?[0-9]+(?:\\.[0-9]+)?)%\\s+used(?<tail>.*)$")) as $pm
+      | if $pm == null then error("cannot parse used_pct for \($bucket): \($rest)") else . end
+      | ($pm.pct | tonumber) as $raw_pct
+      | if ($raw_pct < 0 or $raw_pct > 100) then error("used_pct out of range for \($bucket): \($raw_pct)") else . end
+      | (($raw_pct * 100) | round / 100) as $pct
+      | (
+          ($pm.tail | sub("^\\s*"; "") | sub("\\s*$"; "")) as $tail
+          | if $tail == "" then null
+            else
+              ($tail | cap("resets\\b(?<r>.*)$")) as $rm
+              | if $rm == null then error("unrecognized trailing text for \($bucket): \($tail)")
+                else parse_resets($rm.r; $now_ep) end
+            end
+        ) as $resets_at
+      | {
+          ts: $ts,
+          host: $host,
+          source: "claude",
+          bucket: $bucket,
+          used_pct: $pct,
+          resets_at: $resets_at
+        };
+
+    ($now | todate) as $ts
+    | [
+        .result
+        | split("\n")[]
+        | sub("\r$"; "")
+        | sub("^ +"; "")
+        | sub(" +$"; "")
+        | if test("^Current session:") then
+            parse_line("claude-5h"; sub("^Current session:\\s*"; ""); $ts; $host; $now)
+          elif test("^Current week \\(all models\\):") then
+            parse_line("claude-7d"; sub("^Current week \\(all models\\):\\s*"; ""); $ts; $host; $now)
+          else
+            empty
+          end
+      ]
+    | if (map(.bucket) | unique | length) != length then
+        error("duplicate claude usage bucket lines")
+      elif (any(.bucket == "claude-7d") | not) then
+        error("missing required '\''Current week (all models):'\'' line")
+      else
+        .[]
+      end
+  ')"; then
+    echo "agent-quota collect (claude): failed to parse '$claude_bin -p /usage' output" >&2
+    return 1
+  fi
+
+  printf '%s\n' "$records"
+}
+
+cmd_collect() {
+  local source="all"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -h|--help) usage 0 ;;
+      --source)  [ $# -ge 2 ] || usage 1; source="$2"; shift 2 ;;
+      *) echo "agent-quota collect: unknown argument: $1" >&2; usage 1 ;;
+    esac
+  done
+
+  case "$source" in
+    all|agy|claude) ;;
+    *)
+      echo "agent-quota collect: unsupported --source '$source' (expected: all, agy, or claude)" >&2
+      return 1
+      ;;
+  esac
+
+  local now host state_dir history_file
+  now="$(resolve_now)"
+  host="$(resolve_host)"
+  state_dir="$(resolve_state_dir)"
+  history_file="$state_dir/quota-history.jsonl"
+
+  local had_error=0 all_records="" part_records=""
+
+  if [ "$source" = "all" ] || [ "$source" = "agy" ]; then
+    if part_records="$(collect_agy "$now" "$host")"; then
+      if [ -n "$all_records" ]; then
+        all_records+=$'\n'"$part_records"
+      else
+        all_records="$part_records"
+      fi
+    else
+      had_error=1
+    fi
+  fi
+
+  if [ "$source" = "all" ] || [ "$source" = "claude" ]; then
+    if part_records="$(collect_claude "$now" "$host")"; then
+      if [ -n "$all_records" ]; then
+        all_records+=$'\n'"$part_records"
+      else
+        all_records="$part_records"
+      fi
+    else
+      had_error=1
+    fi
+  fi
+
+  if [ -n "$all_records" ]; then
+    mkdir -p "$state_dir"
+    with_history_lock "$state_dir" collect_append_locked "$history_file" "$all_records"
+  fi
+
+  return "$had_error"
+}
+
+# --- status -------------------------------------------------------------------
+
+cmd_status() {
+  local days=7 json_out=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -h|--help) usage 0 ;;
+      --days)    [ $# -ge 2 ] || usage 1; days="$2"; shift 2 ;;
+      --json)    json_out=1; shift ;;
+      *) echo "agent-quota status: unknown argument: $1" >&2; usage 1 ;;
+    esac
+  done
+
+  require_int "--days" "$days"
+  if [ "$days" -lt 1 ]; then
+    echo "agent-quota status: --days must be >= 1 (got: $days)" >&2
+    return 1
+  fi
+
+  local now state_dir history_file
+  now="$(resolve_now)"
+  state_dir="$(resolve_state_dir)"
+  history_file="$state_dir/quota-history.jsonl"
+
+  if [ ! -s "$history_file" ]; then
+    if [ "$json_out" = 1 ]; then
+      jq -cn --argjson now "$now" --argjson days "$days" \
+        '{now: ($now | todate), days: $days, buckets: []}'
+    else
+      echo "No quota history found ($history_file)."
+    fi
+    return 0
+  fi
+
+  local summary_json
+  summary_json="$(jq -Rn \
+    --argjson now "$now" \
+    --argjson days "$days" '
+    def parse_iso:
+      if type == "string" and length > 0 then (try fromdateiso8601 catch null) else null end;
+    def is_weekly:
+      . == "claude-7d" or . == "gemini-weekly" or . == "3p-weekly";
+    def round2:
+      ((. * 100) | round / 100);
+
+    ($now - ($days * 86400)) as $cutoff
+    | [
+        inputs
+        | fromjson?
+        | select(type == "object" and (.bucket | type) == "string" and (.used_pct | type) == "number")
+        | (.ts | parse_iso) as $te
+        | select($te != null)
+        | . + {ts_epoch: $te, resets_epoch: (.resets_at | parse_iso)}
+      ]
+    | if length == 0 then
+        {now: ($now | todate), days: $days, buckets: []}
+      else
+        {
+          now: ($now | todate),
+          days: $days,
+          buckets: (
+            group_by(.bucket)
+            | map(
+                sort_by(.ts_epoch) as $pts
+                | ($pts[-1]) as $last
+                | (
+                    if ($last.bucket | is_weekly) and $last.resets_epoch != null then
+                      ($last.resets_epoch - $now) as $rem
+                      | if $rem > 0 and $rem <= 604800 then
+                          (((604800 - $rem) / 604800) * 100 | round2)
+                        else null end
+                    else null end
+                  ) as $elapsed
+                | (if $elapsed != null then (($last.used_pct - $elapsed) | round2) else null end) as $pace
+                | (
+                    reduce $pts[] as $cur (
+                      {prev: null, items: []};
+                      (
+                        if .prev == null then 0
+                        elif ($cur.resets_at != null and .prev.resets_at != null and $cur.resets_at != .prev.resets_at) then
+                          $cur.used_pct
+                        elif $cur.used_pct < .prev.used_pct then
+                          $cur.used_pct
+                        else
+                          ($cur.used_pct - .prev.used_pct)
+                        end
+                      ) as $inc
+                      | .prev = $cur
+                      | if $cur.ts_epoch >= $cutoff then
+                          .items += [{date: ($cur.ts[0:10]), used_pct: $cur.used_pct, inc: $inc}]
+                        else . end
+                    )
+                    | .items
+                    | group_by(.date)
+                    | map({
+                        date: .[0].date,
+                        peak_pct: (map(.used_pct) | max | round2),
+                        delta_pct: ((map(.inc) | add // 0) | round2),
+                        samples: length
+                      })
+                  ) as $daily
+                | {
+                    bucket: $last.bucket,
+                    source: ($last.source // ""),
+                    host: ($last.host // ""),
+                    ts: $last.ts,
+                    used_pct: ($last.used_pct | round2),
+                    resets_at: $last.resets_at,
+                    elapsed_pct: $elapsed,
+                    pace_delta: $pace,
+                    daily: $daily
+                  }
+              )
+          )
+        }
+      end
+  ' <"$history_file")"
+
+  if [ "$json_out" = 1 ]; then
+    printf '%s\n' "$summary_json" | jq .
+    return 0
+  fi
+
+  local bucket_count
+  bucket_count="$(printf '%s' "$summary_json" | jq '.buckets | length')"
+  if [ "$bucket_count" -eq 0 ]; then
+    echo "No valid quota records found ($history_file)."
+    return 0
+  fi
+
+  printf '%s' "$summary_json" | jq -r '
+    def fmt_pct: if . == null then "-" else "\(.)%" end;
+    def fmt_pace:
+      if . == null then "-"
+      elif . >= 0 then "+\(.)pt"
+      else "\(.)pt" end;
+    "Quota Status (as of \(.now), window=\(.days)d)\n",
+    "Latest:",
+    "  BUCKET          SRC     USED     ELAPSED  PACE      RESETS_AT             UPDATED               HOST",
+    (.buckets[] |
+      "  \(.bucket + (" " * ([0, 15 - (.bucket | length)] | max))) \(.source + (" " * ([0, 7 - (.source | length)] | max))) \((.used_pct | fmt_pct) + (" " * ([0, 8 - ((.used_pct | fmt_pct) | length)] | max))) \((.elapsed_pct | fmt_pct) + (" " * ([0, 8 - ((.elapsed_pct | fmt_pct) | length)] | max))) \((.pace_delta | fmt_pace) + (" " * ([0, 9 - ((.pace_delta | fmt_pace) | length)] | max))) \((.resets_at // "-") + (" " * ([0, 21 - ((.resets_at // "-") | length)] | max))) \(.ts + (" " * ([0, 21 - (.ts | length)] | max))) \(.host)"
+    ),
+    "",
+    "Daily (last \(.days)d, peak / rollover-aware delta):",
+    (
+      [ .buckets[] | .bucket as $b | .daily[] | . + {bucket: $b} ]
+      | sort_by(.date, .bucket)
+      | if length == 0 then
+          "  (no records in window)"
+        else
+          "  DATE        BUCKET          PEAK     DELTA    SAMPLES",
+          (.[] |
+            "  \(.date)  \(.bucket + (" " * ([0, 15 - (.bucket | length)] | max))) \((.peak_pct | fmt_pct) + (" " * ([0, 8 - ((.peak_pct | fmt_pct) | length)] | max))) \((.delta_pct | fmt_pct) + (" " * ([0, 8 - ((.delta_pct | fmt_pct) | length)] | max))) \(.samples)"
+          )
+        end
+    )
+  '
+}
+
+# --- check --------------------------------------------------------------------
+
+save_alert_state_atomic() {
+  local state_dir="$1" alert_state_file="$2" next_state="$3"
+  mkdir -p "$state_dir"
+  local tmp_state
+  tmp_state="$(mktemp "$state_dir/.quota-alert-state.XXXXXX")"
+  if printf '%s\n' "$next_state" >"$tmp_state"; then
+    mv -f "$tmp_state" "$alert_state_file"
+  else
+    rm -f "$tmp_state"
+    return 1
+  fi
+}
+
+# Script-scoped so the EXIT trap can still clean up after set -e abort or signal.
+CHECK_BODY_FILE=""
+
+cmd_check() {
+  local dry_run=0 no_issue=0 exit_code_mode=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -h|--help)   usage 0 ;;
+      --dry-run)   dry_run=1; shift ;;
+      --no-issue)  no_issue=1; shift ;;
+      --exit-code) exit_code_mode=1; shift ;;
+      *) echo "agent-quota check: unknown argument: $1" >&2; usage 1 ;;
+    esac
+  done
+
+  local weekly_high_pct weekly_pace_margin weekly_pace_min_elapsed weekly_pace_min_used
+  local stale_hours
+  weekly_high_pct="$(dotrc_config AGENT_QUOTA_WEEKLY_HIGH_PCT 80)"
+  weekly_pace_margin="$(dotrc_config AGENT_QUOTA_WEEKLY_PACE_MARGIN 20)"
+  weekly_pace_min_elapsed="$(dotrc_config AGENT_QUOTA_WEEKLY_PACE_MIN_ELAPSED 15)"
+  weekly_pace_min_used="$(dotrc_config AGENT_QUOTA_WEEKLY_PACE_MIN_USED 30)"
+  stale_hours="$(dotrc_config AGENT_QUOTA_STALE_HOURS 24)"
+
+  require_num AGENT_QUOTA_WEEKLY_HIGH_PCT "$weekly_high_pct"
+  require_num AGENT_QUOTA_WEEKLY_PACE_MARGIN "$weekly_pace_margin"
+  require_num AGENT_QUOTA_WEEKLY_PACE_MIN_ELAPSED "$weekly_pace_min_elapsed"
+  require_num AGENT_QUOTA_WEEKLY_PACE_MIN_USED "$weekly_pace_min_used"
+  require_num AGENT_QUOTA_STALE_HOURS "$stale_hours"
+
+  local now state_dir history_file alert_state_file
+  now="$(resolve_now)"
+  state_dir="$(resolve_state_dir)"
+  history_file="$state_dir/quota-history.jsonl"
+  alert_state_file="$state_dir/quota-alert-state.json"
+
+  if [ ! -s "$history_file" ]; then
+    echo "agent-quota check: no quota history ($history_file); 0 alerts."
+    return 0
+  fi
+
+  local prev_state='{"alerts":{}}'
+  if [ -r "$alert_state_file" ]; then
+    prev_state="$(jq -c 'if type == "object" and (.alerts | type) == "object" then . else {alerts:{}} end' "$alert_state_file" 2>/dev/null || printf '{"alerts":{}}')"
+    [ -n "$prev_state" ] || prev_state='{"alerts":{}}'
+  fi
+
+  local eval_json
+  eval_json="$(jq -Rn \
+    --argjson now "$now" \
+    --argjson weekly_high_pct "$weekly_high_pct" \
+    --argjson weekly_pace_margin "$weekly_pace_margin" \
+    --argjson weekly_pace_min_elapsed "$weekly_pace_min_elapsed" \
+    --argjson weekly_pace_min_used "$weekly_pace_min_used" \
+    --argjson stale_hours "$stale_hours" \
+    --argjson prev_state "$prev_state" '
+    def parse_iso:
+      if type == "string" and length > 0 then (try fromdateiso8601 catch null) else null end;
+    def is_weekly:
+      . == "claude-7d" or . == "gemini-weekly" or . == "3p-weekly";
+    def round2:
+      ((. * 100) | round / 100);
+
+    ($now | todate) as $now_iso
+    | ($now_iso[0:10]) as $utc_date
+    | ($stale_hours * 3600) as $stale_sec
+    | ($now - (30 * 86400)) as $state_cutoff
+    | [
+        inputs
+        | fromjson?
+        | select(type == "object" and (.bucket | type) == "string" and (.used_pct | type) == "number")
+        | (.ts | parse_iso) as $te
+        | select($te != null)
+        | . + {ts_epoch: $te, resets_epoch: (.resets_at | parse_iso)}
+      ] as $all
+    | (
+        [
+          $all
+          | group_by(.bucket)[]
+          | sort_by(.ts_epoch) as $pts
+          | ($pts[-1]) as $last
+          | ($last.bucket) as $b
+          | (
+              if ($b | is_weekly) and (($now - $last.ts_epoch) <= $stale_sec) then
+                (
+                  if $last.used_pct + 1e-9 >= $weekly_high_pct then
+                    {
+                      rule: "weekly-high",
+                      bucket: $b,
+                      source: ($last.source // ""),
+                      used_pct: ($last.used_pct | round2),
+                      threshold: $weekly_high_pct,
+                      elapsed_pct: (
+                        if $last.resets_epoch != null and ($last.resets_epoch - $now) > 0 and ($last.resets_epoch - $now) <= 604800 then
+                          (((604800 - ($last.resets_epoch - $now)) / 604800) * 100 | round2)
+                        else null end
+                      ),
+                      resets_at: $last.resets_at,
+                      ts: $last.ts,
+                      dedup_key: "\($b)|weekly-high|\($last.resets_at // $utc_date)",
+                      detail: "used=\($last.used_pct | round2)% >= \($weekly_high_pct)%"
+                    }
+                  else empty end
+                ),
+                (
+                  if $last.resets_epoch != null then
+                    ($last.resets_epoch - $now) as $rem
+                    | if $rem > 0 and $rem <= 604800 then
+                        (((604800 - $rem) / 604800) * 100) as $el
+                        | if ($el + 1e-9 >= $weekly_pace_min_elapsed)
+                             and ($last.used_pct + 1e-9 >= $weekly_pace_min_used)
+                             and (($last.used_pct - $el) + 1e-9 >= $weekly_pace_margin) then
+                            {
+                              rule: "weekly-pace",
+                              bucket: $b,
+                              source: ($last.source // ""),
+                              used_pct: ($last.used_pct | round2),
+                              threshold: $weekly_pace_margin,
+                              elapsed_pct: ($el | round2),
+                              pace_delta: (($last.used_pct - $el) | round2),
+                              resets_at: $last.resets_at,
+                              ts: $last.ts,
+                              dedup_key: "\($b)|weekly-pace|\($last.resets_at // $utc_date)",
+                              detail: "used=\($last.used_pct | round2)%, elapsed=\($el | round2)%, delta=+\(($last.used_pct - $el) | round2)pt (>= \($weekly_pace_margin)pt)"
+                            }
+                          else empty end
+                      else empty end
+                  else empty end
+                )
+              else empty end
+            )
+        ]
+      ) as $fired
+    | ($prev_state.alerts // {}) as $seen
+    | ($fired | map(select(.dedup_key as $k | ($seen | has($k)) | not))) as $new_alerts
+    | ($fired | map(select(.dedup_key as $k | ($seen | has($k))))) as $suppressed
+    | (
+        $seen
+        | to_entries
+        | map(select((.value | type) == "number" and .value >= $state_cutoff))
+        | from_entries
+      ) as $pruned_seen
+    | (
+        reduce $new_alerts[] as $a ($pruned_seen; .[$a.dedup_key] = $now)
+      ) as $next_alerts
+    | {
+        now: $now_iso,
+        utc_date: $utc_date,
+        fired: $fired,
+        new_alerts: $new_alerts,
+        suppressed: $suppressed,
+        next_state: {alerts: $next_alerts}
+      }
+  ' <"$history_file")"
+
+  local new_count suppressed_count
+  new_count="$(printf '%s' "$eval_json" | jq '.new_alerts | length')"
+  suppressed_count="$(printf '%s' "$eval_json" | jq '.suppressed | length')"
+
+  if [ "$suppressed_count" -gt 0 ]; then
+    printf '%s' "$eval_json" | jq -r '.suppressed[] | "suppressed: [\(.rule)] \(.bucket) (\(.detail)) key=\(.dedup_key)"'
+  fi
+
+  if [ "$new_count" -eq 0 ]; then
+    echo "agent-quota check: 0 new alerts ($suppressed_count suppressed)."
+    return 0
+  fi
+
+  printf '%s' "$eval_json" | jq -r '.new_alerts[] | "ALERT: [\(.rule)] \(.bucket) (\(.detail))"'
+
+  if [ "$dry_run" = 1 ] || [ "$no_issue" = 1 ]; then
+    echo "agent-quota check: $new_count new alert(s) (issue filing skipped)."
+    if [ "$exit_code_mode" = 1 ]; then
+      return 2
+    fi
+    return 0
+  fi
+
+  local utc_date summary_tags title next_state
+  utc_date="$(printf '%s' "$eval_json" | jq -r '.utc_date')"
+  summary_tags="$(printf '%s' "$eval_json" | jq -r '[.new_alerts[] | "\(.bucket):\(.rule)"] | join(", ")')"
+  title="quota alert (${utc_date}): ${summary_tags}"
+  next_state="$(printf '%s' "$eval_json" | jq -c '.next_state')"
+
+  CHECK_BODY_FILE="$(mktemp)"
+  trap 'if [ -n "${CHECK_BODY_FILE:-}" ]; then rm -f "$CHECK_BODY_FILE"; CHECK_BODY_FILE=""; fi' EXIT RETURN
+
+  {
+    printf '## やること（WHAT）\n\n'
+    printf 'アカウント全体のトークン利用枠の消費ペースまたは使用率が悪化閾値を超過したため、原因を特定し再発防止策を検討する。\n\n'
+    printf '### 検知メトリクス（%s）\n\n' "$(printf '%s' "$eval_json" | jq -r '.now')"
+    printf '| bucket | rule | source | used_pct | elapsed_pct | resets_at | detail |\n'
+    printf '|---|---|---|---:|---:|---|---|\n'
+    printf '%s' "$eval_json" | jq -r '
+      .new_alerts[]
+      | "| \(.bucket) | \(.rule) | \(.source) | \(.used_pct)% | \(if .elapsed_pct != null then "\(.elapsed_pct)%" else "-" end) | \(.resets_at // "-") | \(.detail) |"
+    '
+    printf '\n## 設計（HOW）\n\n'
+    printf '1. 各ホストでローカルセッションログをオンデマンド解析し、消費増加の主要因（モデル比率・SubAgent 種別・200k+ 比率・1h cache write 比率・高消費セッション）を特定する:\n'
+    printf '   ```sh\n'
+    printf '   claude-token-analyze --days 14\n'
+    printf '   ```\n'
+    printf '2. 直近の推移と日別ピークを確認する:\n'
+    printf '   ```sh\n'
+    printf '   agent-quota status --days 14\n'
+    printf '   ```\n'
+    printf '3. 構造的な消費悪化（常時ロードの肥大化・SubAgent 過剰起動・長寿命セッションの 1h 再キャッシュ等）が確認された場合は、対象ルール・スキル・運用を見直す。\n\n'
+    printf '## 受け入れ確認\n\n'
+    printf '%s\n' '- 悪化原因が `claude-token-analyze --days 14` の集計結果で特定できていること。'
+    printf '%s\n\n' '- 再発防止が必要であれば該当する恒久ハーネス（rule / skill / test / 設定）に反映されていること。'
+    printf '## 由来\n\n'
+    printf '`agent-quota check` の定期監視により自動起票（監視設計: `docs/design/quota-monitoring.md`）。\n'
+  } >"$CHECK_BODY_FILE"
+
+  local issue_bin="${GH_ISSUE_FILE_BIN:-gh-issue-file}"
+  local rc=0
+  "$issue_bin" --kind harness --title "$title" --body-file "$CHECK_BODY_FILE" || rc=$?
+
+  if [ "$rc" -eq 0 ]; then
+    save_alert_state_atomic "$state_dir" "$alert_state_file" "$next_state"
+    if [ "$exit_code_mode" = 1 ]; then
+      return 2
+    fi
+    return 0
+  elif [ "$rc" -eq 4 ]; then
+    save_alert_state_atomic "$state_dir" "$alert_state_file" "$next_state"
+    echo "agent-quota check: gh-issue-file exited 4 (issue created, post-processing failed); alert state updated to avoid duplicate filing." >&2
+    return 4
+  else
+    echo "agent-quota check: gh-issue-file failed (exit $rc); alert state not updated." >&2
+    return "$rc"
+  fi
+}
+
+# --- prune --------------------------------------------------------------------
+
+prune_locked() {
+  local state_dir="$1" history_file="$2" now="$3" keep_days="$4"
+  [ -f "$history_file" ] || return 0
+  local tmp_file
+  tmp_file="$(mktemp "$state_dir/.quota-history.XXXXXX")"
+  if jq -Rcn \
+    --argjson now "$now" \
+    --argjson keep_days "$keep_days" '
+    ($now - ($keep_days * 86400)) as $cutoff
+    | inputs
+    | fromjson?
+    | select(type == "object")
+    | ((.ts | if type == "string" then (try fromdateiso8601 catch null) else null end)) as $te
+    | select($te != null and $te >= $cutoff)
+  ' <"$history_file" >"$tmp_file"; then
+    mv -f "$tmp_file" "$history_file"
+  else
+    rm -f "$tmp_file"
+    return 1
+  fi
+}
+
+cmd_prune() {
+  local keep_days=90
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -h|--help)   usage 0 ;;
+      --keep-days) [ $# -ge 2 ] || usage 1; keep_days="$2"; shift 2 ;;
+      *) echo "agent-quota prune: unknown argument: $1" >&2; usage 1 ;;
+    esac
+  done
+
+  require_int "--keep-days" "$keep_days"
+
+  local now state_dir history_file
+  now="$(resolve_now)"
+  state_dir="$(resolve_state_dir)"
+  history_file="$state_dir/quota-history.jsonl"
+
+  [ -f "$history_file" ] || return 0
+  with_history_lock "$state_dir" prune_locked "$state_dir" "$history_file" "$now" "$keep_days"
+}
+
+# --- dispatch -----------------------------------------------------------------
+
+if [ $# -lt 1 ]; then
+  usage 1
+fi
+
+sub="$1"
+shift
+case "$sub" in
+  -h|--help) usage 0 ;;
+  collect)   cmd_collect "$@" ;;
+  status)    cmd_status "$@" ;;
+  check)     cmd_check "$@" ;;
+  prune)     cmd_prune "$@" ;;
+  *)
+    echo "agent-quota: unknown subcommand: $sub" >&2
+    usage 1
+    ;;
+esac
