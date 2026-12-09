@@ -13,6 +13,7 @@ sandbox_assert
 bindir="$here/../bin"
 fail=0
 RUN_ENV=()
+RUN_ARGS=()  # extra arguments after the PR number (e.g. the head SHA)
 
 work="$(mktemp -d)"
 trap 'sandbox_cleanup; rm -rf "$work"' EXIT
@@ -34,10 +35,15 @@ HEAD=2222222222222222222222222222222222222222
 # $GH_BASE, which is what every other fixture treats as the base side); only heads/$GH_BASEREF
 # exists, any other ref is a 404 (GH_REF_FAIL=1: it fails). Each ref endpoint is appended to
 # $GH_REF_LOG. The PR's baseRefOid is not printed at all: the wrapper must not use it.
+# `api repos/{owner}/{repo}/rules/branches/<baseRefName>?per_page=100` prints $GH_RULES (default: one
+# pull_request rule with count 1 and dismiss true); GH_RULES_FAIL=1: the call fails. Only that exact
+# endpoint for $GH_BASEREF exists; each call is appended to $GH_RULES_LOG.
 # `pr merge` appends its argv to $GH_MERGE_LOG and succeeds
 # (one `[arg]` per line, so each call starts with `[pr]`).
 cat >"$stub/gh" <<'STUB'
 #!/usr/bin/env bash
+[ -z "${GH_CALL_LOG:-}" ] || echo "$*" >>"$GH_CALL_LOG"
+DEFAULT_RULES='[{"type":"deletion"},{"type":"pull_request","parameters":{"required_approving_review_count":1,"dismiss_stale_reviews_on_push":true}},{"type":"required_status_checks"}]'
 case "$1 $2" in
   "pr view")
     [ "${GH_VIEW_FAIL:-0}" = 1 ] && { echo "HTTP 500" >&2; exit 1; }
@@ -54,6 +60,12 @@ case "$1 $2" in
 esac
 if [ "$1" = api ]; then
   case "$2" in
+    repos/\{owner\}/\{repo\}/rules/branches/*)
+      echo "$2" >>"$GH_RULES_LOG"
+      [ "${GH_RULES_FAIL:-0}" = 1 ] && { echo "HTTP 500" >&2; exit 1; }
+      [ "$2" = "repos/{owner}/{repo}/rules/branches/${GH_BASEREF-main}?per_page=100" ] \
+        || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+      printf '%s\n' "${GH_RULES-$DEFAULT_RULES}"; exit 0 ;;
     repos/\{owner\}/\{repo\}/git/ref/*)
       echo "$2" >>"$GH_REF_LOG"
       [ "${GH_REF_FAIL:-0}" = 1 ] && { echo "HTTP 500" >&2; exit 1; }
@@ -452,10 +464,10 @@ EOF
 # ---- runner -----------------------------------------------------------------
 run() {  # run <bindir> <fixture> -> sets rc, out (stderr), merge log in $work/merges
   # RUN_ENV (an array of VAR=value) adds to the stub's environment for one check.
-  : >"$work/merges"; : >"$work/api"; : >"$work/ref"
-  out="$(env GH_FIX="$fix/$2" GH_REF_LOG="$work/ref" GH_BASE="$BASE" GH_HEAD="$HEAD" GH_MERGE_LOG="$work/merges" \
+  : >"$work/merges"; : >"$work/api"; : >"$work/ref"; : >"$work/rules"
+  out="$(env GH_RULES_LOG="$work/rules" GH_FIX="$fix/$2" GH_REF_LOG="$work/ref" GH_BASE="$BASE" GH_HEAD="$HEAD" GH_MERGE_LOG="$work/merges" \
     GH_API_LOG="$work/api" GH_DIFF_FAIL="$([ "$2" = diff_fail ] && echo 1 || echo 0)" "${RUN_ENV[@]}" \
-    PATH="$stub:$PATH" "$1/gh-automerge" 42 2>&1 >/dev/null)"
+    PATH="$stub:$PATH" "$1/gh-automerge" 42 ${RUN_ARGS[@]+"${RUN_ARGS[@]}"} 2>&1 >/dev/null)"
   rc=$?
 }
 merged() { [ -s "$work/merges" ]; }
@@ -476,8 +488,8 @@ passed() {
 # The clean-status fallback (direct merge) must pin the head too: two merge
 # calls, the second without --auto, each with --match-head-commit <head>.
 check_fallback_pin() {
-  : >"$work/merges"; : >"$work/api"; : >"$work/ref"
-  out="$(env GH_FIX="$fix/unrelated" GH_REF_LOG="$work/ref" GH_BASE="$BASE" GH_HEAD="$HEAD" GH_MERGE_LOG="$work/merges" GH_API_LOG="$work/api" \
+  : >"$work/merges"; : >"$work/api"; : >"$work/ref"; : >"$work/rules"
+  out="$(env GH_RULES_LOG="$work/rules" GH_FIX="$fix/unrelated" GH_REF_LOG="$work/ref" GH_BASE="$BASE" GH_HEAD="$HEAD" GH_MERGE_LOG="$work/merges" GH_API_LOG="$work/api" \
     GH_AUTO_CLEAN=1 PATH="$stub:$PATH" "$1/gh-automerge" 42 2>&1 >/dev/null)"
   rc=$?
   [ "$rc" -eq 0 ] && [ "$(grep -cxF '[pr]' "$work/merges")" -eq 2 ] \
@@ -618,6 +630,116 @@ check_compare_range() {
   passed "$1" unrelated && [ "$(cat "$work/api")" = "repos/{owner}/{repo}/compare/$BASE...$HEAD" ]
 }
 
+
+# ---- branch rules check (exit 7) and <SHA> (exit 6) -------------------------
+pr_rule() {  # pr_rule <count json> <dismiss json> -> one pull_request rule
+  printf '{"type":"pull_request","parameters":{"required_approving_review_count":%s,"dismiss_stale_reviews_on_push":%s}}' "$1" "$2"
+}
+# refused7 <bindir> <GH_RULES json> [stderr text]: exit 7, nothing merged, no grant-gate read
+refused7() {
+  RUN_ENV=(GH_RULES="$2"); run "$1" unrelated
+  local r=0
+  { [ "$rc" -eq 7 ] && ! merged && [ ! -s "$work/api" ] && [ ! -s "$work/ref" ] \
+    && grep -qF 'left for a human' <<<"$out" && grep -qF -- "${3:-}" <<<"$out"; } || r=1
+  RUN_ENV=(); return $r
+}
+passed_rules() { RUN_ENV=(GH_RULES="$2"); passed "$1" unrelated; local r=$?; RUN_ENV=(); return $r; }
+check_rules_default() {
+  passed "$1" unrelated && [ "$(cat "$work/rules")" = "repos/{owner}/{repo}/rules/branches/main?per_page=100" ]
+}
+check_rules_count0()   { refused7 "$1" "[$(pr_rule 0 true)]" 'required_approving_review_count=0'; }
+check_rules_nodismiss() { refused7 "$1" "[$(pr_rule 1 false)]" 'dismiss_stale_reviews_on_push=false'; }
+check_rules_norule()   { refused7 "$1" '[{"type":"deletion"}]'; }
+check_rules_empty()    { refused7 "$1" '[]'; }
+check_rules_strictest() {  # the strictest of several pull_request rules counts
+  passed_rules "$1" "[$(pr_rule 0 false),$(pr_rule 1 true)]" && passed_rules "$1" "[$(pr_rule 1 true),$(pr_rule 0 false)]" \
+    && passed_rules "$1" "[$(pr_rule 2 false),$(pr_rule 1 true)]"
+}
+check_rules_lax_combo() {  # no single rule is strict on both, and neither is the max: still refused
+  refused7 "$1" "[$(pr_rule 0 true),$(pr_rule 0 false)]" && refused7 "$1" "[$(pr_rule 1 false),$(pr_rule 0 false)]" \
+    && refused7 "$1" "[$(pr_rule 0 false),$(pr_rule 0 false)]"
+}
+check_rules_split() {  # count from one rule, dismiss from another: the strictest of each counts
+  passed_rules "$1" "[$(pr_rule 1 false),$(pr_rule 0 true)]"
+}
+check_rules_fail() {
+  RUN_ENV=(GH_RULES_FAIL=1); run "$1" unrelated; local r=0
+  { [ "$rc" -eq 7 ] && ! merged && grep -qF 'could not read the rules' <<<"$out"; } || r=1
+  RUN_ENV=(); return $r
+}
+check_rules_shape() {
+  refused7 "$1" '{"type":"pull_request"}' && refused7 "$1" 'not json' 'well-formed' && refused7 "$1" '' \
+    && refused7 "$1" '"x"' && refused7 "$1" '[1,"a",null]' \
+    && refused7 "$1" '[{"type":"pull_request"}]' \
+    && refused7 "$1" '[{"type":"pull_request","parameters":{"dismiss_stale_reviews_on_push":true}}]' \
+    && refused7 "$1" '[{"type":"pull_request","parameters":{"required_approving_review_count":1}}]' \
+    && refused7 "$1" '[{"type":"pull_request","parameters":null}]' \
+    && refused7 "$1" "{\"a\":$(pr_rule 1 true)}"  # an object holding a good rule is still not an array
+}
+check_rules_types() {
+  refused7 "$1" "[$(pr_rule '"1"' true)]" 'well-formed' && refused7 "$1" "[$(pr_rule 1.5 true)]" \
+    && refused7 "$1" "[$(pr_rule null true)]" && refused7 "$1" "[$(pr_rule 1 '"true"')]" \
+    && refused7 "$1" "[$(pr_rule 1 null)]" && refused7 "$1" "[$(pr_rule 1 1)]" \
+    && refused7 "$1" "[$(pr_rule -1 true)]" \
+    && refused7 "$1" "[$(pr_rule 1 true),$(pr_rule '"x"' true)]"  # one malformed rule among good ones
+}
+check_rules_100() {
+  local pad=""; for _ in $(seq 1 99); do pad="$pad{\"type\":\"deletion\"},"; done
+  refused7 "$1" "[${pad}$(pr_rule 1 true)]" || return 1  # 100 elements
+  pad=""; for _ in $(seq 1 98); do pad="$pad{\"type\":\"deletion\"},"; done
+  passed_rules "$1" "[${pad}$(pr_rule 1 true)]"
+}
+check_rules_bypass() {  # real rules/branches items carry no bypass field; an unexpected extra one changes nothing
+  passed_rules "$1" "[$(pr_rule 1 true | sed 's/^{/{"current_user_can_bypass":"always",/')]" \
+    && refused7 "$1" "[$(pr_rule 0 true | sed 's/^{/{"current_user_can_bypass":"never",/')]"
+}
+check_rules_slash() {  # the rules read uses the base branch name
+  RUN_ENV=(GH_BASEREF=feature/foo); passed "$1" unrelated \
+    && [ "$(cat "$work/rules")" = "repos/{owner}/{repo}/rules/branches/feature/foo?per_page=100" ]
+  local r=$?; RUN_ENV=(); return $r
+}
+check_rules_order() {  # rules refusal comes before the grant gate: a settings change under lax rules is 7, not 5
+  RUN_ENV=(GH_RULES="[$(pr_rule 0 false)]"); run "$1" settings; local r=0
+  [ "$rc" -eq 7 ] && ! merged || r=1; RUN_ENV=(); return $r
+}
+check_rules_then_gate() {  # strict rules: the grant gate still applies
+  stopped "$1" settings dot/claude/settings.json
+}
+check_sha_equal() {
+  RUN_ARGS=("$HEAD"); passed "$1" unrelated && grep -qxF "[$HEAD]" "$work/merges"
+  local r=$?; RUN_ARGS=(); return $r
+}
+check_sha_diff() {
+  RUN_ARGS=("$(printf '%040d' 0 | tr 0 a)"); run "$1" unrelated; local r=0
+  { [ "$rc" -eq 6 ] && ! merged && [ ! -s "$work/rules" ] && [ ! -s "$work/api" ] \
+    && grep -qF 'not the given' <<<"$out"; } || r=1
+  RUN_ARGS=(); return $r
+}
+check_sha_lax_rules() {  # <SHA> does not relax the rules check; it is refused before the grant gate
+  RUN_ARGS=("$HEAD"); RUN_ENV=(GH_RULES="[$(pr_rule 0 false)]"); run "$1" unrelated; local r=0
+  { [ "$rc" -eq 7 ] && ! merged && [ ! -s "$work/api" ] && [ ! -s "$work/ref" ]; } || r=1
+  if [ "$r" -eq 0 ]; then  # strict rules, grant-changing PR: the gate stops it with <SHA> too
+    RUN_ENV=(); run "$1" settings
+    { [ "$rc" -eq 5 ] && ! merged; } || r=1
+  fi
+  RUN_ARGS=(); RUN_ENV=(); return $r
+}
+check_sha_bad() {  # rejected before any gh call (the stub would log a rules call)
+  local a
+  for a in "${HEAD:0:39}" "${HEAD}a" "--admin" "$(printf '%040d' 0 | tr 0 A)" "$(printf '%040d' 0 | tr 0 g)"; do
+    RUN_ARGS=("$a"); run "$1" unrelated
+    { [ "$rc" -eq 1 ] && ! merged && [ ! -s "$work/rules" ] && [ ! -s "$work/api" ]; } || { RUN_ARGS=(); return 1; }
+  done
+  RUN_ARGS=(); return 0
+}
+check_disable_extra() {  # --disable takes exactly one argument; rejected before any gh call
+  : >"$work/calls"; : >"$work/rules"; : >"$work/merges"
+  out="$(env GH_CALL_LOG="$work/calls" GH_RULES_LOG="$work/rules" GH_MERGE_LOG="$work/merges" PATH="$stub:$PATH" \
+    "$1/gh-automerge" --disable 42 "$HEAD" 2>&1 >/dev/null)"
+  rc=$?
+  [ "$rc" -eq 1 ] && [ ! -s "$work/calls" ] && ! merged
+}
+
 # Control: the gh the wrapper reaches is the stub, and the merge call lands in
 # its log (so the mutants below cannot reach a real merge).
 if [ "$(PATH="$stub:$PATH" command -v gh)" = "$stub/gh" ] && check_unrelated "$bindir"; then
@@ -627,7 +749,10 @@ else echo "FAIL: control: gh=$(PATH="$stub:$PATH" command -v gh) rc=$rc out=$out
 for c in settings allowed_tools new_skill body_only unrelated diff_fail agent empty fallback_pin \
   cmd_fm agent_sub blank_first symlink symlink_other multi rename_settings rename_skill copy_skill head_404 \
   settings_names big_body deleted_skill mode_settings mode_readme binary quoted weird_line \
-  preamble hunk_dash enc_path gg_args view_fail view_null moved_base slash_base bad_branch ref_fail tip_null compare_range truncated changed_nan changed_300; do
+  preamble hunk_dash enc_path gg_args view_fail view_null moved_base slash_base bad_branch ref_fail tip_null compare_range truncated changed_nan changed_300 \
+  rules_default rules_count0 rules_nodismiss rules_norule rules_empty rules_strictest rules_lax_combo rules_split \
+  rules_fail rules_shape rules_types rules_100 rules_bypass rules_slash rules_order rules_then_gate \
+  sha_equal sha_diff sha_lax_rules sha_bad disable_extra; do
   if "check_$c" "$bindir"; then echo "ok: gh-automerge gate: $c"
   else echo "FAIL: gh-automerge gate: $c rc=$rc out=$out merges=$(cat "$work/merges")"; fail=1; fi
 done
@@ -740,5 +865,28 @@ mutant wrong_ref check_slash_base 's#git/ref/heads/\$base_ref#git/ref/heads/main
 mutant noref_fail check_ref_fail 's/|| gate_refuse "could not read the tip of base branch/|| true "could not read the tip of base branch/'
 mutant notip_check check_tip_null 's/^\[\[ "\$base_oid" =~ .* \\$/true \\/'
 mutant nobranch_check check_bad_branch 's/^\[\[ "\${base_ref:-}" =~ .* \\$/true \\/'
+
+# ---- mutants for the branch rules check and <SHA> ---------------------------
+mutant norulesfail check_rules_fail 's/|| rules_refuse "could not read the rules of base branch/|| true "could not read the rules of base branch/'
+mutant nocountcheck check_rules_count0 's/^{ \[ "\$rules_count" -ge 1 \] \&\& /{ true \&\& /'
+mutant nodismisscheck check_rules_nodismiss 's/ \&\& \[ "\$rules_dismiss" = true \]; }/; }/'
+mutant countge0 check_rules_count0 's/\[ "\$rules_count" -ge 1 \]/[ "$rules_count" -ge 0 ]/'
+mutant nomax check_rules_strictest 's/\[\$p\[\]\.parameters\.required_approving_review_count\] | max/[$p[0].parameters.required_approving_review_count] | max/'
+mutant noany check_rules_split 's/\[\$p\[\]\.parameters\.dismiss_stale_reviews_on_push\] | any/[$p[0].parameters.dismiss_stale_reviews_on_push] | any/'
+mutant minnotmax check_rules_strictest 's/\] | max)/] | min)/'
+mutant noarraycheck check_rules_shape 's/if (type != "array") or (length >= 100) then empty/if (length >= 100) then empty/'
+mutant no100check check_rules_100 's/ or (length >= 100)//'
+mutant nonorule check_rules_norule 's/if (\$p | length) == 0 then empty/if (\$p | length) == 0 then "1 true"/'
+mutant noboolcheck check_rules_types 's/ == "boolean"/ != "x"/'
+mutant nonumcheck check_rules_types 's/ | type == "number"/ | type != "x"/'
+mutant rulesexit1 check_rules_count0 's/^  exit 7$/  exit 1/'
+mutant rulesbase check_rules_slash 's#rules/branches/\$base_ref?#rules/branches/main?#'
+mutant noshaeq check_sha_diff 's/\[ "\$head_oid" != "\$want_sha" \]/false/'
+mutant shalaxrules check_sha_lax_rules 's/^{ \[ "\$rules_count" -ge 1 \]/[ -n "$want_sha" ] || { [ "$rules_count" -ge 1 ]/'
+mutant norulesguard check_rules_shape 's/^\[\[ "\$rules_seen" =~ .* \\$/true \\/'
+mutant shaexit1 check_sha_diff 's/^  exit 6$/  exit 1/'
+mutant shaignored check_sha_diff 's/^  want_sha="\$2"$/  :/'
+mutant noshacheck check_sha_bad 's/\[\[ ! "\$2" =~ \^\[0-9a-f\]{40}\$ \]\]/false/'
+mutant disableextra check_disable_extra 's/--disable) disable=1; shift; \[ \$# -eq 1 \] || usage 1 ;;/--disable) disable=1; shift ;;/'
 
 exit "$fail"

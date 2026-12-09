@@ -8,7 +8,7 @@
 |---|---|
 | `gh-pr-comments` / `gh-pr-checks` / `gh-pr-create` / `gh-pr-edit-body` | `dot/claude/rules/gh-commands.md` §1 |
 | `gh-await-reviews` / `gh-list-threads` / `gh-resolve-thread` / `gh-reply-thread` | `dot/claude/skills/pr-review-loop/SKILL.md`「使うラッパー」 |
-| `gh-automerge <PR>` | `dot/claude/skills/pr-automerge/SKILL.md`「`gh-automerge` の契約」 |
+| `gh-automerge <PR> [<SHA>]` | `dot/claude/skills/pr-automerge/SKILL.md`「`gh-automerge` の契約」 |
 | `gh-automerge --disable <PR>` | `dot/claude/skills/implement-and-review/SKILL.md` 手順 4 |
 | `gh-request-approval <PR> <SHA>` / `gh-request-approval --enabled` | `bin/gh-request-approval` のヘッダ（下の「`gh-request-approval`」） |
 | `gh-issue-file` / `gh-issue-mark-delegated` / `gh-issue-group` / `gh-issue-read` | `dot/claude/rules/issue-workflow.md` |
@@ -123,6 +123,17 @@ auto 経路では保証ではなく打てる最善の手当てであり、auto-m
 `--disable` で解除する（下記）。
 
 実例: dotrc/docs/incidents/convention-in-skill-not-invoked.md
+
+## `gh-automerge` の head 指定と branch rules の確認
+
+`<SHA>` を渡すと、読んだ head がそれと違えば何も撃たず exit 6 で返す。判定する head と固定する
+head が呼び出し側の見た SHA そのものになる。
+
+auto-merge を張る前に、base branch に効いている rules（`rules/branches/<base>`）が review を要求して
+いるかを見る。読めない場合と「review 不要」の場合は区別できず、review を要求しない repo で auto-merge を
+張ると CI が通った時点で誰も見ないまま merge されるため、読めない・形が想定と違う・1 ページに収まった
+と言えない場合も含めて fail closed で exit 7 にする。判定条件（最も厳しい pull_request rule の採用、
+承認数と push 時の stale 解除の閾値）と終了コードの契約は `bin/gh-automerge` のヘッダが正典である。
 
 `--disable` 形は、既存 PR へ修正を積む間に前周回の auto-merge が発火するのを止めるためにある
 （`implement-and-review` 手順 4）。
