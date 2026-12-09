@@ -53,4 +53,4 @@ git rev-parse --git-path <name>
 手順は `delegate-to-worktree` / `implement-and-review` / `spin-off-session` 各 skill にある。
 
 - **秘密ファイルを直接 source して token 不足を回避しない**（`~/.config/gh/personal.env` 等）。個人 PAT を `gh-*` wrapper 実行時のみ読む設計のため、env に載せると全委譲先へ漏れる。wrapper 経由でも失敗するなら回避せず報告する（`dotrc/docs/design/claude-tmux-worktree.md`「委譲先の env と token」）。
-- **merge 済み worktree / branch の後片付けは手作業の `worktree remove` / `branch -d` ではなく `git-reap-gone` を統合先（通常 `main`）の main working tree で実行する**（未統合・dirty を保守的に判定。linked worktree からは統合先を checkout できないので `/cd` を頼む。詳細: 同 doc「委譲 worktree の後片付け」）。
+- **merge 済み worktree / branch の後片付けは手作業の `worktree remove` / `branch -d` ではなく `git-reap-gone` で行う**（`origin/HEAD` を基準に未統合・dirty・他 worktree で使用中を保守的に判定するので、その repo のどの worktree から・どの HEAD でも実行でき、委譲元は確認なしに実行してよい。手順は `delegate-to-worktree` 手順 6、詳細: 同 doc「委譲 worktree の後片付け」）。
