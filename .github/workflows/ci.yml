@@ -46,6 +46,7 @@ jobs:
         run: |
           shellcheck -S warning \
             bin/agent-review \
+            bin/agent-review-once \
             bin/agent-spinoff \
             bin/agent-stop-bg \
             bin/agent-worktree \
@@ -84,6 +85,7 @@ jobs:
             bin/lib/issue-repo.sh \
             githooks/post-merge \
             githooks/pre-commit \
+            test/agent-review-once.test.sh \
             test/agent-role.test.sh \
             test/agy-rules-sync.test.sh \
             test/claude-digest.test.sh \
