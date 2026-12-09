@@ -21,6 +21,7 @@
 #   vanish     the entry just pushed is dropped again by "someone else";
 #   faillast   `update-ref -d` fails (nothing is changed);
 #   failstore  `update-ref --create-reflog` fails;  faildrop  `stash drop` fails;
+#   failreflogdel  `reflog delete` fails (exit 5);
 #   failread   every reflog read of refs/worktree/stash fails;
 #   failread2  the second one does;  failstashread  reads of refs/stash fail.
 #
@@ -179,6 +180,7 @@ case "\${RACE_ON:-}:\$1:\${2:-}" in
   faillast:update-ref:-d) echo "stub: update-ref -d failed" >&2; exit 1 ;;
   failstore:update-ref:--create-reflog) echo "stub: update-ref failed" >&2; exit 1 ;;
   faildrop:stash:drop) echo "stub: stash drop failed" >&2; exit 1 ;;
+  failreflogdel:reflog:delete) echo "stub: reflog delete failed" >&2; exit 5 ;;
   failread:reflog:show) echo "stub: reflog read failed" >&2; exit 1 ;;
   failstashread:reflog:show)
     case "\$*" in *refs/stash*) echo "stub: reflog read failed" >&2; exit 1 ;; esac ;;
@@ -376,6 +378,20 @@ line="$(git -C "$d/r" stash list --format='%H %gs')"
 check "stash drop failure: exits 1" test "$rc" -eq 1
 check "stash drop failure: stderr names the commit and tag" bash -c "[[ \$1 == *\"\$2\"* && \$1 == *\"\$3\"* ]]" _ "$err" "${line%% *}" "${line##* }"
 check "stash drop failure: the entry is in both places" bash -c "[ \$(git -C '$d/r' stash list | wc -l) -eq 1 ] && [ \$(cd '$d/w1' && '$src' list | wc -l) -eq 1 ]"
+
+# `reflog delete` fails after the entry was resolved: the failure must propagate.
+for op in drop pop; do
+  d="$tmp/failreflogdel-$op"; fixture "$d"
+  echo mine >"$d/w1/f"; ws "$d/w1" push -m mine >/dev/null
+  out="$(cd "$d/w1" && PATH="$stub:$PATH" RACE_ON=failreflogdel "$src" "$op" 2>"$d/err")"; rc=$?
+  err="$(cat "$d/err")"
+  check "$op whose reflog delete fails: exits non-zero" test "$rc" -ne 0
+  check "$op whose reflog delete fails: does not claim Dropped" bash -c "[[ \$1 != *Dropped* ]]" _ "$out"
+  check "$op whose reflog delete fails: the entry stays" bash -c "[ \$(cd '$d/w1' && '$src' list | wc -l) -eq 1 ]"
+  if [ "$op" = pop ]; then
+    check "pop whose reflog delete fails: says the changes were already applied" bash -c "[[ \$1 == *'already applied'* ]]" _ "$err"
+  fi
+done
 
 # --- failures to read a reflog are not "no entries" --------------------------
 d="$tmp/readfail"; fixture "$d"

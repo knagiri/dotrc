@@ -150,11 +150,12 @@ drop_entry() {
     echo "git-wt-stash: $entry is no longer $sha (the worktree stash changed in between); nothing was removed. Run list to see the current entries.$after_apply" >&2
     return 1
   fi
-  if ! git reflog delete --updateref --rewrite "$entry"; then
+  # `|| { rc=$?; }`, not `if ! cmd; then rc=$?`: inside that then-branch $? is the negated status (0).
+  git reflog delete --updateref --rewrite "$entry" || {
     rc=$?
     echo "git-wt-stash: could not remove $entry ($sha).$after_apply" >&2
     return "$rc"
-  fi
+  }
   load_rows
   if [ "$ref_exists" -eq 1 ] && [ "$nrows" -eq 0 ]; then
     # Deleting the last reflog entry leaves the ref behind. The old value makes
