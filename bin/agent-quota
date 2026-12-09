@@ -53,7 +53,12 @@ resolve_host() {
   if [ -n "${AGENT_QUOTA_HOST:-}" ]; then
     printf '%s\n' "${AGENT_QUOTA_HOST}"
   else
-    hostname -s 2>/dev/null || hostname 2>/dev/null || printf 'unknown\n'
+    # uname -n (coreutils/POSIX) instead of hostname, which some distros do not
+    # install by default. Strip the domain part to match `hostname -s`.
+    local h
+    h="$(uname -n 2>/dev/null)" || h=""
+    h="${h%%.*}"
+    printf '%s\n' "${h:-unknown}"
   fi
 }
 

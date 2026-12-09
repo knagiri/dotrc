@@ -295,6 +295,19 @@ bot の指摘で `issue-workflow.md` §5 の粒度を満たすなら `defer` で
    - thread にならない指摘（`origin` が `review_body` / `comment`）の `decline` / `defer` / `stale` は、
      修正役が PR 本文の「レビュー指摘への対応」節に記録する。1 つの review 本文に複数の指摘があれば
      指摘ごとに 1 要素にする。
+5.7. **approve を依頼してよいか（`approve_gate`）**: 収束後に `pr-automerge` は、`ok` の PR にだけ
+   repo の approve workflow（bot の approve）を依頼する。依頼が通れば人の approve を経ずに merge されうるので、
+   次をすべて満たすときだけ `"ok"` にし、1 つでも欠ければ `"ng:<欠けた条件>"` にする。`<欠けた条件>` は
+   空白と `=` を含まない 1 語にする（区切りは `_`。収束行が空白区切りの `key=value` 列なので、含めると
+   行を解釈できなくなる）。
+   - 差分が担当領域 `<SCOPE>` に収まっている（`<SCOPE>` が「限定なし」なら照らす範囲が無いので満たさない）
+   - 振る舞いの変更があるなら、それにテストがあり、repo のテスト規約に従っている（振る舞いの変更が無ければ満たす）
+   - 設計・契約を決める変更ではない（新しい API・データ形式・外部との契約、方針の変更、複数の案から
+     1 つを選ぶ判断を含まない）
+
+   `mergeable` とは独立に判定する（`mergeable: true` でも `ng` はありうる。その PR は人の approve を待つ
+   通常の PR として残る）。grant 変更の有無はここでは問わない（依頼先のスクリプトと repo 側の workflow が
+   拒否する）。
 6. **verdict 出力**: 下記スキーマの JSON **だけ**を出力する。
 
 ```json
@@ -306,9 +319,12 @@ bot の指摘で `issue-workflow.md` §5 の粒度を満たすなら `defer` で
   "pr_dispositions": [{"origin": "thread", "thread_id": "...", "source": "coderabbitai", "summary": "...", "action": "decline", "reason": "...", "detail": null, "reply_done": false, "bot_severity": "Major"}],
   "ci_status": "pending",
   "mergeable": false,
+  "approve_gate": "ng:out_of_scope",
   "summary": "一言サマリ"
 }
 ```
+
+- `approve_gate`: 手順 5.7。`"ok"` または `"ng:<欠けた条件>"`（`<欠けた条件>` は空白・`=` を含まない 1 語）。
 
 - `pr_dispositions`: 手順 5.5 で `decline` / `defer` / `stale` / `not_a_finding` を割り当てた bot の
   指摘（無ければ空配列）。`origin` は `thread` / `review_body` / `comment`。`thread_id` は `origin` が
