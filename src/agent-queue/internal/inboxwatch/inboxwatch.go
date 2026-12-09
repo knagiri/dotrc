@@ -79,11 +79,12 @@ func Message(msgs []db.InboxMessage) string {
 // being stopped, and nothing holds it back: its delegates -- including the
 // sender -- are often still running, and waiting for them would never
 // deliver. A gone recipient the listing does have is treated as running
-// (deliver.Deliver), so the policy below applies to it. A running recipient is stopped first,
-// and is skipped while one of its Claude Code delegates other than this
-// delivery's senders is still running: such a delegate may report through
-// SendMessage, which needs the recipient's process, while a sender has
-// already reported and may itself be running until the recipient answers.
+// (deliver.Deliver), so the policy below applies to it. A running recipient
+// is stopped first, and is skipped while one of its Claude Code delegates
+// other than this delivery's senders is still running: such a delegate may
+// report through SendMessage, which needs the recipient's process, while a
+// sender has already reported and may itself be running until the recipient
+// answers.
 func Pass(conn *sql.DB, now time.Time, resumed map[string]bool, deps Deps, out io.Writer) {
 	recips, err := db.InboxRecipients(conn, deliver.MaxFailures)
 	if err != nil {
