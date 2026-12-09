@@ -561,6 +561,9 @@ save_alert_state_atomic() {
   fi
 }
 
+# Script-scoped so the EXIT trap can still clean up after set -e abort or signal.
+CHECK_BODY_FILE=""
+
 cmd_check() {
   local dry_run=0 no_issue=0 exit_code_mode=0
   while [ $# -gt 0 ]; do
@@ -735,14 +738,14 @@ cmd_check() {
     return 0
   fi
 
-  local utc_date summary_tags title body_file next_state
+  local utc_date summary_tags title next_state
   utc_date="$(printf '%s' "$eval_json" | jq -r '.utc_date')"
   summary_tags="$(printf '%s' "$eval_json" | jq -r '[.new_alerts[] | "\(.bucket):\(.rule)"] | join(", ")')"
   title="quota alert (${utc_date}): ${summary_tags}"
   next_state="$(printf '%s' "$eval_json" | jq -c '.next_state')"
 
-  body_file="$(mktemp)"
-  trap 'rm -f "${body_file:-}"' RETURN
+  CHECK_BODY_FILE="$(mktemp)"
+  trap 'if [ -n "${CHECK_BODY_FILE:-}" ]; then rm -f "$CHECK_BODY_FILE"; CHECK_BODY_FILE=""; fi' EXIT RETURN
 
   {
     printf '## やること（WHAT）\n\n'
@@ -769,11 +772,11 @@ cmd_check() {
     printf '%s\n\n' '- 再発防止が必要であれば該当する恒久ハーネス（rule / skill / test / 設定）に反映されていること。'
     printf '## 由来\n\n'
     printf '`agent-quota check` の定期監視により自動起票（監視設計: `docs/design/quota-monitoring.md`）。\n'
-  } >"$body_file"
+  } >"$CHECK_BODY_FILE"
 
   local issue_bin="${GH_ISSUE_FILE_BIN:-gh-issue-file}"
   local rc=0
-  "$issue_bin" --kind harness --title "$title" --body-file "$body_file" || rc=$?
+  "$issue_bin" --kind harness --title "$title" --body-file "$CHECK_BODY_FILE" || rc=$?
 
   if [ "$rc" -eq 0 ]; then
     save_alert_state_atomic "$state_dir" "$alert_state_file" "$next_state"

@@ -8,6 +8,11 @@ here="$(cd "$(dirname "$0")" && pwd)"
 . "$here/lib/sandbox.sh"
 sandbox_assert
 
+unset AGENT_QUOTA_STATE_DIR AGENT_QUOTA_NOW AGENT_QUOTA_HOST \
+  AGENT_QUOTA_WEEKLY_HIGH_PCT AGENT_QUOTA_WEEKLY_PACE_MARGIN \
+  AGENT_QUOTA_WEEKLY_PACE_MIN_ELAPSED AGENT_QUOTA_WEEKLY_PACE_MIN_USED \
+  AGENT_QUOTA_STALE_HOURS AGY_BIN CLAUDE_BIN GH_ISSUE_FILE_BIN
+
 repo="$(cd "$here/.." && pwd)"
 sut="$repo/bin/agent-quota"
 fail=0
@@ -577,6 +582,31 @@ if [ "$rc_ws" -eq 2 ] && [ ! -s "$tmp/err_ws" ] && [[ "$out_ws" == *"ALERT: [wee
   pass "check recovers from whitespace-only quota-alert-state.json"
 else
   nope "whitespace-only alert state failed (rc=$rc_ws err='$(cat "$tmp/err_ws")' out='$out_ws')"
+fi
+
+# 3g. check cleans up temporary body file when set -e aborts mid-function
+st_abort="$tmp/st_abort"
+td_abort="$tmp/td_abort"
+mkdir -p "$st_abort" "$td_abort"
+printf '{"ts":"2026-12-08T11:30:00Z","host":"h1","source":"claude","bucket":"claude-7d","used_pct":88,"resets_at":"2026-12-13T12:00:00Z"}\n' \
+  >"$st_abort/quota-history.jsonl"
+cat >"$stub_dir/gh-issue-file-abort-state" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+rm -rf "$st_abort"
+: >"$st_abort"
+exit 0
+EOF
+chmod +x "$stub_dir/gh-issue-file-abort-state"
+rc_abort=0
+TMPDIR="$td_abort" AGENT_QUOTA_STATE_DIR="$st_abort" AGENT_QUOTA_NOW="$NOW" \
+  GH_ISSUE_FILE_BIN="$stub_dir/gh-issue-file-abort-state" \
+  "$sut" check >/dev/null 2>"$tmp/err_abort" || rc_abort=$?
+leftover_tmp="$(find "$td_abort" -mindepth 1)"
+if [ "$rc_abort" -ne 0 ] && [ -z "$leftover_tmp" ]; then
+  pass "check removes temporary body file even on set -e abort"
+else
+  nope "check leaked temp body file on set -e abort (rc=$rc_abort leftover='$leftover_tmp')"
 fi
 
 # --- 4. prune -----------------------------------------------------------------
