@@ -108,6 +108,18 @@ esac
 STUB
 chmod +x "$stubdir/gh"
 
+# git stub: fails the one `ls-files -z -- <pathspec>` named by AAP_TEST_GITFAIL
+# and hands every other call to the real git.
+real_git="$(command -v git)"
+cat >"$stubdir/git" <<STUB
+#!/usr/bin/env bash
+if [ -n "\${AAP_TEST_GITFAIL:-}" ]; then
+  case "\$*" in *"ls-files -z -- \$AAP_TEST_GITFAIL") echo "git stub: failing ls-files" >&2; exit 128 ;; esac
+fi
+exec "$real_git" "\$@"
+STUB
+chmod +x "$stubdir/git"
+
 diff_block() {  # diff_block <path> -> a one-line in-place change of <path>
   printf '%s\n' "diff --git a/$1 b/$1" 'index 1111111..2222222 100644' "--- a/$1" "+++ b/$1" \
     '@@ -1 +1 @@' '-a' '+b'
@@ -164,7 +176,7 @@ reset_state() {
   run_env=(AAP_PR=42 "AAP_HEAD_SHA=$sha" AAP_REF=refs/heads/main "AAP_ACTOR=$owner" "AAP_REPO=$nwo")
 }
 
-# aap <script> [VAR=value...]: runs <script> (a file in $repo/.github/scripts/);
+# aap <script> [VAR=value...]: runs <script> (a file of a checkout, a copy of the script);
 # rc in $rc, stderr in $tmp/err. timeout: a mutant that loops must not hang the suite.
 aap() {
   local s="$1"; shift
@@ -254,13 +266,15 @@ ck_head_race() {
   [ "$rc" -ne 0 ] && grep -q 'FAILED' "$tmp/err"
 }
 ck_review_response() {  # a response that is not an approval of the SHA fails the run
-  reset_state; echo COMMENTED >"$state/review_state"; aap "$1"; [ "$rc" -ne 0 ] || return 1
-  reset_state; echo "$other_sha" >"$state/review_sha"; aap "$1"; [ "$rc" -ne 0 ] || return 1
-  reset_state; echo 1 >"$state/review_rc"; aap "$1"; [ "$rc" -ne 0 ]
+  # the response still names a review: it is dismissed
+  reset_state; echo COMMENTED >"$state/review_state"; aap "$1"; [ "$rc" -ne 0 ] && dismissed || return 1
+  reset_state; echo "$other_sha" >"$state/review_sha"; aap "$1"; [ "$rc" -ne 0 ] && dismissed || return 1
+  # a failed POST may have recorded an approval: the message says to check by hand
+  reset_state; echo 1 >"$state/review_rc"; aap "$1"; [ "$rc" -ne 0 ] && grep -q 'by hand' "$tmp/err"
 }
 ck_b_gates() {  # gh-request-approval's protected paths and content check, and completeness
-  # each with the refusing gate's own reason: the base-commit check below them
-  # would refuse too if a gate were skipped
+  # each asserts its own gate's reason: gate 5 skipped would still be refused by
+  # the base-commit check
   reset_state; files_of .github/workflows/x.yml; aap "$1"; refused && grep -q 'never approved this way' "$tmp/err" || return 1
   reset_state; files_of a/.claude/x.md; aap "$1"; refused && grep -q 'never approved this way' "$tmp/err" || return 1
   reset_state; files_of dot/claude/settings.json; aap "$1"; refused && grep -q 'settings file' "$tmp/err" || return 1
@@ -293,12 +307,36 @@ ck_linkmap() {  # deploy's link map: entries of dot/ and of a touched dot/<dir>/
   reset_state; added dot/claude/newfile.md; listing dot/claude newfile.md; aap "$1"; refused || return 1
   reset_state; added dot/newfile; listing dot newfile; aap "$1"; refused || return 1
   # an entry that is gone at the head (its listing lacks one name)
-  reset_state; files_of dot/nvim/init.lua; echo '[]' >"$state/dirs/$sha/dot/nvim.json"; aap "$1"; refused || return 1
+  reset_state; files_of dot/nvim/init.lua; echo '[{"name":"other.lua"}]' >"$state/dirs/$sha/dot/nvim.json"
+  aap "$1"; refused && grep -q 'entries differ' "$tmp/err" || return 1
+  # a file renamed out of dot/<dir>/ brings that dir in through previous_filename
+  reset_state; renamed dot/nvim/init.lua docs/init.lua; echo '[{"name":"other.lua"}]' >"$state/dirs/$sha/dot/nvim.json"
+  aap "$1"; refused && grep -q 'entries differ' "$tmp/err" || return 1
   # a listing that cannot be read counts as a refusal too
   reset_state; files_of dot/nvim/init.lua; rm "$state/dirs/$sha/dot/nvim.json"; aap "$1"; refused
 }
 
-checks="ck_happy ck_inputs ck_ref ck_actor ck_pr ck_human ck_head_race ck_review_response ck_b_gates ck_base_moved ck_targets ck_linkmap"
+ck_fail_closed() {  # what the gate cannot read or recognise refuses
+  local pat f
+  for pat in dot 'dot/*.service' 'src/*/Makefile'; do
+    reset_state; aap "$1" "AAP_TEST_GITFAIL=$pat"; refused && grep -q 'ls-files' "$tmp/err" || { echo "  (ls-files $pat)"; return 1; }
+  done
+  # a granted name outside [A-Za-z0-9_.-] (a glob)
+  f="$repo/dot/claude/settings.json"; cp "$f" "$tmp/settings.orig"
+  sed 's|"Bash(wrap \*)"|"Bash(gh-pr-*)"|' "$tmp/settings.orig" >"$f"
+  reset_state; aap "$1"; local r=$rc; cp "$tmp/settings.orig" "$f"
+  { [ "$r" -ne 0 ] && ! approved && grep -q 'unexpected command name' "$tmp/err"; } || { echo "  (odd name)"; return 1; }
+  # an Exec line and a Makefile that cannot be read (a read error is not "no match")
+  for f in dot/systemd-user/job.service src/q/Makefile; do
+    chmod 000 "$repo/$f"
+    if [ ! -r "$repo/$f" ]; then
+      reset_state; aap "$1"; r=$rc; chmod 644 "$repo/$f"
+      { [ "$r" -ne 0 ] && ! approved && grep -q 'cannot read' "$tmp/err"; } || { echo "  (unreadable $f)"; return 1; }
+    else chmod 644 "$repo/$f"; fi
+  done
+}
+
+checks="ck_happy ck_inputs ck_ref ck_actor ck_pr ck_human ck_head_race ck_review_response ck_b_gates ck_base_moved ck_targets ck_linkmap ck_fail_closed"
 for c in $checks; do
   if "$c" "$repo/.github/scripts/approve-agent-pr.sh"; then echo "ok: $c"
   else echo "FAIL: $c rc=$rc log=$(cat "$tmp/log") err=$(cat "$tmp/err")"; fail=1; fi
@@ -317,7 +355,7 @@ else echo "FAIL: unparsable settings rc=$rc err=$(cat "$tmp/err")"; fail=1; fi
 # --- discrimination (evidence-over-guesswork §4) -------------------------------
 # The script is new, so its checks are mutated one at a time; each mutant must
 # break the check that covers it. A mutant replaces one literal string that has
-# to occur exactly once (so a mutant is never a no-op or ambiguous), must still
+# to occur exactly once (so a mutant is never a textual no-op or ambiguous), must still
 # parse, sits beside the script so it judges the same checkout, and runs only
 # against the stub.
 expect_broken() {  # expect_broken <name> <old literal> <new literal> <check>
@@ -367,7 +405,15 @@ expect_broken nobasename '| (split("/") | last // "");' ';' ck_targets
 expect_broken nocolon '(split(":")[0] // "")' '.' ck_targets
 expect_broken nosymlink 'case "$real" in ../*|/*) ;; *) echo "exact $real" ;; esac' ':' ck_targets
 expect_broken nomakefile 'echo "prefix ${mk%/Makefile}/"' ':' ck_targets
-expect_broken noprevpath ', (.previous_filename // empty | (., "\u0000"))' '' ck_targets
+expect_broken nopathsread 'done <"$aap_scratch/paths"' 'done </dev/null' ck_targets
+expect_broken nolsdot '|| aap_die "git ls-files dot failed"' '|| true' ck_fail_closed
+expect_broken nolsservice '|| aap_die "git ls-files dot/*.service failed"' '|| true' ck_fail_closed
+expect_broken nolsmakefile '|| aap_die "git ls-files src/*/Makefile failed"' '|| true' ck_fail_closed
+expect_broken noexecrc '"$aap_root/$f" || [ $? -eq 1 ]' '"$aap_root/$f" || true' ck_fail_closed
+expect_broken nomakefilerc '*) aap_die "cannot read $mk" ;;' '*) ;;' ck_fail_closed
+expect_broken nonamedie '|| aap_die "unexpected command name' '|| continue; : "' ck_fail_closed
+expect_broken nodismissresp '&& aap_dismiss "$nwo" "$pr" "$review_id" "The review response' '&& false "' ck_review_response
+expect_broken nopostbyhand '; an approval may have been recorded: check #$pr and dismiss it by hand"' '"' ck_review_response
 expect_broken nolinkmap 'cmp -s "$aap_scratch/base-names" "$aap_scratch/head-names"' 'true' ck_linkmap
 expect_broken nosubdir 'dot/*/*) d="${p#dot/}"; dirs+=("dot/${d%%/*}") ;;' 'dot/*/*) ;;' ck_linkmap
 expect_broken notopdir 'case "$p" in dot/*) dirs+=(dot) ;; esac' ':' ck_linkmap

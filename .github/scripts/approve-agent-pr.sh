@@ -14,12 +14,15 @@ shopt -s inherit_errexit
 #   AAP_PR        the PR number (the dispatch input `pr`)
 #   AAP_HEAD_SHA  the head the caller judged (the dispatch input `head_sha`)
 #   AAP_REF       github.ref
-#   AAP_ACTOR     github.actor
+#   AAP_ACTOR     github.triggering_actor
 #   AAP_REPO      github.repository (OWNER/NAME)
 #   GH_TOKEN      the token gh uses for every call (reads and the review)
 #
-# Gates, in this order; the first one that refuses stops the run with exit 1
-# and its reason on stderr, and nothing is approved:
+# Gates, numbered for reference (the code orders them as 1, 2, the PR's state,
+# author, head repo and base, 3's human reviews, then 5, the base-commit check,
+# 6, 7); the first one that refuses stops the run with a non-zero exit (1, or 4
+# from the checks of bin/lib/gh-request-approval.sh) and its reason on stderr,
+# and nothing is approved:
 #   1. AAP_REF is refs/heads/main and main is the repo's default branch
 #   2. AAP_ACTOR is in aap_allowed_actors and is the PR's author
 #   3. the PR is open, not from a fork (its head repo is this repo) and its base
@@ -47,8 +50,9 @@ shopt -s inherit_errexit
 #        - the command names granted by every settings file under dot/
 #          (`Bash(<cmd> ...)` and `command(<cmd> ...)` in permissions.allow) and
 #          called by its hooks (and by every hooks.json under dot/), and the
-#          `.../bin/<cmd>` an Exec*= line of a systemd unit under dot/ runs: bin/<cmd>,
-#          the file a symlink bin/<cmd> resolves to, and for a bin/<cmd> that is
+#          `.../bin/<cmd>` an Exec*= line of a dot/*.service unit runs: bin/<cmd>,
+#          the file a symlink bin/<cmd> resolves to (when it resolves inside the
+#          checkout), and for a bin/<cmd> that is
 #          built rather than tracked, the src/<dir>/ whose Makefile names
 #          bin/<cmd>
 #        - deploy's link map: bin/deploy.sh links each entry of dot/ and each
@@ -57,7 +61,8 @@ shopt -s inherit_errexit
 #          path must be the same at the base and at AAP_HEAD_SHA
 #        - symlinks are gg_scan's (gate 6)
 #   8. completeness: gate 5 refuses 100 or more files and gg_scan refuses a
-#      diff whose file count is not the compare's
+#      diff whose file count is not the compare's; gate 7 reads the file list
+#      gate 5 validated
 # Then: POST a review with commit_id=AAP_HEAD_SHA and event=APPROVE.
 #
 # Requires bash, git, gh and jq on PATH.
@@ -119,10 +124,17 @@ aap_command_names() {
 # aap_targets -- the targets of gate 7 that are read from the checkout, one per
 # line: "exact <path>" or "prefix <dir>/".
 aap_targets() {
-  local f name mode real mk
+  local f name mode real mk rc
   printf '%s\n' 'prefix bin/lib/' 'prefix githooks/' 'exact bin/deploy.sh' \
     'exact dot/gemini-config/hooks.json'
   printf '%s\n' 'prefix rc/' 'prefix dot/git/' 'prefix dot/systemd-user/' 'exact dot/tmux.conf'
+  # Listings go to files first: a process substitution's exit status is never
+  # seen, so a failing listing would just yield fewer targets.
+  git -C "$aap_root" ls-files -z -- dot >"$aap_scratch/ls-dot" || aap_die "git ls-files dot failed"
+  git -C "$aap_root" ls-files -z -- 'dot/*.service' >"$aap_scratch/ls-service" \
+    || aap_die "git ls-files dot/*.service failed"
+  git -C "$aap_root" ls-files -z -- 'src/*/Makefile' >"$aap_scratch/ls-makefile" \
+    || aap_die "git ls-files src/*/Makefile failed"
   while IFS= read -r -d '' f; do
     case "${f##*/}" in
       hooks.json) ;;
@@ -130,15 +142,18 @@ aap_targets() {
     esac
     aap_command_names "$aap_root/$f" >>"$aap_scratch/names" \
       || aap_die "cannot read the command names of $f"
-  done < <(git -C "$aap_root" ls-files -z -- dot)
-  # what systemd units run: every .../bin/<cmd> on an Exec*= line
+  done <"$aap_scratch/ls-dot"
+  # what systemd units run: every .../bin/<cmd> on an Exec*= line (grep rc 1 is
+  # no match; a read error is rc 2 and refuses)
   while IFS= read -r -d '' f; do
-    { grep -E '^[[:space:]]*Exec[A-Za-z]*=' "$aap_root/$f" || true; } \
-      | { grep -oE '/bin/[A-Za-z0-9_.-]+' || true; } | sed 's|^/bin/||' >>"$aap_scratch/names" \
+    { grep -E '^[[:space:]]*Exec[A-Za-z]*=' "$aap_root/$f" || [ $? -eq 1 ]; } \
+      | { grep -oE '/bin/[A-Za-z0-9_.-]+' || [ $? -eq 1 ]; } | sed 's|^/bin/||' >>"$aap_scratch/names" \
       || aap_die "cannot read the Exec lines of $f"
-  done < <(git -C "$aap_root" ls-files -z -- 'dot/*.service')
+  done <"$aap_scratch/ls-service"
+  sort -u "$aap_scratch/names" >"$aap_scratch/names-sorted" || aap_die "cannot sort the command names"
   while IFS= read -r name; do
-    [[ "$name" =~ ^[A-Za-z0-9_.-]+$ && "$name" != . && "$name" != .. ]] || continue
+    [[ "$name" =~ ^[A-Za-z0-9_.-]+$ && "$name" != . && "$name" != .. ]] \
+      || aap_die "unexpected command name '$name' in the settings/hooks/units; cannot protect it"
     mode="$(git -C "$aap_root" ls-files -s -- "bin/$name")" || aap_die "git ls-files bin/$name failed"
     if [ -n "$mode" ]; then
       echo "exact bin/$name"
@@ -150,12 +165,22 @@ aap_targets() {
     else
       # Not tracked: a binary built from src/ (gitignored) or no file at all.
       while IFS= read -r -d '' mk; do
-        if grep -qE "/bin/${name//./\\.}([^A-Za-z0-9_.-]|$)" "$aap_root/$mk"; then
-          echo "prefix ${mk%/Makefile}/"
-        fi
-      done < <(git -C "$aap_root" ls-files -z -- 'src/*/Makefile')
+        rc=0
+        grep -qE "/bin/${name//./\\.}([^A-Za-z0-9_.-]|$)" "$aap_root/$mk" || rc=$?
+        case "$rc" in
+          0) echo "prefix ${mk%/Makefile}/" ;;
+          1) ;;
+          *) aap_die "cannot read $mk" ;;
+        esac
+      done <"$aap_scratch/ls-makefile"
     fi
-  done < <(sort -u "$aap_scratch/names")
+  done <"$aap_scratch/names-sorted"
+}
+
+# aap_dismiss <nwo> <pr> <review id> <message> -- dismiss one review of the PR.
+aap_dismiss() {
+  gh api -X PUT "repos/$1/pulls/$2/reviews/$3/dismissals" --hostname github.com \
+    -f message="$4" -f event=DISMISS >/dev/null
 }
 
 # aap_names_at_head <nwo> <dir> <sha> -- the entry names of <dir> at <sha>, sorted.
@@ -163,7 +188,7 @@ aap_names_at_head() {
   local out enc
   enc="$(jq -rn --arg p "$2" '$p | split("/") | map(@uri) | join("/")')" || aap_die "cannot encode $2"
   out="$(gh api "repos/$1/contents/$enc?ref=$3" --hostname github.com)" \
-    || aap_die "gh api contents/$2?ref=$3 failed"
+    || aap_die "gh api contents/$2?ref=$3 failed (absent at $3?)"
   jq -er 'if type != "array" or length >= 1000 then error("not a complete directory listing")
           else .[] | .name | strings end' <<<"$out" | LC_ALL=C sort \
     || aap_die "unexpected contents/$2?ref=$3 response"
@@ -175,20 +200,13 @@ aap_names_at_base() {
 }
 
 # aap_check_dotrc <nwo> <sha> -- gate 7 over the range gra_check_paths judged.
-# shellcheck disable=SC2154  # gra_base_sha and gra_nfiles are set by gra_check_paths
 aap_check_dotrc() {
-  local nwo="$1" sha="$2" files_json p kind t d
+  local nwo="$1" sha="$2" p kind t d
   local reasons=() dirs=()
   : >"$aap_scratch/names"
   aap_targets >"$aap_scratch/targets"
-  files_json="$(gh api "repos/$nwo/compare/$gra_base_sha...$sha" --hostname github.com)" \
-    || aap_die "gh api compare/$gra_base_sha...$sha failed"
-  jq -j '.files[] | (.filename, "\u0000"), (.previous_filename // empty | (., "\u0000"))' \
-    <<<"$files_json" >"$aap_scratch/paths" || aap_die "unexpected compare/$gra_base_sha...$sha response"
-  # the count gra_check_paths checked; a different list here is not the range it judged
-  [ "$(jq '.files | length' <<<"$files_json")" = "$gra_nfiles" ] \
-    || aap_die "compare/$gra_base_sha...$sha lists a different number of files than before"
-
+  # $aap_scratch/paths is the validated list gra_check_paths wrote (filename and
+  # previous_filename of every file, NUL-separated)
   while IFS= read -r -d '' p; do
     while read -r kind t; do
       case "$kind" in
@@ -206,7 +224,7 @@ aap_check_dotrc() {
   if [ "${#dirs[@]}" -ne 0 ]; then
     while IFS= read -r d; do
       aap_names_at_base "$d" >"$aap_scratch/base-names" \
-        || { reasons+=("$d: not a directory at the base; deploy's link map may change"); continue; }
+        || { reasons+=("$d: cannot list it at the base (absent or unreadable); deploy's link map may change"); continue; }
       aap_names_at_head "$nwo" "$d" "$sha" >"$aap_scratch/head-names"
       cmp -s "$aap_scratch/base-names" "$aap_scratch/head-names" \
         || reasons+=("$d/: its entries differ between the base and $sha; deploy's link map changes")
@@ -278,17 +296,21 @@ aap_main() {
   review="$(gh api -X POST "repos/$nwo/pulls/$pr/reviews" --hostname github.com \
     -f commit_id="$sha" -f event=APPROVE \
     -f body="Approved by the approve workflow: every gate passed for $sha.")" \
-    || aap_die "posting the review on #$pr failed"
-  review_id="$(jq -er --arg s "$sha" \
-    'select(.state == "APPROVED" and .commit_id == $s) | .id | numbers' <<<"$review")" \
-    || aap_die "unexpected review response for #$pr (not an approval of $sha): $review"
+    || aap_die "posting the review on #$pr failed; an approval may have been recorded: check #$pr and dismiss it by hand"
+  if ! review_id="$(jq -er --arg s "$sha" \
+    'select(.state == "APPROVED" and .commit_id == $s) | .id | numbers' <<<"$review")"; then
+    # not an approval of $sha; if the response still names a review, dismiss it
+    if review_id="$(jq -er '.id | numbers' <<<"$review" 2>/dev/null)" \
+      && aap_dismiss "$nwo" "$pr" "$review_id" "The review response was not an approval of $sha."; then
+      aap_die "unexpected review response for #$pr (not an approval of $sha); review $review_id dismissed: $review"
+    fi
+    aap_die "unexpected review response for #$pr (not an approval of $sha); an approval may be on the PR: check it and dismiss it by hand: $review"
+  fi
 
   # A push between the read above and the review would leave an approval on a
   # PR whose head was never judged; a failed read cannot rule that out either.
   if ! head="$(aap_head "$nwo" "$pr")" || [ "$head" != "$sha" ]; then
-    gh api -X PUT "repos/$nwo/pulls/$pr/reviews/$review_id/dismissals" --hostname github.com \
-      -f message="The head is no longer $sha (or could not be read) after the approval." \
-      -f event=DISMISS >/dev/null \
+    aap_dismiss "$nwo" "$pr" "$review_id" "The head is no longer $sha (or could not be read) after the approval." \
       || aap_die "#$pr head is ${head:-unknown}, not $sha, and dismissing review $review_id FAILED; dismiss it by hand"
     aap_die "#$pr head is ${head:-unknown}, not $sha, after the approval; review $review_id dismissed"
   fi

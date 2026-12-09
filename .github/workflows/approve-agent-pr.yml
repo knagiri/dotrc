@@ -1,8 +1,8 @@
 name: approve-agent-pr
 
 # Approves one PR as the GitHub App, after .github/scripts/approve-agent-pr.sh
-# has judged it (its header lists the gates). bin/gh-request-approval starts it;
-# starting it directly gets the same judgement.
+# has judged it (its header lists the gates). However it is started, the script
+# judges the PR.
 #
 # Only code of the dispatched ref, which the script requires to be main, is
 # checked out and run. The PR is read through the API alone.
@@ -54,6 +54,6 @@ jobs:
           AAP_PR: ${{ inputs.pr }}
           AAP_HEAD_SHA: ${{ inputs.head_sha }}
           AAP_REF: ${{ github.ref }}
-          AAP_ACTOR: ${{ github.actor }}
+          AAP_ACTOR: ${{ github.triggering_actor }}
           AAP_REPO: ${{ github.repository }}
         run: .github/scripts/approve-agent-pr.sh
