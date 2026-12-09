@@ -243,6 +243,39 @@ func TestPass_ExclusiveWithPRWatch(t *testing.T) {
 	}
 }
 
+// A message that arrives while a delivery awaits confirmation is not marked
+// read by the confirmation, and is delivered by the next pass.
+func TestPass_MessageDuringConfirmationDeliveredNext(t *testing.T) {
+	conn := ledger(t)
+	first := send(t, conn, idChild, "report", "x")
+	d := &deliverer{}
+	var out bytes.Buffer
+	Pass(conn, now, map[string]bool{}, d.deps(), &out)
+	if len(d.targets) != 1 {
+		t.Fatalf("not delivered:\n%s", &out)
+	}
+	second := send(t, conn, idChild, "note", "arrived meanwhile")
+	exec(t, conn, "INSERT INTO events(session_id, event_type, state, created_at) VALUES (?, 'UserPromptSubmit', 'busy', ?)", idParent, now.Unix()+5)
+	at := now.Add(time.Minute)
+	Pass(conn, at, map[string]bool{}, d.deps(), &out)
+	if _, r, _ := deliveredAt(t, conn, first); r.Int64 != at.Unix() {
+		t.Errorf("first not confirmed:\n%s", &out)
+	}
+	if dl, r, _ := deliveredAt(t, conn, second); r.Valid || dl.Valid {
+		t.Errorf("second read or delivered by the confirming pass: delivered %v read %v", dl, r)
+	}
+	if len(d.targets) != 1 {
+		t.Fatalf("delivered in the confirming pass")
+	}
+	Pass(conn, at.Add(time.Minute), map[string]bool{}, d.deps(), &out)
+	if len(d.targets) != 2 || !strings.Contains(d.msgs[1], "1 件") {
+		t.Fatalf("second not delivered by the next pass (%d deliveries):\n%s", len(d.targets), &out)
+	}
+	if dl, _, _ := deliveredAt(t, conn, second); !dl.Valid {
+		t.Errorf("second has no delivery record")
+	}
+}
+
 func TestPass_FailedLaunchDropsRecord(t *testing.T) {
 	conn := ledger(t)
 	a := send(t, conn, idChild, "report", "x")

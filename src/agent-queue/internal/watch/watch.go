@@ -4,8 +4,8 @@
 //
 // A pass reconciles the ledger against the live rosters, wakes the sessions
 // whose watched PR has news (see package prwatch) and those with unread inbox
-// messages they are not waiting for (see package inboxwatch), records the PR numbers of
-// delegated branches (see package prref), then hibernates the sessions
+// messages (see package inboxwatch; a session that waits for them normally
+// has read them before the pass), records the PR numbers of delegated branches (see package prref), then hibernates the sessions
 // that have sat idle past the threshold (see package hibernate). Hibernation
 // goes last so that a session woken in this pass is not stopped by it.
 package watch

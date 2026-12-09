@@ -274,6 +274,7 @@ func TestRunningClaudeDelegatesExcluding(t *testing.T) {
 		"short prefix": {[]string{idChild[:8]}, 1},
 		"both":         {[]string{idChild, idOther[:8]}, 0},
 		"empty entry":  {[]string{""}, 2},
+		"too short":    {[]string{idChild[:7], "b"}, 2},
 		"unrelated id": {[]string{idAgy}, 2},
 	} {
 		n, err := RunningClaudeDelegatesExcluding(conn, idParent, c.exclude)

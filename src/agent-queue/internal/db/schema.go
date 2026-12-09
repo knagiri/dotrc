@@ -143,7 +143,8 @@ CREATE TABLE IF NOT EXISTS session_links (
 -- read by the recipient (` + "`agent-queue inbox`" + ` / ` + "`wait`" + `) or delivered to it by the
 -- watch pass (package inboxwatch). No FK to sessions, like session_links: the
 -- recipient's or sender's row can be GC'd first. kind is one of report,
--- question, blocked, note (checked by the CLI). summary is flattened to one
+-- question, blocked, note (checked by db.SendInbox, not by a CHECK: CREATE
+-- TABLE IF NOT EXISTS would not add one to an existing database). summary is flattened to one
 -- line like memo. read_at is when the recipient read it, NULL while unread.
 -- delivered_at is when the watch pass resumed the recipient with it, NULL when
 -- no delivery awaits confirmation; failures counts the deliveries in a row no

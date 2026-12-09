@@ -2,6 +2,7 @@ package db
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -252,6 +253,20 @@ func ListDoneRows(conn *sql.DB, maxAgeSec int64) ([]Row, error) {
 // `claude --bg` prints and every message about a session uses.
 const minPrefix = 8
 
+// noSessionError is ResolveSessionID's answer for a prefix no session has.
+type noSessionError struct{ prefix string }
+
+func (e noSessionError) Error() string {
+	return fmt.Sprintf("no session in the queue DB starts with %q", e.prefix)
+}
+
+// IsNoSession reports whether err is ResolveSessionID finding no session (as
+// against an ambiguous prefix or a DB error).
+func IsNoSession(err error) bool {
+	var e noSessionError
+	return errors.As(err, &e)
+}
+
 // ResolveSessionID returns the one full session id that starts with prefix.
 // It refuses a prefix shorter than 8 chars, and one that matches no session
 // or more than one -- marking the wrong session done hides it from the list.
@@ -280,7 +295,7 @@ func ResolveSessionID(conn *sql.DB, prefix string) (string, error) {
 	}
 	switch len(ids) {
 	case 0:
-		return "", fmt.Errorf("no session in the queue DB starts with %q", prefix)
+		return "", noSessionError{prefix}
 	case 1:
 		return ids[0], nil
 	}

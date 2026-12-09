@@ -104,6 +104,8 @@ func RealDepsWithRegistry(hd hibernate.Deps, runningDelegates func() (map[string
 // The PR watch's own policy is checked before anything else: a session with
 // delegates still running with open work is skipped, whether it is running or
 // gone: stopping the delegator would leave their reports without a recipient.
+// A skip (hibernate.SkipError) is not counted as a failure by Pass, so it never
+// reaches MaxFailures, and nothing but the pr-watch "skipped" log line shows it.
 func Deliver(p db.PRWatch, msg string, deps Deps) error {
 	policy := deliver.Policy{
 		Precheck: func() error {

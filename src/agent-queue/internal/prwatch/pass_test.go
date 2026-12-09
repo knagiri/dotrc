@@ -1687,3 +1687,38 @@ func TestDeliver_JudgesTheResolvedPathAgainstTheConfigDir(t *testing.T) {
 		t.Errorf("ran %q, want one launch", w.ran)
 	}
 }
+
+// A session with an inbox delivery awaiting confirmation takes no PR delivery:
+// one prompt would confirm both. The skip is not a failure.
+func TestPass_HeldBackByInboxDelivery(t *testing.T) {
+	conn := ledger(t, sid)
+	if err := db.SetPRSeen(conn, sid, pr, now.Unix()-600); err != nil {
+		t.Fatal(err)
+	}
+	id, err := db.SendInbox(conn, sid, "", db.InboxReport, "x", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetInboxDelivered(conn, []int64{id}, now.Unix()-10); err != nil {
+		t.Fatal(err)
+	}
+	w := &world{activity: news}
+	var out bytes.Buffer
+	if got := Pass(conn, now, DefaultDebounce, w.deps(), &out); len(got) != 0 || len(w.ran) != 0 {
+		t.Fatalf("delivered while an inbox delivery awaits confirmation: %v %q\n%s", got, w.ran, &out)
+	}
+	if !strings.Contains(out.String(), "another delivery") {
+		t.Errorf("no skip line:\n%s", &out)
+	}
+	if at, _ := deliveredState(t, conn, sid); at.Valid {
+		t.Errorf("a PR delivery was recorded: %v", at)
+	}
+	// Once the inbox delivery is settled, the PR is delivered.
+	if _, err := db.ConfirmInboxDelivery(conn, sid, now.Unix()-10, now.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if got := Pass(conn, now, DefaultDebounce, w.deps(), &out); !got[sid] {
+		t.Errorf("not delivered after the inbox delivery settled:\n%s", &out)
+	}
+}

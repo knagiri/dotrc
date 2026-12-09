@@ -118,7 +118,10 @@ func Message(pr string, a Activity, events []Event) string {
 // resumed, or that has a delivery awaiting confirmation, takes no new one until
 // a later pass: it cannot be resumed twice at once, and a delivery is confirmed
 // by any UserPromptSubmit since it, so two in flight would both be confirmed by
-// the one prompt.
+// the one prompt. An inbox delivery awaiting confirmation (see inboxwatch)
+// holds the session's PR deliveries back the same way, as inboxwatch holds
+// its own back for a PR delivery: the exclusion works in both directions. Such
+// a skip is not a failure.
 //
 // A watch whose PR cannot be read (gh failed: a token, the network) is skipped
 // and the other watches go on.
@@ -132,7 +135,11 @@ func Pass(conn *sql.DB, now time.Time, debounce time.Duration, deps Deps, out io
 	// Read before the loop, so a delivery confirmed by this pass still holds
 	// back the session's next one, and so a watch sorted ahead of the one in
 	// flight is held back too.
-	inFlight := map[string]bool{}
+	inFlight, err := db.InboxDeliveriesInFlight(conn)
+	if err != nil {
+		fmt.Fprintln(out, "pr-watch: failed:", err)
+		return resumed
+	}
 	for _, p := range watches {
 		if p.DeliveredAt != 0 {
 			inFlight[p.SessionID] = true

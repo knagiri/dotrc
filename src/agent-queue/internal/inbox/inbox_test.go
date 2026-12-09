@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -119,6 +120,68 @@ func TestSend_FromPrefixResolvedOrKeptVerbatim(t *testing.T) {
 	}
 }
 
+// A relative --report is stored as an absolute path, against the sender's cwd:
+// the recipient runs elsewhere.
+func TestSend_ReportPathMadeAbsolute(t *testing.T) {
+	f := newFixture(t)
+	f.send(t, "--to", idParent, "--report", ".delegate/report.md", "x")
+	ms, _ := db.UnreadInbox(f.conn, idParent)
+	want, _ := filepath.Abs(".delegate/report.md")
+	if len(ms) != 1 || ms[0].ReportPath != want || !filepath.IsAbs(ms[0].ReportPath) {
+		t.Errorf("report path = %+v, want %q", ms, want)
+	}
+}
+
+// An explicit --from is checked: it is stored, shown to the recipient and
+// matched as a prefix against delegates.
+func TestSend_FromValidated(t *testing.T) {
+	f := newFixture(t)
+	for name, from := range map[string]string{
+		"too short": "bbbbbbb",
+		"one char":  "a",
+		"bad chars": "bbbbbbbb; rm",
+		"slash":     "bbbbbbbb/../x",
+		"non-ascii": "bbbbbbbbあ",
+	} {
+		if code, _, _ := f.run(context.Background(), "send", "--to", idParent, "--from", from, "x"); code != ExitUsage {
+			t.Errorf("%s: exit %d, want %d", name, code, ExitUsage)
+		}
+	}
+	// An ambiguous prefix fails the send.
+	if _, err := f.conn.Exec("INSERT INTO sessions(session_id) VALUES (?)", "bbbbbbbb-1111-0000-0000-000000000000"); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, _ := f.run(context.Background(), "send", "--to", idParent, "--from", "bbbbbbbb", "x"); code != 1 {
+		t.Errorf("ambiguous: exit %d, want 1", code)
+	}
+	var n int
+	_ = f.conn.QueryRow("SELECT COUNT(*) FROM inbox_messages").Scan(&n)
+	if n != 0 {
+		t.Errorf("%d messages stored", n)
+	}
+}
+
+// The message is stored and the id printed although the trigger could not be
+// written; the failure is a warning.
+func TestSend_TouchFailureIsAWarning(t *testing.T) {
+	f := newFixture(t)
+	blocker := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.notifyDir = filepath.Join(blocker, "notify") // under a regular file
+	code, out, errOut := f.run(context.Background(), "send", "--to", idParent, "x")
+	if code != 0 || strings.TrimSpace(out) == "" {
+		t.Fatalf("send = %d, out %q: %s", code, out, errOut)
+	}
+	if !strings.Contains(errOut, "could not wake") {
+		t.Errorf("no warning: %q", errOut)
+	}
+	if ms, _ := db.UnreadInbox(f.conn, idParent); len(ms) != 1 {
+		t.Errorf("stored %+v", ms)
+	}
+}
+
 func TestSend_Refuses(t *testing.T) {
 	f := newFixture(t)
 	for name, c := range map[string]struct {
@@ -156,18 +219,18 @@ func TestInbox_ListsMarksAndEmpty(t *testing.T) {
 		t.Errorf("empty text inbox = %d %q", code, out)
 	}
 
-	f.send(t, "--to", idParent, "--from", idChild, "--report", "r.md", "first")
+	f.send(t, "--to", idParent, "--from", idChild, "--report", "/w/r.md", "first")
 	delete(f.env, agySessionEnv)
 	f.send(t, "--to", idParent, "second") // no --from and no env id: no sender
 	f.env[agySessionEnv] = idParent
 	_, out, _ = f.run(context.Background(), "inbox", "--json")
 	ms := decode(t, out)
-	if len(ms) != 2 || ms[0].Summary != "first" || *ms[0].FromSessionID != idChild || *ms[0].ReportPath != "r.md" ||
+	if len(ms) != 2 || ms[0].Summary != "first" || *ms[0].FromSessionID != idChild || *ms[0].ReportPath != "/w/r.md" ||
 		ms[1].FromSessionID != nil || ms[1].ReportPath != nil {
 		t.Errorf("json = %s", out)
 	}
 	_, out, _ = f.run(context.Background(), "inbox")
-	if !strings.Contains(out, "first") || !strings.Contains(out, "report: r.md") || !strings.Contains(out, "from "+idChild) {
+	if !strings.Contains(out, "first") || !strings.Contains(out, "report: /w/r.md") || !strings.Contains(out, "from "+idChild) {
 		t.Errorf("text = %q", out)
 	}
 	// Listing without --mark-read leaves them unread.
@@ -287,6 +350,69 @@ func TestWait_PollFallback(t *testing.T) {
 		}
 	case <-time.After(8 * time.Second):
 		t.Fatal("poll fallback did not find the message")
+	}
+}
+
+// An env id the ledger has no row for is used as it is by inbox and wait.
+func TestInbox_UnknownEnvIDUsedAsIs(t *testing.T) {
+	f := newFixture(t)
+	const stranger = "99999999-1111-0000-0000-000000000000"
+	f.env[claudeSessionEnv] = stranger
+	if _, err := db.SendInbox(f.conn, stranger, "", db.InboxNote, "for a stranger", ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range []string{"inbox", "wait"} {
+		code, out, errOut := f.run(context.Background(), cmd, "--json")
+		if code != 0 {
+			t.Fatalf("%s = %d: %s", cmd, code, errOut)
+		}
+		if ms := decode(t, out); len(ms) != 1 || ms[0].ToSessionID != stranger {
+			t.Errorf("%s: %+v", cmd, ms)
+		}
+	}
+}
+
+// failWriter fails every write.
+type failWriter struct{}
+
+func (failWriter) Write([]byte) (int, error) { return 0, errors.New("broken pipe") }
+
+// Messages whose output could not be written stay unread.
+func TestInbox_WriteFailureLeavesUnread(t *testing.T) {
+	f := newFixture(t)
+	f.send(t, "--to", idParent, "x")
+	for _, asJSON := range []bool{false, true} {
+		args := []string{"--session", idParent, "--mark-read"}
+		if asJSON {
+			args = append(args, "--json")
+		}
+		var errOut bytes.Buffer
+		code := run(context.Background(), f.conn, "inbox", args, Env{
+			Getenv: func(string) string { return "" }, Now: time.Now,
+			NotifyDir: f.notifyDir, NewWatcher: notify.NewWatcher,
+			Out: failWriter{}, Err: &errOut,
+		})
+		if code != 1 {
+			t.Errorf("json=%v: exit %d, want 1", asJSON, code)
+		}
+		if ms, _ := db.UnreadInbox(f.conn, idParent); len(ms) != 1 {
+			t.Errorf("json=%v: message marked read although it was not written", asJSON)
+		}
+	}
+}
+
+// When the watch cannot be set, wait says it polls.
+func TestWait_FallbackNoticeOnStderr(t *testing.T) {
+	f := newFixture(t)
+	f.send(t, "--to", idParent, "x")
+	var out, errOut bytes.Buffer
+	code := run(context.Background(), f.conn, "wait", []string{"--session", idParent}, Env{
+		Getenv: func(string) string { return "" }, Now: time.Now, NotifyDir: f.notifyDir,
+		NewWatcher: func(string) (notify.Watcher, error) { return notify.PollWatcher{}, errors.New("no inotify") },
+		Out:        &out, Err: &errOut,
+	})
+	if code != 0 || !strings.Contains(errOut.String(), "polling every") {
+		t.Errorf("exit %d, stderr %q", code, errOut.String())
 	}
 }
 

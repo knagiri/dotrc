@@ -19,6 +19,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -133,8 +134,9 @@ func envSession(getenv func(string) string) string {
 
 // ownSession is the session a command acts for: --session resolved against
 // the ledger, or the env id. An env id the ledger does not know is used as it
-// is (it is a full id, and messages may already be addressed to it); a
-// --session that does not resolve is an error.
+// is: it is a full id the agent CLI gave, usable although its ledger row is
+// not there yet or was garbage-collected. A --session that does not resolve is
+// an error.
 func ownSession(conn *sql.DB, cmd, flagValue string, env Env) (string, error) {
 	if flagValue != "" {
 		return db.ResolveSessionID(conn, flagValue)
@@ -184,10 +186,21 @@ func send(conn *sql.DB, args []string, env Env) error {
 	fromID := *from
 	if fromID == "" {
 		fromID = envSession(env.Getenv)
-	} else if full, err := db.ResolveSessionID(conn, fromID); err == nil {
-		fromID = full
+	} else {
+		fromID, err = explicitFrom(conn, fromID, env)
+		if err != nil {
+			return err
+		}
 	}
-	id, err := db.SendInbox(conn, toID, fromID, *kind, summary, *report)
+	reportPath := strings.TrimSpace(*report)
+	if reportPath != "" {
+		// The recipient runs in another cwd, so a path relative to this one
+		// would name a different file (or none) there.
+		if reportPath, err = filepath.Abs(reportPath); err != nil {
+			return fmt.Errorf("--report: %w", err)
+		}
+	}
+	id, err := db.SendInbox(conn, toID, fromID, *kind, summary, reportPath)
 	if err != nil {
 		return err
 	}
@@ -201,6 +214,30 @@ func send(conn *sql.DB, args []string, env Env) error {
 	fmt.Fprintln(env.Out, id)
 	return nil
 }
+
+// explicitFrom validates a --from given on the command line, which is stored
+// and later shown to the recipient and matched as a prefix against delegates:
+// at least 8 chars (as wait --from and ResolveSessionID require) and only the
+// characters a session id has. A session the ledger knows is stored as its
+// full id; one it does not know is kept as given; an ambiguous prefix or a DB
+// error fails the send.
+func explicitFrom(conn *sql.DB, from string, env Env) (string, error) {
+	if len(from) < 8 || strings.Trim(from, idChars) != "" {
+		fmt.Fprintln(env.Err, "send: --from needs at least 8 chars of a session id (letters, digits, - and _)")
+		return "", errUsage
+	}
+	full, err := db.ResolveSessionID(conn, from)
+	switch {
+	case err == nil:
+		return full, nil
+	case db.IsNoSession(err):
+		return from, nil
+	}
+	return "", err
+}
+
+// idChars are the characters a session id may have.
+const idChars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
 
 func list(conn *sql.DB, args []string, env Env) error {
 	fs := newFlags("inbox", env)
@@ -285,6 +322,8 @@ func wait(ctx context.Context, conn *sql.DB, args []string, env Env) error {
 
 // fromSender keeps the messages whose sender is from, or whose recorded
 // sender is a prefix of from (a sender may have recorded only its short id).
+// A recorded sender counts as a prefix only at 8 chars or more: a shorter one
+// would match any session.
 func fromSender(msgs []db.InboxMessage, from string) []db.InboxMessage {
 	out := msgs[:0:0]
 	for _, m := range msgs {
@@ -317,31 +356,50 @@ func nullable(s string) *string {
 	return &s
 }
 
+// errWriter keeps the first error of the writes through it.
+type errWriter struct {
+	w   io.Writer
+	err error
+}
+
+func (e *errWriter) Write(p []byte) (int, error) {
+	n, err := e.w.Write(p)
+	if err != nil && e.err == nil {
+		e.err = err
+	}
+	return n, err
+}
+
 // emit prints msgs, then marks exactly those read when asked: a message that
-// arrived after they were read stays unread.
+// arrived after they were read stays unread. Messages whose output could not
+// be written are not marked: the recipient has not seen them.
 func emit(conn *sql.DB, msgs []db.InboxMessage, markRead, asJSON bool, env Env) error {
+	out := &errWriter{w: env.Out}
 	if asJSON {
-		out := make([]jsonMessage, 0, len(msgs))
+		list := make([]jsonMessage, 0, len(msgs))
 		for _, m := range msgs {
-			out = append(out, jsonMessage{m.ID, m.ToSessionID, nullable(m.FromSessionID), m.Kind, m.Summary, nullable(m.ReportPath), m.CreatedAt})
+			list = append(list, jsonMessage{m.ID, m.ToSessionID, nullable(m.FromSessionID), m.Kind, m.Summary, nullable(m.ReportPath), m.CreatedAt})
 		}
-		b, err := json.Marshal(out)
+		b, err := json.Marshal(list)
 		if err != nil {
 			return err
 		}
-		fmt.Fprintln(env.Out, string(b))
+		fmt.Fprintln(out, string(b))
 	} else {
 		for _, m := range msgs {
 			from := m.FromSessionID
 			if from == "" {
 				from = "-"
 			}
-			fmt.Fprintf(env.Out, "#%d %s from %s at %s\n", m.ID, m.Kind, from, time.Unix(m.CreatedAt, 0).Format("2006-01-02 15:04:05"))
-			fmt.Fprintf(env.Out, "  %s\n", m.Summary)
+			fmt.Fprintf(out, "#%d %s from %s at %s\n", m.ID, m.Kind, from, time.Unix(m.CreatedAt, 0).Format("2006-01-02 15:04:05"))
+			fmt.Fprintf(out, "  %s\n", m.Summary)
 			if m.ReportPath != "" {
-				fmt.Fprintf(env.Out, "  report: %s\n", m.ReportPath)
+				fmt.Fprintf(out, "  report: %s\n", m.ReportPath)
 			}
 		}
+	}
+	if out.err != nil {
+		return fmt.Errorf("write messages: %w", out.err)
 	}
 	if !markRead || len(msgs) == 0 {
 		return nil

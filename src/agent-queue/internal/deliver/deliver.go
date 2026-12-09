@@ -49,7 +49,9 @@ type Target struct {
 // Policy is what the caller adds to the checks Deliver makes on its own. A
 // non-nil error from either hook is returned as it is (a hibernate.SkipError
 // leaves the delivery to a later pass), and nothing has been stopped or
-// launched by then.
+// launched by then. The exception is a hibernate.SkipError from BeforeStop for
+// a session the ledger has as gone but the listing has: its reason is
+// prefixed by goneListed.
 type Policy struct {
 	// Precheck runs first, before anything is looked up.
 	Precheck func() error

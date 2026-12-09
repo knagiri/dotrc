@@ -67,8 +67,9 @@ make install
 
 `memo` / `pin` / `unpin` / `follow` / `unfollow` / `inbox` / `wait` は `--session`（8 桁以上の前方一致）を省くと `ANTIGRAVITY_CONVERSATION_ID` → `CLAUDE_CODE_SESSION_ID` の順に参照する。エージェントは
 hook とコマンド実行環境に自分の session id を入れるので、agent は id を知らずに自分の session へ書ける
-（例: `agent-queue pin --note "<待っているもの>"`）。どちらも無いとき、id が 1 件に決まらないとき、done の
-session に書こうとしたときは exit 1 で、理由を stderr に出す。
+（例: `agent-queue pin --note "<待っているもの>"`）。`inbox` / `wait` 以外は、どちらも無いとき、id が 1 件に決まらないとき、done の
+session に書こうとしたときは exit 1 で、理由を stderr に出す。`inbox` / `wait` は、`--session` も env も無ければ exit 2（usage）、
+`--session` が解決できなければ exit 1 で、ledger に無い env の id はそのまま使い、done の確認はしない。
 
 ### 環境変数
 

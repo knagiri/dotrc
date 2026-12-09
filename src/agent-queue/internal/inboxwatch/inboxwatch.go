@@ -1,8 +1,9 @@
-// Package inboxwatch is the watch pass's inbox delivery: it resumes a session
-// that has unread inbox messages (see package inbox) and is not waiting for
-// them itself -- gone (hibernated, rebooted) or idle out of sight -- with a
-// prompt telling it to read them. A live session that runs `agent-queue wait`
-// is woken by that instead.
+// Package inboxwatch is the watch pass's inbox delivery: it resumes every open
+// session that has unread inbox messages (see package inbox) with a prompt
+// telling it to read them. It does not tell whether the session is waiting for
+// them: a live session that runs `agent-queue wait` normally reads them before
+// the pass gets to them, so only a gone (hibernated, rebooted) or idle-out-of-
+// sight one is left to resume.
 package inboxwatch
 
 import (
@@ -67,12 +68,18 @@ func Message(msgs []db.InboxMessage) string {
 //
 // One delivery per session at a time: a session with a delivery awaiting
 // confirmation -- this inbox's or a PR watch's -- takes no new one, because one
-// prompt would confirm both.
+// prompt would confirm both. The PR watch holds back for an inbox delivery the
+// same way (db.InboxDeliveriesInFlight), so the exclusion goes both ways.
+//
+// A skip (hibernate.SkipError) is not counted as a failure: it never reaches
+// deliver.MaxFailures, and nothing but the "skipped" log line shows it.
 //
 // What may hold a delivery back is the caller's policy (deliver.Policy). A
-// gone recipient is resumed without being stopped, and nothing holds it back:
-// its delegates -- including the sender -- are often still running, and
-// waiting for them would never deliver. A running recipient is stopped first,
+// gone recipient the `claude agents` listing does not have is resumed without
+// being stopped, and nothing holds it back: its delegates -- including the
+// sender -- are often still running, and waiting for them would never
+// deliver. A gone recipient the listing does have is treated as running
+// (deliver.Deliver), so the policy below applies to it. A running recipient is stopped first,
 // and is skipped while one of its Claude Code delegates other than this
 // delivery's senders is still running: such a delegate may report through
 // SendMessage, which needs the recipient's process, while a sender has
@@ -139,7 +146,7 @@ func Pass(conn *sql.DB, now time.Time, resumed map[string]bool, deps Deps, out i
 			// Nothing is known to have been launched: drop the record so the
 			// next pass tries again. If that fails too, confirm settles it.
 			if err := db.SetInboxDelivered(conn, ids, 0); err != nil {
-				fmt.Fprintln(out, "inbox-watch: failed:", err)
+				fmt.Fprintf(out, "inbox-watch: failed %s: %v\n", id, err)
 			}
 			if hibernate.IsSkip(err) {
 				fmt.Fprintf(out, "inbox-watch: skipped %s: %v\n", id, err)

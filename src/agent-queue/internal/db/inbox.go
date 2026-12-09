@@ -30,17 +30,17 @@ func ValidInboxKind(kind string) bool {
 
 // InboxMessage is one row of inbox_messages.
 type InboxMessage struct {
-	ID            int64  `json:"id"`
-	ToSessionID   string `json:"to_session_id"`
-	FromSessionID string `json:"from_session_id"`
-	Kind          string `json:"kind"`
-	Summary       string `json:"summary"`
-	ReportPath    string `json:"report_path"`
-	CreatedAt     int64  `json:"created_at"`
+	ID            int64
+	ToSessionID   string
+	FromSessionID string
+	Kind          string
+	Summary       string
+	ReportPath    string
+	CreatedAt     int64
 	// DeliveredAt and Failures are the watch pass's delivery record (see
 	// inboxwatch); 0 is none.
-	DeliveredAt int64 `json:"-"`
-	Failures    int   `json:"-"`
+	DeliveredAt int64
+	Failures    int
 }
 
 // SendInbox stores a message for the session to and returns its id. from and
@@ -80,11 +80,14 @@ func scanInbox(rows *sql.Rows) ([]InboxMessage, error) {
 		var m InboxMessage
 		if err := rows.Scan(&m.ID, &m.ToSessionID, &m.FromSessionID, &m.Kind, &m.Summary,
 			&m.ReportPath, &m.CreatedAt, &m.DeliveredAt, &m.Failures); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("scan inbox: %w", err)
 		}
 		out = append(out, m)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("scan inbox: %w", err)
+	}
+	return out, nil
 }
 
 // UnreadInbox returns the unread messages for the session to, oldest first. It
@@ -183,7 +186,7 @@ type InboxRecipient struct {
 	// or below maxFailures, oldest first.
 	Messages []InboxMessage
 	// Halted counts its unread messages delivery has given up on (failures at
-	// maxFailures, no delivery awaiting confirmation).
+	// or above maxFailures, no delivery awaiting confirmation).
 	Halted int
 }
 
@@ -211,7 +214,7 @@ func InboxRecipients(conn *sql.DB, maxFailures int) ([]InboxRecipient, error) {
 		if err := rows.Scan(&m.ID, &m.ToSessionID, &m.FromSessionID, &m.Kind, &m.Summary,
 			&m.ReportPath, &m.CreatedAt, &m.DeliveredAt, &m.Failures,
 			&r.Agent, &r.Cwd, &r.TranscriptPath, &r.Kind, &r.Gone); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("inbox recipients: %w", err)
 		}
 		if len(out) == 0 || out[len(out)-1].SessionID != m.ToSessionID {
 			r.SessionID = m.ToSessionID
@@ -231,7 +234,10 @@ func InboxRecipients(conn *sql.DB, maxFailures int) ([]InboxRecipient, error) {
 			cur.Halted++
 		}
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("inbox recipients: %w", err)
+	}
+	return out, nil
 }
 
 // PRDeliveriesInFlight returns the sessions with a PR watch delivery awaiting
@@ -246,17 +252,43 @@ func PRDeliveriesInFlight(conn *sql.DB) (map[string]bool, error) {
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("PR deliveries in flight: %w", err)
 		}
 		out[id] = true
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("PR deliveries in flight: %w", err)
+	}
+	return out, nil
+}
+
+// InboxDeliveriesInFlight returns the sessions with an inbox delivery awaiting
+// confirmation: an unread message with delivered_at set.
+func InboxDeliveriesInFlight(conn *sql.DB) (map[string]bool, error) {
+	rows, err := conn.Query(`SELECT DISTINCT to_session_id FROM inbox_messages
+		WHERE read_at IS NULL AND delivered_at IS NOT NULL`)
+	if err != nil {
+		return nil, fmt.Errorf("inbox deliveries in flight: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("inbox deliveries in flight: %w", err)
+		}
+		out[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("inbox deliveries in flight: %w", err)
+	}
+	return out, nil
 }
 
 // RunningClaudeDelegatesExcluding counts the delegates of parent (linked by
 // session_links) that are Claude Code sessions still running with their work
 // open, leaving out any whose session id equals, or starts with, one of
-// exclude (an empty entry excludes nothing).
+// exclude (an entry shorter than 8 chars excludes nothing: see matchesAny).
 func RunningClaudeDelegatesExcluding(conn *sql.DB, parent string, exclude []string) (int, error) {
 	rows, err := conn.Query(`
 		SELECT s.session_id
@@ -273,20 +305,23 @@ func RunningClaudeDelegatesExcluding(conn *sql.DB, parent string, exclude []stri
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
-			return 0, err
+			return 0, fmt.Errorf("running claude delegates: %w", err)
 		}
 		if !matchesAny(id, exclude) {
 			n++
 		}
 	}
-	return n, rows.Err()
+	if err := rows.Err(); err != nil {
+		return 0, fmt.Errorf("running claude delegates: %w", err)
+	}
+	return n, nil
 }
 
-// matchesAny reports whether id equals, or starts with, one of the non-empty
-// prefixes.
+// matchesAny reports whether id equals, or starts with, one of the prefixes of
+// at least minPrefix chars: a shorter one would match unrelated sessions.
 func matchesAny(id string, prefixes []string) bool {
 	for _, p := range prefixes {
-		if p != "" && strings.HasPrefix(id, p) {
+		if len(p) >= minPrefix && strings.HasPrefix(id, p) {
 			return true
 		}
 	}
