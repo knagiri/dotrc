@@ -371,6 +371,36 @@ else
   bad "I5: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
 fi
 
+# I5r: worktree.useRelativePaths stores a relative gitdir. An unrelated worktree
+# must not make the scan fail (all branches skipped), and a moved rebasing
+# worktree must still protect its branch.
+read -r bare work < <(new_case caseI5r)
+merged_gone "$work"
+git -C "$work" fetch -q --prune
+git -C "$work" -c worktree.useRelativePaths=true worktree add -q -b other "$tmp/caseI5r/other"
+out="$(cd "$work" && "$src" --no-fetch 2>&1)"; rc=$?
+branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
+if [ "$rc" -eq 0 ] && [ "$branch_left" = no ]; then
+  ok "I5r: a relative-path worktree does not block reaping a merged branch"
+else
+  bad "I5r: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
+fi
+read -r bare work < <(new_case caseI5s)
+merged_gone "$work"
+git -C "$work" fetch -q --prune
+git -C "$work" -c worktree.useRelativePaths=true worktree add -q "$tmp/caseI5s/rb" feat
+(cd "$tmp/caseI5s/rb" && GIT_SEQUENCE_EDITOR='sed -i 1s/^pick/edit/' \
+  git rebase -q -i HEAD~1 >/dev/null 2>&1)
+mv "$tmp/caseI5s/rb" "$tmp/caseI5s/rb-moved"
+out="$(cd "$work" && "$src" --no-fetch 2>&1)"; rc=$?
+branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
+if [ "$rc" -eq 0 ] && [ "$branch_left" = yes ] \
+   && grep -q "in use by worktree $tmp/caseI5s/rb" <<<"$out"; then
+  ok "I5s: a moved relative-path rebasing worktree still protects the branch"
+else
+  bad "I5s: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
+fi
+
 # I6: `rebase --update-refs` lists branches it will move; one of them (feat) is
 # in use although no worktree has it checked out or as head-name.
 read -r bare work < <(new_case caseI6)

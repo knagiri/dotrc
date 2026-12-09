@@ -163,7 +163,12 @@ scan_worktrees() {
   for g in "$common"/worktrees/*/gitdir; do
     [ -f "$g" ] || continue
     IFS= read -r p <"$g" || [ -n "$p" ] || continue
-    admin_of["${p%/.git}"]="${g%/gitdir}"
+    # worktree.useRelativePaths (git 2.48+) stores the path relative to the
+    # admin dir. `realpath -m` normalizes without needing the directory to
+    # exist (prunable worktrees), so both sides compare in the same form.
+    case "$p" in /*) ;; *) p="${g%/gitdir}/$p" ;; esac
+    p="$(realpath -m -- "${p%/.git}")" || continue
+    admin_of["$p"]="${g%/gitdir}"
   done
   while IFS= read -r line; do
     case "$line" in
@@ -174,7 +179,7 @@ scan_worktrees() {
       "")
         [ -n "$cur" ] || continue
         # git lists the main worktree first; it has no worktrees/<id>/ entry.
-        if [ "$idx" = 0 ]; then admin="$common"; else admin="${admin_of[$cur]:-}"; fi
+        if [ "$idx" = 0 ]; then admin="$common"; else admin="${admin_of[$(realpath -m -- "$cur")]:-}"; fi
         idx=$((idx + 1))
         [ -n "$admin" ] || return 1
         for f in rebase-merge/head-name rebase-apply/head-name BISECT_START; do
