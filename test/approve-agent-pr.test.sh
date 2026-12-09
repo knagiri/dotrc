@@ -49,6 +49,11 @@ mkfile src/q/main.go
 mkfile src/r/Makefile 'BIN := $(REPO_ROOT)/bin/qtoolx'
 mkfile src/r/main.go
 mkfile githooks/pre-commit
+mkfile rc/bashrc
+mkfile dot/git/config
+mkfile dot/tmux.conf
+mkfile dot/systemd-user/job.service $'[Service]\nExecStart=/usr/bin/nice -n 10 %h/x/bin/timerjob run'
+mkfile bin/timerjob
 mkfile docs/a.md
 git -C "$repo" add -A
 git -C "$repo" -c user.name=t -c user.email=t@example.invalid commit -q -m init
@@ -72,6 +77,7 @@ pop() {
 }
 S="$AAP_TEST_STATE"
 case "$*" in
+  "api graphql "*) cat "$S/threads" ;;
   "api -X POST repos/"*/pulls/*/reviews*)
     jq -cn --arg s "$(cat "$S/review_sha")" --arg st "$(cat "$S/review_state")" \
       '{id: 7, state: $st, commit_id: $s}'
@@ -135,6 +141,13 @@ listing() {
     | jq -R '{name: .}' | jq -s . >"$state/dirs/$sha/$d.json"
 }
 heads() { printf '%s\n' "$@" >"$state/heads"; }
+threads() {  # threads <isResolved> <first comment author __typename> <review state or "">
+  jq -cn --argjson r "$1" --arg t "$2" --arg s "$3" \
+    '{data:{repository:{pullRequest:{
+      reviewThreads:{pageInfo:{hasNextPage:false}, nodes:[{isResolved:$r, comments:{nodes:[{author:{__typename:$t}}]}}]},
+      latestOpinionatedReviews:{pageInfo:{hasNextPage:false},
+        nodes:(if $s == "" then [] else [{state:$s, author:{__typename:"User"}}] end)}}}}}' >"$state/threads"
+}
 pr_set() { jq -c "$1" "$state/pr.json" >"$state/pr.next" && mv "$state/pr.next" "$state/pr.json"; }
 reset_state() {
   rm -rf "$state"; mkdir -p "$state"
@@ -142,10 +155,11 @@ reset_state() {
   jq -cn --arg o "$owner" --arg n "$nwo" \
     '{state:"open", user:{login:$o}, head:{sha:"", repo:{full_name:$n}}, base:{ref:"main"}}' >"$state/pr.json"
   heads "$sha"
+  threads true User ""
   echo "$base_sha" >"$state/branch_sha"
   echo "$sha" >"$state/review_sha"; echo APPROVED >"$state/review_state"
   echo 0 >"$state/review_rc"; echo 0 >"$state/dismiss_rc"
-  local d; for d in dot dot/claude dot/claude/rules dot/nvim dot/agy-cli dot/gemini-config; do listing "$d"; done
+  local d; for d in dot dot/claude dot/claude/rules dot/nvim dot/agy-cli dot/gemini-config dot/git dot/systemd-user; do listing "$d"; done
   files_of docs/a.md
   run_env=(AAP_PR=42 "AAP_HEAD_SHA=$sha" AAP_REF=refs/heads/main "AAP_ACTOR=$owner" "AAP_REPO=$nwo")
 }
@@ -220,6 +234,12 @@ ck_pr() {
   # the head is not the SHA from the start: nothing is compared
   reset_state; heads "$other_sha"; aap "$1"; refused && ! grep -q compare "$tmp/log"
 }
+ck_human() {  # gh-request-approval's human-review gate
+  reset_state; threads false User ""; aap "$1"; refused && grep -q 'started by a human' "$tmp/err" || return 1
+  reset_state; threads true User CHANGES_REQUESTED; aap "$1"; refused && grep -q CHANGES_REQUESTED "$tmp/err" || return 1
+  # a thread a bot started does not stop it
+  reset_state; threads false Bot ""; aap "$1"; [ "$rc" -eq 0 ] && approved
+}
 ck_head_race() {
   # moved while it was judged: no review
   reset_state; heads "$sha" "$other_sha"; aap "$1"; refused || return 1
@@ -261,7 +281,8 @@ ck_targets() {  # this repo's targets, each alone (both sides of a rename)
   local p
   for p in bin/lib/new.sh githooks/pre-commit bin/deploy.sh dot/gemini-config/hooks.json \
            bin/wrap bin/linked bin/realimpl bin/colon bin/hookimpl bin/abshook bin/agywrap \
-           bin/gemhook src/q/main.go; do
+           bin/gemhook src/q/main.go rc/bashrc rc/new dot/git/config dot/tmux.conf \
+           dot/systemd-user/job.service bin/timerjob; do
     reset_state; files_of "$p"; aap "$1"; refused && grep -qF "$p" "$tmp/err" || { echo "  (target $p)"; return 1; }
   done
   reset_state; renamed bin/wrap docs/wrap.md; aap "$1"; refused || return 1
@@ -277,7 +298,7 @@ ck_linkmap() {  # deploy's link map: entries of dot/ and of a touched dot/<dir>/
   reset_state; files_of dot/nvim/init.lua; rm "$state/dirs/$sha/dot/nvim.json"; aap "$1"; refused
 }
 
-checks="ck_happy ck_inputs ck_ref ck_actor ck_pr ck_head_race ck_review_response ck_b_gates ck_base_moved ck_targets ck_linkmap"
+checks="ck_happy ck_inputs ck_ref ck_actor ck_pr ck_human ck_head_race ck_review_response ck_b_gates ck_base_moved ck_targets ck_linkmap"
 for c in $checks; do
   if "$c" "$repo/.github/scripts/approve-agent-pr.sh"; then echo "ok: $c"
   else echo "FAIL: $c rc=$rc log=$(cat "$tmp/log") err=$(cat "$tmp/err")"; fail=1; fi
@@ -334,6 +355,9 @@ expect_broken nopaths '  gra_check_paths "$nwo"' '  : gra_check_paths "$nwo"' ck
 expect_broken nocontent '  gra_check_content "$nwo"' '  : gra_check_content "$nwo"' ck_b_gates
 expect_broken nobasecheck '[ "$gra_base_sha" = "$(git -C "$aap_root" rev-parse HEAD)" ]' 'true' ck_base_moved
 expect_broken nofixed "'prefix bin/lib/' 'prefix githooks/' 'exact bin/deploy.sh' \\" '\' ck_targets
+expect_broken noexecuted "'prefix rc/' 'prefix dot/git/' 'prefix dot/systemd-user/' 'exact dot/tmux.conf'" "'exact nothing'" ck_targets
+expect_broken nosystemd "grep -oE '/bin/[A-Za-z0-9_.-]+'" "grep -oE '/nothing/'" ck_targets
+expect_broken nohuman '  gra_check_human_reviews "${nwo%%/*}"' '  : gra_check_human_reviews "${nwo%%/*}"' ck_human
 expect_broken nofixedhooks "    'exact dot/gemini-config/hooks.json'" "    'exact nothing'" ck_targets
 expect_broken noallowlist 'capture("^(Bash|command)' 'capture("^(Nothing)' ck_targets
 expect_broken nocommandform 'capture("^(Bash|command)' 'capture("^(Bash)' ck_targets

@@ -23,7 +23,9 @@ shopt -s inherit_errexit
 #   1. AAP_REF is refs/heads/main and main is the repo's default branch
 #   2. AAP_ACTOR is in aap_allowed_actors and is the PR's author
 #   3. the PR is open, not from a fork (its head repo is this repo) and its base
-#      is the default branch
+#      is the default branch; no unresolved review thread started by a human and
+#      no CHANGES_REQUESTED review (gra_check_human_reviews of
+#      bin/lib/gh-request-approval.sh, run as is)
 #   4. the PR head is AAP_HEAD_SHA (read here, again right before the review,
 #      and once more after it: a head that moved after the review gets the
 #      review dismissed and the run fails)
@@ -37,9 +39,15 @@ shopt -s inherit_errexit
 #   7. targets of this repo (aap_check_dotrc), each matched against both sides
 #      of every changed path:
 #        - under bin/lib/ or githooks/; bin/deploy.sh; dot/gemini-config/hooks.json
+#        - what runs without anyone approving it, or changes what an allowlisted
+#          command runs: under rc/ (sourced by every bash, whose aliases,
+#          functions and PATH an agent's shell picks up), under dot/git/ (the
+#          config allowlisted git subcommands read: pager, external diff, ...),
+#          under dot/systemd-user/ (units started by timers), dot/tmux.conf
 #        - the command names granted by every settings file under dot/
 #          (`Bash(<cmd> ...)` and `command(<cmd> ...)` in permissions.allow) and
-#          called by its hooks (and by every hooks.json under dot/): bin/<cmd>,
+#          called by its hooks (and by every hooks.json under dot/), and the
+#          `.../bin/<cmd>` an Exec*= line of a systemd unit under dot/ runs: bin/<cmd>,
 #          the file a symlink bin/<cmd> resolves to, and for a bin/<cmd> that is
 #          built rather than tracked, the src/<dir>/ whose Makefile names
 #          bin/<cmd>
@@ -114,6 +122,7 @@ aap_targets() {
   local f name mode real mk
   printf '%s\n' 'prefix bin/lib/' 'prefix githooks/' 'exact bin/deploy.sh' \
     'exact dot/gemini-config/hooks.json'
+  printf '%s\n' 'prefix rc/' 'prefix dot/git/' 'prefix dot/systemd-user/' 'exact dot/tmux.conf'
   while IFS= read -r -d '' f; do
     case "${f##*/}" in
       hooks.json) ;;
@@ -122,6 +131,12 @@ aap_targets() {
     aap_command_names "$aap_root/$f" >>"$aap_scratch/names" \
       || aap_die "cannot read the command names of $f"
   done < <(git -C "$aap_root" ls-files -z -- dot)
+  # what systemd units run: every .../bin/<cmd> on an Exec*= line
+  while IFS= read -r -d '' f; do
+    { grep -E '^[[:space:]]*Exec[A-Za-z]*=' "$aap_root/$f" || true; } \
+      | { grep -oE '/bin/[A-Za-z0-9_.-]+' || true; } | sed 's|^/bin/||' >>"$aap_scratch/names" \
+      || aap_die "cannot read the Exec lines of $f"
+  done < <(git -C "$aap_root" ls-files -z -- 'dot/*.service')
   while IFS= read -r name; do
     [[ "$name" =~ ^[A-Za-z0-9_.-]+$ && "$name" != . && "$name" != .. ]] || continue
     mode="$(git -C "$aap_root" ls-files -s -- "bin/$name")" || aap_die "git ls-files bin/$name failed"
@@ -242,6 +257,7 @@ aap_main() {
   [ "$head_repo" = "$nwo" ] || aap_die "#$pr comes from another repository ($head_repo)"
   [ "$base_ref" = "$default_branch" ] || aap_die "#$pr targets '$base_ref', not '$default_branch'"
   [ "$head" = "$sha" ] || aap_die "#$pr head is $head, not $sha"
+  gra_check_human_reviews "${nwo%%/*}" "${nwo#*/}" "$pr"
 
   aap_scratch="$(mktemp -d)" || aap_die "mktemp -d failed"
   # shellcheck disable=SC2064  # expand now
