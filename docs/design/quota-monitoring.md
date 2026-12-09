@@ -31,7 +31,7 @@
 ```
 
 - `ts`: UTC ISO8601（テスト時は `AGENT_QUOTA_NOW` で Unix epoch 秒を固定可能）
-- `host`: `${AGENT_QUOTA_HOST:-$(hostname -s)}`
+- `host`: `AGENT_QUOTA_HOST` があればその値。無ければ `uname -n` の最初の `.` より前（取得失敗・空なら `unknown`）
 - `source`: `"claude"` または `"agy"`
 - `bucket`: `"claude-5h"`, `"claude-7d"`, `"gemini-5h"`, `"gemini-weekly"`, `"3p-5h"`, `"3p-weekly"`
 - `used_pct`: 0〜100 の数値（小数第 2 位丸め）。`agy` の `remaining_fraction`（0..1）は `(1 - remaining_fraction) * 100` へ変換する

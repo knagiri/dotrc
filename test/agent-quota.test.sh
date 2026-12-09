@@ -324,6 +324,67 @@ else
   nope "collect no-trailing-newline append failed"
 fi
 
+# 1h. host fallback without AGENT_QUOTA_HOST: uses `uname -n` (short form) even
+#     when no `hostname` command exists on PATH. Build a PATH farm that links
+#     every executable except hostname/uname, then add a uname stub.
+host_farm="$tmp/host_farm"
+mkdir -p "$host_farm"
+IFS=: read -ra _path_dirs <<<"$PATH"
+for _d in "${_path_dirs[@]}"; do
+  [ -d "$_d" ] || continue
+  for _f in "$_d"/*; do
+    _n="${_f##*/}"
+    case "$_n" in hostname | uname) continue ;; esac
+    [ -x "$_f" ] && [ ! -e "$host_farm/$_n" ] && ln -s "$_f" "$host_farm/$_n"
+  done
+done
+host_bin_fqdn="$tmp/host_bin_fqdn"
+host_bin_fail="$tmp/host_bin_fail"
+host_bin_blank="$tmp/host_bin_blank"
+host_bin_plain="$tmp/host_bin_plain"
+mkdir -p "$host_bin_fqdn" "$host_bin_fail" "$host_bin_blank" "$host_bin_plain"
+cat >"$host_bin_fqdn/uname" <<'EOF'
+#!/usr/bin/env bash
+[ "$1" = "-n" ] || exit 1
+echo foo.example.com
+EOF
+cat >"$host_bin_fail/uname" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+cat >"$host_bin_blank/uname" <<'EOF'
+#!/usr/bin/env bash
+[ "$1" = "-n" ] || exit 1
+echo ""
+exit 0
+EOF
+cat >"$host_bin_plain/uname" <<'EOF'
+#!/usr/bin/env bash
+[ "$1" = "-n" ] || exit 1
+echo bar
+EOF
+chmod +x "$host_bin_fqdn/uname" "$host_bin_fail/uname" "$host_bin_blank/uname" "$host_bin_plain/uname"
+
+check_host_fallback() {
+  local label="$1" bin="$2" want="$3" st
+  st="$tmp/st_host_$label"
+  if PATH="$bin:$host_farm" command -v hostname >/dev/null; then
+    nope "host fallback ($label): hostname unexpectedly on test PATH"
+    return
+  fi
+  if PATH="$bin:$host_farm" AGENT_QUOTA_STATE_DIR="$st" AGENT_QUOTA_NOW="$NOW" \
+     AGY_BIN="$stub_dir/agy-ok" "$sut" collect --source agy \
+     && jq -se --arg h "$want" '(map(.host) | unique) == [$h]' "$st/quota-history.jsonl" >/dev/null; then
+    pass "collect host fallback ($label) records host=$want without hostname command"
+  else
+    nope "collect host fallback ($label) mismatch: $(cat "$st/quota-history.jsonl" 2>/dev/null)"
+  fi
+}
+check_host_fallback fqdn "$host_bin_fqdn" foo
+check_host_fallback uname-fail "$host_bin_fail" unknown
+check_host_fallback uname-empty "$host_bin_blank" unknown
+check_host_fallback plain "$host_bin_plain" bar
+
 # --- 2. status (empty + rollover-aware daily + pace) --------------------------
 st_empty="$tmp/st_empty"
 out_empty_txt="$(AGENT_QUOTA_STATE_DIR="$st_empty" AGENT_QUOTA_NOW="$NOW" "$sut" status)"
