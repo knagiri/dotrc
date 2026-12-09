@@ -1,7 +1,7 @@
-# Collect agy quota snapshots every 30 minutes.
+# Collect Claude and agy quota snapshots hourly.
 #
 # Persistent=false avoids a burst of stale catch-up runs after sleep/shutdown;
-# the next 30-minute tick captures the live quota state cleanly.
+# the next hourly tick captures the live quota state cleanly.
 #
 # Account-level quota is shared across hosts: in a multi-host environment,
 # enable this timer on ONE designated host only.
@@ -12,10 +12,10 @@
 #   systemctl --user enable --now agent-quota-collect.timer
 
 [Unit]
-Description=Collect agy quota utilization every 30 minutes
+Description=Collect Claude and agy quota utilization hourly
 
 [Timer]
-OnCalendar=*:00,30:00
+OnCalendar=*:00:00
 Persistent=false
 
 [Install]

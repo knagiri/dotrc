@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tests for bin/agent-quota and dot/systemd-user/agent-quota-*.{service,timer}.
-# All external commands (agy, gh-issue-file) are stubbed inside the sandbox.
+# All external commands (agy, claude, gh-issue-file) are stubbed inside the sandbox.
 set -u
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -21,14 +21,14 @@ nope() { echo "FAIL: $1"; fail=1; }
 # Fixed reference time: 2026-12-08T12:00:00Z = 1796731200
 NOW=1796731200
 
-# --- 1. collect ---------------------------------------------------------------
+# --- 1. collect (agy, claude, all, error handling, time boundaries) -----------
 stub_dir="$tmp/stubs"
 mkdir -p "$stub_dir"
 
 cat >"$stub_dir/agy-ok" <<'EOF'
 #!/usr/bin/env bash
 if [ "${1:-}" != "usage" ] || [ "${2:-}" != "--json" ]; then
-  echo "unexpected args: $*" >&2
+  echo "unexpected agy args: $*" >&2
   exit 2
 fi
 cat <<'JSON'
@@ -72,9 +72,55 @@ printf '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":"nope"}}}
 EOF
 chmod +x "$stub_dir/agy-no-groups"
 
-st_col="$tmp/st_col"
-if AGENT_QUOTA_STATE_DIR="$st_col" AGENT_QUOTA_NOW="$NOW" AGENT_QUOTA_HOST="host-a" \
-   AGY_BIN="$stub_dir/agy-ok" "$sut" collect; then
+cat >"$stub_dir/agy-fail" <<'EOF'
+#!/usr/bin/env bash
+echo "agy boom" >&2
+exit 1
+EOF
+chmod +x "$stub_dir/agy-fail"
+
+# Claude stub: verifies TZ=UTC and exact CLI flags, emits payload from STUB_CLAUDE_JSON
+# or default realistic /usage output.
+cat >"$stub_dir/claude-ok" <<'EOF'
+#!/usr/bin/env bash
+if [ "${TZ:-}" != "UTC" ]; then
+  echo "expected TZ=UTC, got TZ=${TZ:-<unset>}" >&2
+  exit 2
+fi
+if [ "$*" != "-p /usage --output-format json --no-session-persistence" ]; then
+  echo "unexpected claude args: $*" >&2
+  exit 2
+fi
+if [ -n "${STUB_CLAUDE_JSON:-}" ]; then
+  printf '%s\n' "$STUB_CLAUDE_JSON"
+  exit 0
+fi
+cat <<'JSON'
+{
+  "type": "result",
+  "subtype": "success",
+  "is_error": false,
+  "local_command": "usage",
+  "num_turns": 0,
+  "duration_api_ms": 0,
+  "total_cost_usd": 0,
+  "result": "You are currently using your subscription to power your Claude Code usage\n\nCurrent session: 14% used · resets Dec 9, 6:30am (UTC)\nCurrent week (all models): 23% used · resets Dec 14, 8pm (UTC)\nCurrent week (Fable): 0% used · resets Dec 14, 8pm (UTC)\n"
+}
+JSON
+EOF
+chmod +x "$stub_dir/claude-ok"
+
+cat >"$stub_dir/claude-fail" <<'EOF'
+#!/usr/bin/env bash
+echo "claude boom" >&2
+exit 1
+EOF
+chmod +x "$stub_dir/claude-fail"
+
+# 1a. --source agy only (does not require claude)
+st_agy="$tmp/st_agy"
+if AGENT_QUOTA_STATE_DIR="$st_agy" AGENT_QUOTA_NOW="$NOW" AGENT_QUOTA_HOST="host-a" \
+   AGY_BIN="$stub_dir/agy-ok" CLAUDE_BIN="$stub_dir/claude-fail" "$sut" collect --source agy; then
   if jq -se '
     length == 4
     and (map(.source) | unique) == ["agy"]
@@ -84,39 +130,188 @@ if AGENT_QUOTA_STATE_DIR="$st_col" AGENT_QUOTA_NOW="$NOW" AGENT_QUOTA_HOST="host
     and (map(select(.bucket == "gemini-5h"))[0] | .used_pct == 14.4 and .resets_at == "2026-12-08T15:38:04Z")
     and (map(select(.bucket == "3p-weekly"))[0] | .used_pct == 0 and .resets_at == null)
     and (map(select(.bucket == "3p-5h"))[0] | .used_pct == 0 and .resets_at == null)
-  ' "$st_col/quota-history.jsonl" >/dev/null; then
-    pass "collect parses agy usage JSON, computes used_pct, normalizes epoch reset_time"
+  ' "$st_agy/quota-history.jsonl" >/dev/null; then
+    pass "collect --source agy parses agy usage JSON, computes used_pct, normalizes epoch reset_time"
   else
-    nope "collect output mismatch: $(cat "$st_col/quota-history.jsonl")"
+    nope "collect --source agy output mismatch: $(cat "$st_agy/quota-history.jsonl")"
   fi
 else
-  nope "collect failed on valid agy stub"
+  nope "collect --source agy failed on valid agy stub"
 fi
 
-if AGENT_QUOTA_STATE_DIR="$st_col" AGY_BIN="$stub_dir/agy-bad-status" "$sut" collect 2>/dev/null; then
-  nope "collect should fail on non-SUCCESS status"
+if AGENT_QUOTA_STATE_DIR="$st_agy" AGY_BIN="$stub_dir/agy-bad-status" "$sut" collect --source agy 2>/dev/null; then
+  nope "collect --source agy should fail on non-SUCCESS status"
 else
-  pass "collect rejects non-SUCCESS status"
+  pass "collect --source agy rejects non-SUCCESS status"
 fi
 
-if AGENT_QUOTA_STATE_DIR="$st_col" AGY_BIN="$stub_dir/agy-no-groups" "$sut" collect 2>/dev/null; then
-  nope "collect should fail when groups is not an array"
+if AGENT_QUOTA_STATE_DIR="$st_agy" AGY_BIN="$stub_dir/agy-no-groups" "$sut" collect --source agy 2>/dev/null; then
+  nope "collect --source agy should fail when groups is not an array"
 else
-  pass "collect rejects malformed groups payload"
+  pass "collect --source agy rejects malformed groups payload"
 fi
 
-if AGENT_QUOTA_STATE_DIR="$st_col" AGY_BIN="$stub_dir/agy-ok" "$sut" collect --source unknown 2>/dev/null; then
+if AGENT_QUOTA_STATE_DIR="$st_agy" AGY_BIN="$stub_dir/agy-ok" "$sut" collect --source unknown 2>/dev/null; then
   nope "collect should reject unsupported --source"
 else
   pass "collect rejects unsupported --source"
 fi
 
+# 1b. --source claude only (does not require agy; ignores model-specific rows)
+st_cl="$tmp/st_cl"
+if AGENT_QUOTA_STATE_DIR="$st_cl" AGENT_QUOTA_NOW="$NOW" AGENT_QUOTA_HOST="host-c" \
+   AGY_BIN="$stub_dir/agy-fail" CLAUDE_BIN="$stub_dir/claude-ok" "$sut" collect --source claude; then
+  if jq -se '
+    length == 2
+    and (map(.source) | unique) == ["claude"]
+    and (map(.host) | unique) == ["host-c"]
+    and (map(.ts) | unique) == ["2026-12-08T12:00:00Z"]
+    and (map(select(.bucket == "claude-5h"))[0] | .used_pct == 14 and .resets_at == "2026-12-09T06:30:00Z")
+    and (map(select(.bucket == "claude-7d"))[0] | .used_pct == 23 and .resets_at == "2026-12-14T20:00:00Z")
+  ' "$st_cl/quota-history.jsonl" >/dev/null; then
+    pass "collect --source claude parses 5h/7d rows, minute-omitted 8pm, and ignores model-specific rows"
+  else
+    nope "collect --source claude output mismatch: $(cat "$st_cl/quota-history.jsonl")"
+  fi
+else
+  nope "collect --source claude failed on valid claude stub"
+fi
+
+# 1c. claude time parsing boundaries: 12am / 12pm / year rollover / explicit year / same-day / leap year / no resets
+st_12h="$tmp/st_12h"
+payload_12h='{"is_error":false,"result":"Current session: 5.5% used · resets Dec 9, 12am (UTC)\nCurrent week (all models): 41% used · resets Dec 14, 12pm (UTC)\n"}'
+if AGENT_QUOTA_STATE_DIR="$st_12h" AGENT_QUOTA_NOW="$NOW" AGENT_QUOTA_HOST="h1" \
+   CLAUDE_BIN="$stub_dir/claude-ok" STUB_CLAUDE_JSON="$payload_12h" "$sut" collect --source claude \
+   && jq -se '
+     length == 2
+     and (map(select(.bucket == "claude-5h"))[0] | .used_pct == 5.5 and .resets_at == "2026-12-09T00:00:00Z")
+     and (map(select(.bucket == "claude-7d"))[0] | .used_pct == 41 and .resets_at == "2026-12-14T12:00:00Z")
+   ' "$st_12h/quota-history.jsonl" >/dev/null; then
+  pass "collect --source claude converts 12am -> 00:00:00Z and 12pm -> 12:00:00Z"
+else
+  nope "collect 12am/12pm mismatch: $(cat "$st_12h/quota-history.jsonl" 2>/dev/null || true)"
+fi
+
+# Year rollover: NOW = 2026-12-30T10:00:00Z (1798624800), resets Jan 5, 5am (UTC) -> 2027-01-05T05:00:00Z
+NOW_DEC30=1798624800
+st_yroll="$tmp/st_yroll"
+payload_yroll='{"is_error":false,"result":"Current session: 10% used · resets Dec 30, 3pm (UTC)\nCurrent week (all models): 62% used · resets Jan 5, 5am (UTC)\n"}'
+if AGENT_QUOTA_STATE_DIR="$st_yroll" AGENT_QUOTA_NOW="$NOW_DEC30" AGENT_QUOTA_HOST="h1" \
+   CLAUDE_BIN="$stub_dir/claude-ok" STUB_CLAUDE_JSON="$payload_yroll" "$sut" collect --source claude \
+   && jq -se '
+     length == 2
+     and (map(select(.bucket == "claude-5h"))[0] | .resets_at == "2026-12-30T15:00:00Z")
+     and (map(select(.bucket == "claude-7d"))[0] | .resets_at == "2027-01-05T05:00:00Z")
+   ' "$st_yroll/quota-history.jsonl" >/dev/null; then
+  pass "collect --source claude resolves Dec -> Jan year rollover"
+else
+  nope "collect year rollover mismatch: $(cat "$st_yroll/quota-history.jsonl" 2>/dev/null || true)"
+fi
+
+# Explicit year, same-day time-only, and missing resets clause
+st_extfmt="$tmp/st_extfmt"
+payload_extfmt='{"is_error":false,"result":"Current session: 0% used\nCurrent week (all models): 12% used · resets Jan 5, 2027, 6:45pm (UTC)\n"}'
+if AGENT_QUOTA_STATE_DIR="$st_extfmt" AGENT_QUOTA_NOW="$NOW_DEC30" AGENT_QUOTA_HOST="h1" \
+   CLAUDE_BIN="$stub_dir/claude-ok" STUB_CLAUDE_JSON="$payload_extfmt" "$sut" collect --source claude \
+   && jq -se '
+     length == 2
+     and (map(select(.bucket == "claude-5h"))[0] | .used_pct == 0 and .resets_at == null)
+     and (map(select(.bucket == "claude-7d"))[0] | .used_pct == 12 and .resets_at == "2027-01-05T18:45:00Z")
+   ' "$st_extfmt/quota-history.jsonl" >/dev/null; then
+  pass "collect --source claude handles explicit-year resets and absent resets clause"
+else
+  nope "collect explicit-year/absent-resets mismatch: $(cat "$st_extfmt/quota-history.jsonl" 2>/dev/null || true)"
+fi
+
+# Same-day time-only format (and midnight rollover) + leap-year Feb 29 rollover
+# 2027-12-30T22:00:00Z = 1830204000
+NOW_2027_DEC30=1830204000
+st_leap="$tmp/st_leap"
+payload_leap='{"is_error":false,"result":"Current session: 18% used · resets 2am (UTC)\nCurrent week (all models): 33% used · resets Feb 29, 5am (UTC)\n"}'
+if AGENT_QUOTA_STATE_DIR="$st_leap" AGENT_QUOTA_NOW="$NOW_2027_DEC30" AGENT_QUOTA_HOST="h1" \
+   CLAUDE_BIN="$stub_dir/claude-ok" STUB_CLAUDE_JSON="$payload_leap" "$sut" collect --source claude \
+   && jq -se '
+     length == 2
+     and (map(select(.bucket == "claude-5h"))[0] | .resets_at == "2027-12-31T02:00:00Z")
+     and (map(select(.bucket == "claude-7d"))[0] | .resets_at == "2028-02-29T05:00:00Z")
+   ' "$st_leap/quota-history.jsonl" >/dev/null; then
+  pass "collect --source claude resolves same-day midnight rollover and leap-year Feb 29"
+else
+  nope "collect same-day/leap-year mismatch: $(cat "$st_leap/quota-history.jsonl" 2>/dev/null || true)"
+fi
+
+# 1d. claude error cases: must write to stderr, exit non-zero, and NOT write junk rows
+check_claude_error() {
+  local label="$1" payload="$2"
+  local st_err="$tmp/st_err_${label//[^a-zA-Z0-9]/_}"
+  local err_file="$tmp/err_${label//[^a-zA-Z0-9]/_}"
+  if AGENT_QUOTA_STATE_DIR="$st_err" AGENT_QUOTA_NOW="$NOW" AGENT_QUOTA_HOST="h1" \
+     CLAUDE_BIN="$stub_dir/claude-ok" STUB_CLAUDE_JSON="$payload" \
+     "$sut" collect --source claude 2>"$err_file"; then
+    nope "claude error case should fail: $label"
+  elif [ ! -s "$err_file" ]; then
+    nope "claude error case produced empty stderr: $label"
+  elif [ -e "$st_err/quota-history.jsonl" ]; then
+    nope "claude error case must not write quota-history.jsonl: $label"
+  else
+    pass "collect --source claude rejects $label with stderr and no junk rows"
+  fi
+}
+
+check_claude_error "is_error true" '{"is_error":true,"result":"rate limited"}'
+check_claude_error "unknown resets format" '{"is_error":false,"result":"Current session: 10% used · resets tomorrow at noon\nCurrent week (all models): 20% used · resets Dec 14, 8pm (UTC)\n"}'
+check_claude_error "non-UTC timezone" '{"is_error":false,"result":"Current session: 10% used · resets Dec 9, 6:30am (JST)\nCurrent week (all models): 20% used · resets Dec 14, 8pm (UTC)\n"}'
+check_claude_error "invalid calendar date Feb 29 in non-leap year" '{"is_error":false,"result":"Current session: 10% used · resets Dec 9, 6:30am (UTC)\nCurrent week (all models): 20% used · resets Feb 29, 2026, 8pm (UTC)\n"}'
+check_claude_error "out-of-range used_pct" '{"is_error":false,"result":"Current session: 105% used · resets Dec 9, 6:30am (UTC)\nCurrent week (all models): 20% used · resets Dec 14, 8pm (UTC)\n"}'
+check_claude_error "missing weekly target line" '{"is_error":false,"result":"Current session: 10% used · resets Dec 9, 6:30am (UTC)\nCurrent week (Fable): 5% used · resets Dec 14, 8pm (UTC)\n"}'
+
+# 1e. --source all (default): collects both agy and claude; partial failure still appends healthy side and exits non-zero
+st_all="$tmp/st_all"
+if AGENT_QUOTA_STATE_DIR="$st_all" AGENT_QUOTA_NOW="$NOW" AGENT_QUOTA_HOST="host-all" \
+   AGY_BIN="$stub_dir/agy-ok" CLAUDE_BIN="$stub_dir/claude-ok" "$sut" collect; then
+  if jq -se '
+    length == 6
+    and (map(.source) | unique) == ["agy", "claude"]
+    and (map(select(.bucket == "gemini-weekly")) | length) == 1
+    and (map(select(.bucket == "claude-7d")) | length) == 1
+  ' "$st_all/quota-history.jsonl" >/dev/null; then
+    pass "collect (default --source all) records both agy and claude buckets"
+  else
+    nope "collect --source all mismatch: $(cat "$st_all/quota-history.jsonl")"
+  fi
+else
+  nope "collect (default --source all) failed when both stubs succeed"
+fi
+
+st_pf_cl="$tmp/st_pf_cl"
+if AGENT_QUOTA_STATE_DIR="$st_pf_cl" AGENT_QUOTA_NOW="$NOW" AGENT_QUOTA_HOST="host-p1" \
+   AGY_BIN="$stub_dir/agy-ok" CLAUDE_BIN="$stub_dir/claude-fail" "$sut" collect 2>"$tmp/err_pf_cl"; then
+  nope "collect --source all should exit non-zero when claude fails"
+elif [ -s "$tmp/err_pf_cl" ] \
+  && jq -se 'length == 4 and (map(.source) | unique) == ["agy"]' "$st_pf_cl/quota-history.jsonl" >/dev/null; then
+  pass "collect --source all still records agy when claude fails, and exits non-zero"
+else
+  nope "collect partial failure (claude failed) mismatch"
+fi
+
+st_pf_agy="$tmp/st_pf_agy"
+if AGENT_QUOTA_STATE_DIR="$st_pf_agy" AGENT_QUOTA_NOW="$NOW" AGENT_QUOTA_HOST="host-p2" \
+   AGY_BIN="$stub_dir/agy-fail" CLAUDE_BIN="$stub_dir/claude-ok" "$sut" collect 2>"$tmp/err_pf_agy"; then
+  nope "collect --source all should exit non-zero when agy fails"
+elif [ -s "$tmp/err_pf_agy" ] \
+  && jq -se 'length == 2 and (map(.source) | unique) == ["claude"]' "$st_pf_agy/quota-history.jsonl" >/dev/null; then
+  pass "collect --source all still records claude when agy fails, and exits non-zero"
+else
+  nope "collect partial failure (agy failed) mismatch"
+fi
+
+# 1f. trailing-newline guard when existing history file lacks trailing newline
 st_col_nonl="$tmp/st_col_nonl"
 mkdir -p "$st_col_nonl"
 printf '{"ts":"2026-12-08T00:00:00Z","host":"h0","source":"claude","bucket":"claude-5h","used_pct":5,"resets_at":null}' >"$st_col_nonl/quota-history.jsonl"
 if AGENT_QUOTA_STATE_DIR="$st_col_nonl" AGENT_QUOTA_NOW="$NOW" AGENT_QUOTA_HOST="host-a" \
-   AGY_BIN="$stub_dir/agy-ok" "$sut" collect \
-   && jq -se 'length == 5 and .[0].used_pct == 5' "$st_col_nonl/quota-history.jsonl" >/dev/null; then
+   AGY_BIN="$stub_dir/agy-ok" CLAUDE_BIN="$stub_dir/claude-ok" "$sut" collect \
+   && jq -se 'length == 7 and .[0].used_pct == 5' "$st_col_nonl/quota-history.jsonl" >/dev/null; then
   pass "collect appends cleanly when existing quota-history.jsonl lacks trailing newline"
 else
   nope "collect no-trailing-newline append failed"
@@ -170,13 +365,13 @@ else
 fi
 
 status_txt="$(AGENT_QUOTA_STATE_DIR="$st_stat" AGENT_QUOTA_NOW="$NOW" "$sut" status --days 7)"
-if [[ "$status_txt" == *"claude-7d"* ]] && [[ "$status_txt" == *"70%"* ]] && [[ "$status_txt" == *"+12.86pt"* ]]; then
-  pass "status text output renders expected columns"
+if [[ "$status_txt" == *"claude-7d"* ]] && [[ "$status_txt" == *"claude-5h"* ]] && [[ "$status_txt" == *"70%"* ]] && [[ "$status_txt" == *"+12.86pt"* ]]; then
+  pass "status text output renders expected columns including 5h buckets"
 else
   nope "status text output mismatch: $status_txt"
 fi
 
-# --- 3. check: rules, thresholds, dedup, gh-issue-file stub & exit codes ------
+# --- 3. check: weekly-only rules, thresholds, dedup, gh-issue-file stub -------
 issue_log="$tmp/issue-calls.log"
 issue_bodies="$tmp/issue-bodies"
 mkdir -p "$issue_bodies"
@@ -207,7 +402,8 @@ exit "\$rc"
 EOF
 chmod +x "$stub_dir/gh-issue-file-stub"
 
-# 3a. weekly-high + weekly-pace + 5h-frequent combined in one check run -> 1 issue
+# 3a. weekly-high + weekly-pace combined in one check run -> 1 issue;
+#     5h buckets at high utilization across multiple windows must NOT fire.
 st_chk="$tmp/st_chk"
 mkdir -p "$st_chk"
 # Pre-populate an old (>30d) alert state entry to verify pruning on save.
@@ -218,16 +414,14 @@ printf '{"alerts":{"stale-bucket|weekly-high|2026-10-01T00:00:00Z":1794052800}}\
 # - claude-7d: used 82%, resets 2026-12-13T12:00:00Z (5d left => elapsed 28.57%, delta +53.43 >= 20) => fires BOTH weekly-high & weekly-pace
 # - gemini-weekly: used 55%, resets 2026-12-14T18:00:00Z (6.25d left => elapsed 10.71% < 15%) => suppressed by min_elapsed guard!
 # - 3p-weekly: used 90%, ts 2026-12-06T00:00:00Z (> 24h stale) => ignored by stale guard!
-# - claude-5h: 2 distinct resets_at >= 85% within 24h => fires 5h-frequent
-# - gemini-5h: 2 hits >= 85% but SAME resets_at => must NOT fire 5h-frequent
+# - claude-5h & gemini-5h: high utilization across multiple windows => ignored (weekly-only alerting)
 cat >"$st_chk/quota-history.jsonl" <<'JSONL'
 {"ts":"2026-12-08T11:30:00Z","host":"h1","source":"claude","bucket":"claude-7d","used_pct":82,"resets_at":"2026-12-13T12:00:00Z"}
 {"ts":"2026-12-08T11:30:00Z","host":"h1","source":"agy","bucket":"gemini-weekly","used_pct":55,"resets_at":"2026-12-14T18:00:00Z"}
 {"ts":"2026-12-06T00:00:00Z","host":"h1","source":"agy","bucket":"3p-weekly","used_pct":90,"resets_at":"2026-12-13T12:00:00Z"}
-{"ts":"2026-12-08T02:00:00Z","host":"h1","source":"claude","bucket":"claude-5h","used_pct":88,"resets_at":"2026-12-08T05:00:00Z"}
-{"ts":"2026-12-08T09:00:00Z","host":"h1","source":"claude","bucket":"claude-5h","used_pct":91,"resets_at":"2026-12-08T11:00:00Z"}
-{"ts":"2026-12-08T07:00:00Z","host":"h1","source":"agy","bucket":"gemini-5h","used_pct":90,"resets_at":"2026-12-08T10:00:00Z"}
-{"ts":"2026-12-08T08:00:00Z","host":"h1","source":"agy","bucket":"gemini-5h","used_pct":95,"resets_at":"2026-12-08T10:00:00Z"}
+{"ts":"2026-12-08T02:00:00Z","host":"h1","source":"claude","bucket":"claude-5h","used_pct":95,"resets_at":"2026-12-08T05:00:00Z"}
+{"ts":"2026-12-08T09:00:00Z","host":"h1","source":"claude","bucket":"claude-5h","used_pct":98,"resets_at":"2026-12-08T11:00:00Z"}
+{"ts":"2026-12-08T07:00:00Z","host":"h1","source":"agy","bucket":"gemini-5h","used_pct":95,"resets_at":"2026-12-08T10:00:00Z"}
 JSONL
 
 # First run with --dry-run --exit-code: must exit 2, NOT call stub, NOT update state
@@ -237,11 +431,11 @@ rc_dry=$?
 if [ "$rc_dry" -eq 2 ] && [ ! -f "$issue_log" ] \
   && [[ "$out_dry" == *"ALERT: [weekly-high] claude-7d"* ]] \
   && [[ "$out_dry" == *"ALERT: [weekly-pace] claude-7d"* ]] \
-  && [[ "$out_dry" == *"ALERT: [5h-frequent] claude-5h"* ]] \
   && [[ "$out_dry" != *"gemini-weekly"* ]] \
   && [[ "$out_dry" != *"3p-weekly"* ]] \
+  && [[ "$out_dry" != *"claude-5h"* ]] \
   && [[ "$out_dry" != *"gemini-5h"* ]]; then
-  pass "check detects weekly-high, weekly-pace, 5h-frequent and enforces stale/min-elapsed/same-window guards"
+  pass "check detects weekly-high and weekly-pace, enforces stale/min-elapsed guards, and ignores 5h buckets"
 else
   nope "check dry-run mismatch (rc=$rc_dry out='$out_dry')"
 fi
@@ -251,7 +445,7 @@ out_run="$(AGENT_QUOTA_STATE_DIR="$st_chk" AGENT_QUOTA_NOW="$NOW" GH_ISSUE_FILE_
   "$sut" check)"
 rc_run=$?
 if [ "$rc_run" -eq 0 ] && [ -f "$issue_log.count" ] && [ "$(cat "$issue_log.count")" -eq 1 ]; then
-  pass "check bundles multiple alerts into one gh-issue-file call and exits 0"
+  pass "check bundles multiple weekly alerts into one gh-issue-file call and exits 0"
 else
   nope "check filing failed (rc=$rc_run out='$out_run')"
 fi
@@ -266,10 +460,10 @@ for h in "## やること（WHAT）" "## 設計（HOW）" "## 受け入れ確認
   fi
 done
 if [ "$headings_ok" -eq 1 ] && grep -qF 'claude-token-analyze --days 14' "$body1" \
-  && grep -qF 'claude-7d' "$body1" && grep -qF 'claude-5h' "$body1"; then
-  pass "filed issue body has all 4 harness template headings and analysis instructions"
+  && grep -qF 'claude-7d' "$body1" && ! grep -qF 'claude-5h' "$body1"; then
+  pass "filed issue body has all 4 harness template headings and weekly metrics only"
 else
-  nope "filed issue body missing required sections"
+  nope "filed issue body missing required sections or unexpectedly included 5h bucket"
 fi
 
 # Verify alert state recorded new keys and pruned >30d entry
@@ -277,24 +471,45 @@ if jq -e '
   (.alerts | has("stale-bucket|weekly-high|2026-10-01T00:00:00Z") | not)
   and (.alerts | has("claude-7d|weekly-high|2026-12-13T12:00:00Z"))
   and (.alerts | has("claude-7d|weekly-pace|2026-12-13T12:00:00Z"))
-  and (.alerts | has("claude-5h|5h-frequent|2026-12-08T11:00:00Z"))
+  and (.alerts | keys | length) == 2
 ' "$st_chk/quota-alert-state.json" >/dev/null; then
-  pass "alert state records dedup keys and prunes entries older than 30 days"
+  pass "alert state records weekly dedup keys and prunes entries older than 30 days"
 else
   nope "alert state unexpected: $(cat "$st_chk/quota-alert-state.json")"
 fi
 
-# Second check run: all 3 alerts suppressed, stub not called again, --exit-code returns 0
+# Second check run: both alerts suppressed, stub not called again, --exit-code returns 0
 out_dup="$(AGENT_QUOTA_STATE_DIR="$st_chk" AGENT_QUOTA_NOW="$NOW" GH_ISSUE_FILE_BIN="$stub_dir/gh-issue-file-stub" \
   "$sut" check --exit-code)"
 rc_dup=$?
-if [ "$rc_dup" -eq 0 ] && [ "$(cat "$issue_log.count")" -eq 1 ] && [[ "$out_dup" == *"0 new alerts (3 suppressed)"* ]]; then
+if [ "$rc_dup" -eq 0 ] && [ "$(cat "$issue_log.count")" -eq 1 ] && [[ "$out_dup" == *"0 new alerts (2 suppressed)"* ]]; then
   pass "dedup suppresses repeated alerts for same window/date"
 else
   nope "dedup failed (rc=$rc_dup count=$(cat "$issue_log.count") out='$out_dup')"
 fi
 
-# 3b. gh-issue-file exit 4 (filed, post-processing failed) -> MUST save state and exit 4
+# 3b. 5h-only high utilization across multiple windows does NOT file any issue
+st_5h_only="$tmp/st_5h_only"
+mkdir -p "$st_5h_only"
+cat >"$st_5h_only/quota-history.jsonl" <<'JSONL'
+{"ts":"2026-12-08T01:00:00Z","host":"h1","source":"claude","bucket":"claude-5h","used_pct":95,"resets_at":"2026-12-08T04:00:00Z"}
+{"ts":"2026-12-08T06:00:00Z","host":"h1","source":"claude","bucket":"claude-5h","used_pct":96,"resets_at":"2026-12-08T09:00:00Z"}
+{"ts":"2026-12-08T11:00:00Z","host":"h1","source":"claude","bucket":"claude-5h","used_pct":99,"resets_at":"2026-12-08T14:00:00Z"}
+{"ts":"2026-12-08T05:00:00Z","host":"h1","source":"agy","bucket":"gemini-5h","used_pct":95,"resets_at":"2026-12-08T08:00:00Z"}
+{"ts":"2026-12-08T10:00:00Z","host":"h1","source":"agy","bucket":"gemini-5h","used_pct":97,"resets_at":"2026-12-08T13:00:00Z"}
+JSONL
+cnt_before_5h="$(cat "$issue_log.count")"
+out_5h_only="$(AGENT_QUOTA_STATE_DIR="$st_5h_only" AGENT_QUOTA_NOW="$NOW" GH_ISSUE_FILE_BIN="$stub_dir/gh-issue-file-stub" \
+  "$sut" check --exit-code)"
+rc_5h_only=$?
+if [ "$rc_5h_only" -eq 0 ] && [ "$(cat "$issue_log.count")" -eq "$cnt_before_5h" ] \
+  && [[ "$out_5h_only" == *"0 new alerts (0 suppressed)"* ]]; then
+  pass "check never alerts on 5h buckets even with repeated 95%+ spikes across multiple windows"
+else
+  nope "5h-only history unexpectedly alerted (rc=$rc_5h_only out='$out_5h_only')"
+fi
+
+# 3c. gh-issue-file exit 4 (filed, post-processing failed) -> MUST save state and exit 4
 st_rc4="$tmp/st_rc4"
 mkdir -p "$st_rc4"
 printf '{"ts":"2026-12-08T11:30:00Z","host":"h1","source":"claude","bucket":"claude-7d","used_pct":88,"resets_at":"2026-12-13T12:00:00Z"}\n' \
@@ -309,7 +524,7 @@ else
   nope "exit 4 handling failed (rc=$rc4)"
 fi
 
-# 3c. gh-issue-file exit 3 (not filed) -> MUST NOT save state and exits 3
+# 3d. gh-issue-file exit 3 (not filed) -> MUST NOT save state and exits 3
 st_rc3="$tmp/st_rc3"
 mkdir -p "$st_rc3"
 printf '{"ts":"2026-12-08T11:30:00Z","host":"h1","source":"claude","bucket":"claude-7d","used_pct":88,"resets_at":"2026-12-13T12:00:00Z"}\n' \
@@ -323,7 +538,7 @@ else
   nope "exit 3 handling failed (rc=$rc3)"
 fi
 
-# 3d. dotrc_config file threshold override
+# 3e. dotrc_config file threshold override
 st_cfg="$tmp/st_cfg"
 mkdir -p "$st_cfg" "$HOME/.config/dotrc"
 printf 'AGENT_QUOTA_WEEKLY_HIGH_PCT=50\n' >"$HOME/.config/dotrc/config"
@@ -336,50 +551,6 @@ if [ "$rc_cfg" -eq 2 ] && [[ "$out_cfg" == *"ALERT: [weekly-high] claude-7d"* ]]
   pass "check reads thresholds via dotrc_config (~/.config/dotrc/config)"
 else
   nope "dotrc_config threshold override failed (rc=$rc_cfg out='$out_cfg')"
-fi
-
-# 3e. 5h-frequent fired at 21:00 JST (12:00Z, UTC day D) is suppressed next morning
-#     at 12:00 JST (03:00Z, UTC day D+1) while the same 2 windows remain in 24h,
-#     and fires again once a newer 3rd high-utilization window appears.
-st_5h="$tmp/st_5h"
-mkdir -p "$st_5h"
-cat >"$st_5h/quota-history.jsonl" <<'JSONL'
-{"ts":"2026-12-08T05:00:00Z","host":"h1","source":"claude","bucket":"claude-5h","used_pct":90,"resets_at":"2026-12-08T08:00:00Z"}
-{"ts":"2026-12-08T10:00:00Z","host":"h1","source":"claude","bucket":"claude-5h","used_pct":92,"resets_at":"2026-12-08T13:00:00Z"}
-JSONL
-# 2026-12-09T03:00:00Z (12:00 JST next day) = NOW + 15h = 1796785200
-NEXT_NOON_JST=$((NOW + 15 * 3600))
-cnt_before="$(cat "$issue_log.count")"
-AGENT_QUOTA_STATE_DIR="$st_5h" AGENT_QUOTA_NOW="$NOW" GH_ISSUE_FILE_BIN="$stub_dir/gh-issue-file-stub" \
-  "$sut" check >/dev/null
-rc_5h_pm=$?
-cnt_after_pm="$(cat "$issue_log.count")"
-out_5h_am="$(AGENT_QUOTA_STATE_DIR="$st_5h" AGENT_QUOTA_NOW="$NEXT_NOON_JST" GH_ISSUE_FILE_BIN="$stub_dir/gh-issue-file-stub" \
-  "$sut" check --exit-code)"
-rc_5h_am=$?
-cnt_after_am="$(cat "$issue_log.count")"
-if [ "$rc_5h_pm" -eq 0 ] && [ "$cnt_after_pm" -eq $((cnt_before + 1)) ] \
-  && [ "$rc_5h_am" -eq 0 ] && [ "$cnt_after_am" -eq "$cnt_after_pm" ] \
-  && [[ "$out_5h_am" == *"0 new alerts (1 suppressed)"* ]] \
-  && jq -e '.alerts | has("claude-5h|5h-frequent|2026-12-08T13:00:00Z")' "$st_5h/quota-alert-state.json" >/dev/null; then
-  pass "5h-frequent suppresses duplicate filing across UTC midnight at next 12:00 JST check"
-else
-  nope "5h-frequent cross-midnight dedup failed (rc_pm=$rc_5h_pm rc_am=$rc_5h_am cnt=$cnt_before->$cnt_after_pm->$cnt_after_am out='$out_5h_am')"
-fi
-
-# Adding a newer high-utilization window advances latest resets_at and triggers a new alert
-printf '{"ts":"2026-12-09T02:00:00Z","host":"h1","source":"claude","bucket":"claude-5h","used_pct":89,"resets_at":"2026-12-09T05:00:00Z"}\n' \
-  >>"$st_5h/quota-history.jsonl"
-out_5h_new="$(AGENT_QUOTA_STATE_DIR="$st_5h" AGENT_QUOTA_NOW="$NEXT_NOON_JST" GH_ISSUE_FILE_BIN="$stub_dir/gh-issue-file-stub" \
-  "$sut" check --exit-code)"
-rc_5h_new=$?
-cnt_after_new="$(cat "$issue_log.count")"
-if [ "$rc_5h_new" -eq 2 ] && [ "$cnt_after_new" -eq $((cnt_after_am + 1)) ] \
-  && [[ "$out_5h_new" == *"ALERT: [5h-frequent] claude-5h"* ]] \
-  && jq -e '.alerts | has("claude-5h|5h-frequent|2026-12-09T05:00:00Z")' "$st_5h/quota-alert-state.json" >/dev/null; then
-  pass "5h-frequent fires again when a newer high-utilization window appears"
-else
-  nope "5h-frequent new-window trigger failed (rc=$rc_5h_new cnt=$cnt_after_am->$cnt_after_new out='$out_5h_new')"
 fi
 
 # 3f. 0-byte and whitespace-only quota-alert-state.json fall back cleanly
@@ -406,29 +577,6 @@ if [ "$rc_ws" -eq 2 ] && [ ! -s "$tmp/err_ws" ] && [[ "$out_ws" == *"ALERT: [wee
   pass "check recovers from whitespace-only quota-alert-state.json"
 else
   nope "whitespace-only alert state failed (rc=$rc_ws err='$(cat "$tmp/err_ws")' out='$out_ws')"
-fi
-
-# 3g. AGENT_QUOTA_5H_DAILY_HITS boundary (0 rejected with exit 1, 1 accepted)
-st_h5_hits="$tmp/st_h5_hits"
-mkdir -p "$st_h5_hits"
-printf '{"ts":"2026-12-08T11:30:00Z","host":"h1","source":"claude","bucket":"claude-5h","used_pct":10,"resets_at":"2026-12-08T15:00:00Z"}\n' \
-  >"$st_h5_hits/quota-history.jsonl"
-AGENT_QUOTA_STATE_DIR="$st_h5_hits" AGENT_QUOTA_NOW="$NOW" AGENT_QUOTA_5H_DAILY_HITS=0 \
-  "$sut" check --no-issue >/dev/null 2>"$tmp/err_h5_zero"
-rc_h5_zero=$?
-if [ "$rc_h5_zero" -eq 1 ] && [[ "$(cat "$tmp/err_h5_zero")" == *"AGENT_QUOTA_5H_DAILY_HITS must be >= 1"* ]]; then
-  pass "check rejects AGENT_QUOTA_5H_DAILY_HITS=0 with exit 1"
-else
-  nope "AGENT_QUOTA_5H_DAILY_HITS=0 handling failed (rc=$rc_h5_zero err='$(cat "$tmp/err_h5_zero")')"
-fi
-
-out_h5_one="$(AGENT_QUOTA_STATE_DIR="$st_h5_hits" AGENT_QUOTA_NOW="$NOW" AGENT_QUOTA_5H_DAILY_HITS=1 \
-  "$sut" check --no-issue --exit-code 2>"$tmp/err_h5_one")"
-rc_h5_one=$?
-if [ "$rc_h5_one" -eq 0 ] && [ ! -s "$tmp/err_h5_one" ] && [[ "$out_h5_one" == *"0 new alerts"* ]]; then
-  pass "check accepts AGENT_QUOTA_5H_DAILY_HITS=1"
-else
-  nope "AGENT_QUOTA_5H_DAILY_HITS=1 handling failed (rc=$rc_h5_one err='$(cat "$tmp/err_h5_one")' out='$out_h5_one')"
 fi
 
 # --- 4. prune -----------------------------------------------------------------
@@ -464,6 +612,12 @@ if [ "$units_ok" -eq 1 ]; then
   pass "all 4 systemd-user unit files exist"
 else
   nope "missing systemd-user unit file(s)"
+fi
+
+if grep -qxF 'OnCalendar=*:00:00' "$repo/dot/systemd-user/agent-quota-collect.timer"; then
+  pass "agent-quota-collect.timer schedules hourly (OnCalendar=*:00:00)"
+else
+  nope "agent-quota-collect.timer missing OnCalendar=*:00:00"
 fi
 
 if command -v systemd-analyze >/dev/null 2>&1; then
