@@ -339,18 +339,31 @@ for _d in "${_path_dirs[@]}"; do
   done
 done
 host_bin_fqdn="$tmp/host_bin_fqdn"
-host_bin_empty="$tmp/host_bin_empty"
-mkdir -p "$host_bin_fqdn" "$host_bin_empty"
+host_bin_fail="$tmp/host_bin_fail"
+host_bin_blank="$tmp/host_bin_blank"
+host_bin_plain="$tmp/host_bin_plain"
+mkdir -p "$host_bin_fqdn" "$host_bin_fail" "$host_bin_blank" "$host_bin_plain"
 cat >"$host_bin_fqdn/uname" <<'EOF'
 #!/usr/bin/env bash
 [ "$1" = "-n" ] || exit 1
 echo foo.example.com
 EOF
-cat >"$host_bin_empty/uname" <<'EOF'
+cat >"$host_bin_fail/uname" <<'EOF'
 #!/usr/bin/env bash
 exit 1
 EOF
-chmod +x "$host_bin_fqdn/uname" "$host_bin_empty/uname"
+cat >"$host_bin_blank/uname" <<'EOF'
+#!/usr/bin/env bash
+[ "$1" = "-n" ] || exit 1
+echo ""
+exit 0
+EOF
+cat >"$host_bin_plain/uname" <<'EOF'
+#!/usr/bin/env bash
+[ "$1" = "-n" ] || exit 1
+echo bar
+EOF
+chmod +x "$host_bin_fqdn/uname" "$host_bin_fail/uname" "$host_bin_blank/uname" "$host_bin_plain/uname"
 
 check_host_fallback() {
   local label="$1" bin="$2" want="$3" st
@@ -368,7 +381,9 @@ check_host_fallback() {
   fi
 }
 check_host_fallback fqdn "$host_bin_fqdn" foo
-check_host_fallback uname-fail "$host_bin_empty" unknown
+check_host_fallback uname-fail "$host_bin_fail" unknown
+check_host_fallback uname-empty "$host_bin_blank" unknown
+check_host_fallback plain "$host_bin_plain" bar
 
 # --- 2. status (empty + rollover-aware daily + pace) --------------------------
 st_empty="$tmp/st_empty"
