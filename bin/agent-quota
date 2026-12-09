@@ -230,8 +230,8 @@ collect_claude() {
       end;
 
     def parse_resets($text; $now_ep):
-      ($text | sub("^ +"; "") | sub(" +$"; "") | sub("\\.$"; "")) as $s
-      | if $s == "" then null
+      ($text | sub("^\\s+"; "") | sub("\\s+$"; "") | sub("\\.$"; "")) as $s
+      | if $s == "" then error("empty resets clause")
         else
           ($now_ep | gmtime) as $ng
           | ($ng[0]) as $cur_year

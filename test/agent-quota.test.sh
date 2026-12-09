@@ -269,6 +269,8 @@ check_claude_error "non-UTC timezone" '{"is_error":false,"result":"Current sessi
 check_claude_error "invalid calendar date Feb 29 in non-leap year" '{"is_error":false,"result":"Current session: 10% used · resets Dec 9, 6:30am (UTC)\nCurrent week (all models): 20% used · resets Feb 29, 2026, 8pm (UTC)\n"}'
 check_claude_error "out-of-range used_pct" '{"is_error":false,"result":"Current session: 105% used · resets Dec 9, 6:30am (UTC)\nCurrent week (all models): 20% used · resets Dec 14, 8pm (UTC)\n"}'
 check_claude_error "missing weekly target line" '{"is_error":false,"result":"Current session: 10% used · resets Dec 9, 6:30am (UTC)\nCurrent week (Fable): 5% used · resets Dec 14, 8pm (UTC)\n"}'
+check_claude_error "empty resets clause" '{"is_error":false,"result":"Current session: 10% used · resets\nCurrent week (all models): 20% used · resets Dec 14, 8pm (UTC)\n"}'
+check_claude_error "punctuation-only resets clause" '{"is_error":false,"result":"Current session: 10% used · resets .\nCurrent week (all models): 20% used · resets Dec 14, 8pm (UTC)\n"}'
 
 # 1e. --source all (default): collects both agy and claude; partial failure still appends healthy side and exits non-zero
 st_all="$tmp/st_all"
