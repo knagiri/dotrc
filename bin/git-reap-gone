@@ -11,17 +11,23 @@ set -euo pipefail
 #
 # Runs from any worktree of the repo, on any HEAD. The integration base is
 # origin/HEAD (e.g. origin/main); its local counterpart is that name with the
-# remote prefix stripped (main). Integration is judged against the base itself,
-# never against HEAD or the local base, so neither where the script runs nor
-# how stale the local base is changes what gets reaped.
+# remote prefix stripped (main). The base is held as a full ref name
+# (refs/remotes/origin/main) so a same-named local branch or tag cannot shadow
+# it. Integration is judged against the base itself, never against HEAD or the
+# local base, so -- except that the worktree the script runs in is never
+# removed, and provided the origin base resolves -- neither where the script
+# runs nor how stale the local base is changes what gets reaped.
 #
 # For each [gone] branch (optionally filtered to the names given as arguments):
 #   * gate: no unintegrated commits. The branch tip SHA is read once, and
 #     `git rev-list --count <base>..<SHA>` must be 0; otherwise the branch
 #     carries local-only commits and is SKIPPED (never lost).
-#   * not in use elsewhere: the branch must not be checked out, rebased or
-#     bisected in any worktree other than its own (to-be-removed) one, and its
-#     own worktree must not be the worktree this script runs in.
+#   * not in use elsewhere: the branch must not be checked out, rebased (the
+#     branch being rebased, or listed in rebase-merge/update-refs) or bisected
+#     in any worktree other than its own (to-be-removed) one, and its own
+#     worktree must not be the worktree this script runs in. This covers
+#     checkout, rebase and bisect only -- not every case `git branch -d`
+#     refuses. If the worktree list cannot be read the branch is skipped.
 #   * if a worktree is checked out on the branch: its directory must exist and
 #     it must be clean (`git status --porcelain` empty). Then
 #     `git worktree remove` (NO --force).
@@ -98,65 +104,93 @@ fi
 # Integration base: the branch merged work lands on. Prefer the remote's default
 # (origin/HEAD, e.g. origin/main); fall back to origin/main then main. Empty if
 # none can be resolved -- then every branch is skipped rather than guessed.
+# Held as a FULL ref name: a short "origin/main" would resolve to a local branch
+# or tag of that name first.
 base=""
-if b="$(git rev-parse --abbrev-ref origin/HEAD 2>/dev/null)" && [ "$b" != "origin/HEAD" ]; then
+if b="$(git symbolic-ref -q refs/remotes/origin/HEAD 2>/dev/null)" \
+   && git rev-parse --verify --quiet "$b^{commit}" >/dev/null; then
   base="$b"
-elif git rev-parse --verify --quiet origin/main >/dev/null; then
-  base="origin/main"
-elif git rev-parse --verify --quiet main >/dev/null; then
-  base="main"
+elif git rev-parse --verify --quiet "refs/remotes/origin/main^{commit}" >/dev/null; then
+  base="refs/remotes/origin/main"
+elif git rev-parse --verify --quiet "refs/heads/main^{commit}" >/dev/null; then
+  base="refs/heads/main"
 fi
 
-# The LOCAL counterpart of the base. Strip the literal "origin/" prefix rather
-# than the last path component: the base is either "origin/<name>" or an
-# already-local name, and "<name>" may well contain slashes (origin/release/2.0).
-base_local="${base#origin/}"
+# The LOCAL counterpart of the base. Strip the literal ref prefix rather than
+# the last path component: "<name>" may well contain slashes (release/2.0).
+# base_short is the human-readable form used in reports.
+base_local="$base"; base_short="$base"
+case "$base" in
+  refs/remotes/origin/*) base_local="${base#refs/remotes/origin/}"; base_short="origin/$base_local" ;;
+  refs/heads/*)          base_local="${base#refs/heads/}"; base_short="$base_local" ;;
+esac
 
 # The worktree this script is invoked from -- never remove it.
 self_wt="$(git rev-parse --show-toplevel 2>/dev/null || true)"
 
 # Best-effort fast-forward of the local base, only when it is this worktree's
 # HEAD. Only meaningful when the base is a remote-tracking ref. Never fatal.
-if [ -n "$base" ] && [ "$base_local" != "$base" ] \
+if [ "${base#refs/remotes/origin/}" != "$base" ] \
    && [ "$(git symbolic-ref --short -q HEAD || true)" = "$base_local" ]; then
   if ! ff_err="$(git merge --ff-only "$base" 2>&1 >/dev/null)"; then
-    warn "could not fast-forward $base_local to $base: $(oneline "$ff_err")"
+    warn "could not fast-forward $base_local to $base_short: $(oneline "$ff_err")"
   fi
 fi
 
 # Map branch name -> worktree path, and branch name -> worktrees using it, from
 # `git worktree list --porcelain`. Blocks are separated by blank lines; a
 # "branch refs/heads/<name>" line ties the preceding "worktree <path>" line to a
-# branch. A detached worktree has no such line, but may still be rebasing or
-# bisecting a branch -- which `git branch -d` also treats as "in use" -- so its
-# rebase-merge/head-name, rebase-apply/head-name and BISECT_START are read too.
+# branch. A worktree may also be rebasing or bisecting a branch while detached,
+# which `git branch -d` treats as "in use" too, so each worktree's state files
+# are read: rebase-merge/head-name, rebase-apply/head-name, BISECT_START and the
+# refs/heads/* entries of rebase-merge/update-refs (3 lines per entry: ref, old
+# oid, new oid). They live in the worktree's admin dir ($common/worktrees/<id>/,
+# or $common itself for the main worktree), found via the admin dir's `gitdir`
+# file. That keeps them readable when the worktree directory is gone, and needs
+# no `git -C <worktree>`.
+# Returns 1 when the worktree list or an admin dir cannot be read: the caller
+# must then treat the branch as in use (an empty map would read as "unused").
 # Re-run before every deletion: worktrees can come and go while we sweep.
+common="$(git rev-parse --path-format=absolute --git-common-dir)"
 declare -A wt_of=()
 declare -A users_of=()
 add_user() { users_of["$1"]+="$2"$'\n'; }
 scan_worktrees() {
   wt_of=(); users_of=()
-  local line cur="" detached=0 f gp ref
+  local out line cur="" idx=0 g p admin f ref
+  local -A admin_of=()
+  out="$(git worktree list --porcelain)" || return 1
+  for g in "$common"/worktrees/*/gitdir; do
+    [ -f "$g" ] || continue
+    IFS= read -r p <"$g" || [ -n "$p" ] || continue
+    admin_of["${p%/.git}"]="${g%/gitdir}"
+  done
   while IFS= read -r line; do
     case "$line" in
-      "worktree "*) cur="${line#worktree }"; detached=0 ;;
+      "worktree "*) cur="${line#worktree }" ;;
       "branch refs/heads/"*)
         wt_of["${line#branch refs/heads/}"]="$cur"
         add_user "${line#branch refs/heads/}" "$cur" ;;
-      detached) detached=1 ;;
       "")
-        if [ -n "$cur" ] && [ "$detached" = 1 ] && [ -d "$cur" ]; then
-          for f in rebase-merge/head-name rebase-apply/head-name BISECT_START; do
-            gp="$(git -C "$cur" rev-parse --path-format=absolute --git-path "$f" 2>/dev/null)" || continue
-            [ -f "$gp" ] || continue
-            ref=""; IFS= read -r ref <"$gp" || [ -n "$ref" ] || continue
-            ref="${ref#refs/heads/}"
-            [ -n "$ref" ] && add_user "$ref" "$cur"
-          done
+        [ -n "$cur" ] || continue
+        # git lists the main worktree first; it has no worktrees/<id>/ entry.
+        if [ "$idx" = 0 ]; then admin="$common"; else admin="${admin_of[$cur]:-}"; fi
+        idx=$((idx + 1))
+        [ -n "$admin" ] || return 1
+        for f in rebase-merge/head-name rebase-apply/head-name BISECT_START; do
+          [ -f "$admin/$f" ] || continue
+          ref=""; IFS= read -r ref <"$admin/$f" || [ -n "$ref" ] || continue
+          ref="${ref#refs/heads/}"
+          [ -n "$ref" ] && add_user "$ref" "$cur"
+        done
+        if [ -f "$admin/rebase-merge/update-refs" ]; then
+          while IFS= read -r ref || [ -n "$ref" ]; do
+            case "$ref" in refs/heads/*) add_user "${ref#refs/heads/}" "$cur" ;; esac
+          done <"$admin/rebase-merge/update-refs"
         fi
-        cur=""; detached=0 ;;
+        cur="" ;;
     esac
-  done < <(git worktree list --porcelain; echo)
+  done < <(printf '%s\n\n' "$out")
 }
 
 # in_use_elsewhere <branch> <own-worktree-or-empty> -> prints the first other
@@ -213,15 +247,18 @@ for branch in "${gone[@]}"; do
     continue
   fi
   if ! ahead="$(git rev-list --count "$base..$sha" 2>/dev/null)"; then
-    reap_skip "$branch" "git rev-list $base..$branch failed; cannot judge integration"
+    reap_skip "$branch" "git rev-list $base_short..$branch failed; cannot judge integration"
     continue
   fi
   if [ "$ahead" != 0 ]; then
-    reap_skip "$branch" "$ahead unintegrated commit(s) ahead of $base"
+    reap_skip "$branch" "$ahead unintegrated commit(s) ahead of $base_short"
     continue
   fi
 
-  scan_worktrees
+  if ! scan_worktrees; then
+    reap_skip "$branch" "cannot list worktrees; assuming the branch is in use"
+    continue
+  fi
   wt="${wt_of[$branch]:-}"
   if [ -n "$wt" ] && [ "$wt" = "$self_wt" ]; then
     reap_skip "$branch" "checked out in the current worktree ($wt)"
@@ -253,17 +290,20 @@ for branch in "${gone[@]}"; do
   # `git update-ref -d` does not look at worktrees the way `git branch -d` does,
   # so re-check right before deleting: our own worktree is gone by now, and any
   # worktree still using the branch appeared since the scan above.
-  scan_worktrees
+  if ! scan_worktrees; then
+    reap_skip "$branch" "${wt:+worktree ALREADY REMOVED; }cannot list worktrees; assuming the branch is in use"
+    continue
+  fi
   if other="$(in_use_elsewhere "$branch" "")"; then
     reap_skip "$branch" "${wt:+worktree ALREADY REMOVED; }in use by worktree $other"
     continue
   fi
-  if ! del_err="$(git update-ref -m "git-reap-gone: merged into $base" -d "refs/heads/$branch" "$sha" 2>&1 >/dev/null)"; then
+  if ! del_err="$(git update-ref -m "git-reap-gone: merged into $base_short" -d "refs/heads/$branch" "$sha" 2>&1 >/dev/null)"; then
     reap_skip "$branch" "${wt:+worktree ALREADY REMOVED; }git update-ref -d refused: $(oneline "$del_err")"
     continue
   fi
   # `git branch -d` also drops branch.<name>.* (upstream etc.); update-ref does
-  # not. A missing section is normal (exit 5 "no such section"), not a warning.
+  # not. A missing section is normal (git exits 128 "no such section"), not a warning.
   if ! cfg_err="$(LC_ALL=C git config --remove-section "branch.$branch" 2>&1 >/dev/null)" \
      && ! grep -q 'no such section' <<<"$cfg_err"; then
     warn "$branch: could not remove branch.$branch config: $(oneline "$cfg_err")"

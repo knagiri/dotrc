@@ -356,7 +356,8 @@ merge 済みの委譲 worktree とブランチは、手作業の `git worktree r
   おまけで試み、失敗は警告に留める。それ以外の HEAD ではローカル統合先を動かさない（他 worktree が
   checkout しているブランチの ref を裏で動かさないため）。
 - **reap してよい条件（全通過のみ削除）**: ①統合先に対し未統合コミットが無い、②他の worktree で
-  checkout・rebase・bisect 中でない（`git branch -d` が持っていた保護を自前で持つ。worktree を消した
+  checkout・rebase（head-name と `rebase-merge/update-refs`）・bisect 中でない（`git branch -d` の
+  保護のうちこの範囲を自前で持つ。worktree 一覧が読めなければ使用中として skip する。worktree を消した
   後、削除直前にも引き直す）、③紐づく worktree が今いる worktree でない、④その worktree が clean で
   ディレクトリが残っている。裸ブランチ（worktree 無し）は①②で判定する。統合先そのものは対象にしない。
 - **削除は安全形だけ**: `git worktree remove`（`--force` 無し）と、SHA 一致を条件にした

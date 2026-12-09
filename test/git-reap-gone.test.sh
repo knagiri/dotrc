@@ -6,7 +6,10 @@
 # Integration is judged against origin/HEAD only, so the reap must not depend on
 # HEAD or on the local base: A (stale local base), B (HEAD off the base), C
 # (diverged local base, no fast-forward possible) and G (run from a linked
-# worktree) all reap. I covers branches still in use by another worktree.
+# worktree) all reap. I covers branches still in use by another worktree
+# (checkout, rebase, bisect, rebase --update-refs), J-L use a git shim to fail
+# the worktree listing and to race the deletion, M covers slashed branch names,
+# N the local-main fallback base, O a same-named local ref shadowing the base.
 #
 # $GIT_REAP_GONE_BIN overrides the script under test, which is how the
 # discrimination check is run (point it at an older or mutated script).
@@ -56,16 +59,33 @@ new_case() {
 # merged_gone <work> -- create "feat" on top of the default branch, push it,
 # then advance the remote's default branch to feat's commit (the merge) and
 # delete the remote branch. The LOCAL default branch is deliberately left
-# stale: that is the condition that broke `git branch -d`.
+# stale: reaping must not depend on HEAD or on the local base being current.
 merged_gone() {
-  local work="$1" defb="${2:-main}"
-  git -C "$work" checkout -q -b feat
+  local work="$1" defb="${2:-main}" br="${3:-feat}"
+  git -C "$work" checkout -q -b "$br"
   commit_in "$work" feat.txt feat
-  git -C "$work" push -q -u origin feat
+  git -C "$work" push -q -u origin "$br"
   git -C "$work" checkout -q "$defb"
-  git -C "$work" push -q origin "feat:$defb"
-  git -C "$work" push -q origin --delete feat
+  git -C "$work" push -q origin "$br:$defb"
+  git -C "$work" push -q origin --delete "$br"
 }
+
+# A git shim for racing the script: on PATH it forwards to the real git, except
+# that `worktree list` fails while SHIM_FAIL_LIST is set and `worktree remove`
+# first runs $SHIM_HOOK (a shell snippet using $REAL_GIT).
+REAL_GIT="$(command -v git)"; export REAL_GIT
+mkdir -p "$tmp/shim"
+cat >"$tmp/shim/git" <<'SHIM'
+#!/usr/bin/env bash
+if [ "${1:-}" = worktree ] && [ "${2:-}" = list ] && [ -n "${SHIM_FAIL_LIST:-}" ]; then
+  exit 1
+fi
+if [ "${1:-}" = worktree ] && [ "${2:-}" = remove ] && [ -n "${SHIM_HOOK:-}" ]; then
+  eval "$SHIM_HOOK"
+fi
+exec "$REAL_GIT" "$@"
+SHIM
+chmod +x "$tmp/shim/git"
 
 # --- A: merged branch + stale local base + worktree -> reaped ------------------
 # The regression this whole change exists for. Both the worktree AND the branch
@@ -99,6 +119,13 @@ else
   git -C "$work" config --get-regexp '^branch\.feat\.' | sed 's/^/  cfg| /'
 fi
 
+# ...and its reflog goes with it, as with `git branch -d`.
+if [ ! -e "$(git -C "$work" rev-parse --path-format=absolute --git-path logs/refs/heads/feat)" ]; then
+  ok "A: the branch reflog is removed with the branch"
+else
+  bad "A: branch reflog left behind"
+fi
+
 # --- B: HEAD not on the integration base -> still reaped, main not moved ------
 # The local base is only fast-forwarded when it is this worktree's HEAD; from
 # any other HEAD it is left exactly where it was.
@@ -123,8 +150,8 @@ else
 fi
 
 # --- C: diverged local base (ff fails) -> warned, still reaped ----------------
-# A dirty or diverged main checkout must not make the sweep come up empty: the
-# gate measures against origin/main, which does contain feat.
+# A diverged local main must not make the sweep come up empty: the gate
+# measures against origin/main, which does contain feat.
 read -r bare work < <(new_case caseC)
 merged_gone "$work"
 git -C "$work" worktree add -q "$tmp/caseC/wt" feat
@@ -282,6 +309,197 @@ if [ "$rc" -eq 0 ] && [ "$branch_left" = yes ] && [ -d "$tmp/caseI2/rb" ] \
   ok "I: a branch being rebased in a detached worktree is skipped"
 else
   bad "I2: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
+fi
+
+# I3: a worktree bisecting from feat is detached, with BISECT_START=feat.
+read -r bare work < <(new_case caseI3)
+for i in 1 2 3; do commit_in "$work" "m$i.txt" "m$i"; done   # history to bisect
+git -C "$work" push -q origin main
+merged_gone "$work"
+git -C "$work" worktree add -q "$tmp/caseI3/bs" feat
+(cd "$tmp/caseI3/bs" && git bisect start HEAD HEAD~3 >/dev/null 2>&1)
+if [ ! -f "$(git -C "$tmp/caseI3/bs" rev-parse --path-format=absolute --git-path BISECT_START)" ] \
+   || [ -n "$(git -C "$tmp/caseI3/bs" symbolic-ref -q HEAD || true)" ]; then
+  bad "I3: setup: bisect did not leave a detached HEAD with BISECT_START"
+fi
+out="$(cd "$work" && "$src" 2>&1)"; rc=$?
+branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
+if [ "$rc" -eq 0 ] && [ "$branch_left" = yes ] && [ -d "$tmp/caseI3/bs" ] \
+   && grep -q "in use by worktree $tmp/caseI3/bs" <<<"$out"; then
+  ok "I3: a branch being bisected in a detached worktree is skipped"
+else
+  bad "I3: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
+fi
+
+# I4: the apply rebase backend keeps the branch in rebase-apply/head-name.
+read -r bare work < <(new_case caseI4)
+merged_gone "$work"
+git -C "$work" checkout -q -b conf main
+commit_in "$work" feat.txt conf
+git -C "$work" checkout -q main
+git -C "$work" fetch -q --prune
+git -C "$work" worktree add -q "$tmp/caseI4/rb" feat
+(cd "$tmp/caseI4/rb" && git rebase -q --apply --onto conf HEAD~1 >/dev/null 2>&1)
+if [ ! -d "$(git -C "$tmp/caseI4/rb" rev-parse --path-format=absolute --git-path rebase-apply)" ] \
+   || [ -n "$(git -C "$tmp/caseI4/rb" symbolic-ref -q HEAD || true)" ]; then
+  bad "I4: setup: apply rebase did not stop with a detached HEAD"
+fi
+out="$(cd "$work" && "$src" --no-fetch 2>&1)"; rc=$?
+branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
+if [ "$rc" -eq 0 ] && [ "$branch_left" = yes ] \
+   && grep -q "in use by worktree $tmp/caseI4/rb" <<<"$out"; then
+  ok "I4: a branch held by rebase-apply/head-name is skipped"
+else
+  bad "I4: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
+fi
+
+# I5: the rebasing worktree's directory is gone (prunable), but its admin dir
+# still records the rebase; `git branch -d` refuses, so must we.
+read -r bare work < <(new_case caseI5)
+merged_gone "$work"
+git -C "$work" fetch -q --prune
+git -C "$work" worktree add -q "$tmp/caseI5/rb" feat
+(cd "$tmp/caseI5/rb" && GIT_SEQUENCE_EDITOR='sed -i 1s/^pick/edit/' \
+  git rebase -q -i HEAD~1 >/dev/null 2>&1)
+mv "$tmp/caseI5/rb" "$tmp/caseI5/rb-moved"
+out="$(cd "$work" && "$src" --no-fetch 2>&1)"; rc=$?
+branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
+if [ "$rc" -eq 0 ] && [ "$branch_left" = yes ] \
+   && grep -q "in use by worktree $tmp/caseI5/rb" <<<"$out"; then
+  ok "I5: a rebase recorded in a worktree whose directory is gone still protects the branch"
+else
+  bad "I5: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
+fi
+
+# I6: `rebase --update-refs` lists branches it will move; one of them (feat) is
+# in use although no worktree has it checked out or as head-name.
+read -r bare work < <(new_case caseI6)
+merged_gone "$work"
+git -C "$work" fetch -q --prune
+git -C "$work" worktree add -q -b topic "$tmp/caseI6/rb" feat
+commit_in "$tmp/caseI6/rb" topic.txt topic
+(cd "$tmp/caseI6/rb" && GIT_SEQUENCE_EDITOR='sed -i 1s/^pick/edit/' \
+  git rebase -q -i --update-refs HEAD~2 >/dev/null 2>&1)
+if ! grep -q '^refs/heads/feat$' "$(git -C "$tmp/caseI6/rb" rev-parse --path-format=absolute --git-path rebase-merge/update-refs)" 2>/dev/null; then
+  bad "I6: setup: update-refs does not list feat"
+fi
+out="$(cd "$work" && "$src" --no-fetch feat 2>&1)"; rc=$?
+branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
+if [ "$rc" -eq 0 ] && [ "$branch_left" = yes ] \
+   && grep -q "in use by worktree $tmp/caseI6/rb" <<<"$out"; then
+  ok "I6: a branch listed in rebase-merge/update-refs is skipped"
+else
+  bad "I6: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
+fi
+
+# --- J: worktree listing fails -> the branch is kept, not read as unused ------
+read -r bare work < <(new_case caseJ)
+merged_gone "$work"
+git -C "$work" worktree add -q "$tmp/caseJ/wt" feat
+git -C "$work" fetch -q --prune
+out="$(cd "$work" && SHIM_FAIL_LIST=1 PATH="$tmp/shim:$PATH" "$src" --no-fetch 2>&1)"; rc=$?
+branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
+if [ "$rc" -eq 0 ] && [ "$branch_left" = yes ] && [ -d "$tmp/caseJ/wt" ] \
+   && grep -q 'cannot list worktrees' <<<"$out"; then
+  ok "J: a failing 'git worktree list' skips the branch instead of deleting it"
+else
+  bad "J: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
+fi
+
+# --- K: branch moves after the gate -> compare-and-swap refuses ---------------
+read -r bare work < <(new_case caseK)
+merged_gone "$work"
+git -C "$work" worktree add -q "$tmp/caseK/wt" feat
+git -C "$work" fetch -q --prune
+newc="$(git -C "$work" commit-tree 'feat^{tree}' -p feat -m moved)"
+out="$(cd "$work" && SHIM_HOOK="\"\$REAL_GIT\" -C '$work' update-ref refs/heads/feat $newc" \
+  PATH="$tmp/shim:$PATH" "$src" --no-fetch 2>&1)"; rc=$?
+if [ "$rc" -eq 0 ] && [ "$(git -C "$work" rev-parse -q --verify refs/heads/feat || true)" = "$newc" ] \
+   && grep -q 'update-ref -d refused' <<<"$out"; then
+  ok "K: a branch that moved after the gate is kept (compare-and-swap)"
+else
+  bad "K: rc=$rc"; sed 's/^/  out| /' <<<"$out"
+fi
+
+# --- L: another worktree appears after the first scan -> re-scan skips --------
+read -r bare work < <(new_case caseL)
+merged_gone "$work"
+git -C "$work" worktree add -q "$tmp/caseL/wt" feat
+git -C "$work" fetch -q --prune
+out="$(cd "$work" && SHIM_HOOK="\"\$REAL_GIT\" -C '$work' worktree add -q -f '$tmp/caseL/other' feat" \
+  PATH="$tmp/shim:$PATH" "$src" --no-fetch 2>&1)"; rc=$?
+branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
+if [ "$rc" -eq 0 ] && [ "$branch_left" = yes ] && [ -d "$tmp/caseL/other" ] \
+   && grep -q 'worktree ALREADY REMOVED; in use by worktree' <<<"$out"; then
+  ok "L: a worktree added after the first scan blocks the deletion"
+else
+  bad "L: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
+fi
+
+# --- M: a branch name with a slash (delegated branches are fix/foo) ----------
+read -r bare work < <(new_case caseM)
+merged_gone "$work" main feat/x
+git -C "$work" worktree add -q "$tmp/caseM/wt" feat/x
+out="$(cd "$work" && "$src" 2>&1)"; rc=$?
+branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat/x >/dev/null && echo yes || echo no)
+if [ "$rc" -eq 0 ] && [ "$branch_left" = no ] && [ ! -d "$tmp/caseM/wt" ] \
+   && [ -z "$(git -C "$work" config --get-regexp '^branch\.feat/x\.' || true)" ] \
+   && grep -q 'reaped (1)' <<<"$out"; then
+  ok "M: a slashed branch name is reaped, including its config section"
+else
+  bad "M: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
+fi
+
+# --- N: no origin/HEAD or origin/main -> the local main is the base ----------
+read -r bare work < <(new_case caseN1)
+merged_gone "$work"
+git -C "$work" fetch -q --prune
+git -C "$work" merge -q --ff-only feat   # local main (checked out) now has feat
+git -C "$work" symbolic-ref --delete refs/remotes/origin/HEAD
+git -C "$work" update-ref -d refs/remotes/origin/main
+out="$(cd "$work" && "$src" --no-fetch 2>&1)"; rc=$?
+branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
+if [ "$rc" -eq 0 ] && [ "$branch_left" = no ] && grep -q 'reaped (1)' <<<"$out"; then
+  ok "N: with no origin base, a branch merged into local main is reaped"
+else
+  bad "N1: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
+fi
+
+read -r bare work < <(new_case caseN2)
+git -C "$work" checkout -q -b feat
+commit_in "$work" feat.txt feat
+git -C "$work" push -q -u origin feat
+git -C "$work" checkout -q main
+git -C "$work" push -q origin --delete feat
+git -C "$work" fetch -q --prune
+git -C "$work" symbolic-ref --delete refs/remotes/origin/HEAD
+git -C "$work" update-ref -d refs/remotes/origin/main
+out="$(cd "$work" && "$src" --no-fetch 2>&1)"; rc=$?
+branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
+if [ "$rc" -eq 0 ] && [ "$branch_left" = yes ] \
+   && grep -q 'unintegrated commit(s) ahead of main' <<<"$out"; then
+  ok "N: with no origin base, an unmerged branch is skipped against local main"
+else
+  bad "N2: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
+fi
+
+# --- O: a local branch named like the base must not shadow it ----------------
+# A local branch "origin/main" would win over refs/remotes/origin/main for a
+# short-name base. feat is unmerged; the local "origin/main" contains it.
+read -r bare work < <(new_case caseO)
+git -C "$work" checkout -q -b feat
+commit_in "$work" feat.txt feat
+git -C "$work" push -q -u origin feat
+git -C "$work" branch -q origin/main feat
+git -C "$work" checkout -q main
+git -C "$work" push -q origin --delete feat
+out="$(cd "$work" && "$src" feat 2>&1)"; rc=$?
+branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
+if [ "$rc" -eq 0 ] && [ "$branch_left" = yes ] \
+   && grep -q 'unintegrated commit(s) ahead of origin/main' <<<"$out"; then
+  ok "O: a same-named local ref does not stand in for the remote base"
+else
+  bad "O: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
 fi
 
 exit "$fail"
