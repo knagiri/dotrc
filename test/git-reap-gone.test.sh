@@ -3,14 +3,13 @@
 # plus a clone, drives it into the exact state under test, and runs the real
 # script against it. No test framework; run with bash.
 #
-# The central case is A: a branch merged on the remote while the LOCAL base is
-# stale. `git branch -d` measures a [gone] branch against HEAD (its upstream is
-# gone by definition), while the script's gate measures against origin/HEAD --
-# so a stale local base made the gate pass and the deletion fail, leaving the
-# worktree removed and the branch behind.
+# Integration is judged against origin/HEAD only, so the reap must not depend on
+# HEAD or on the local base: A (stale local base), B (HEAD off the base), C
+# (diverged local base, no fast-forward possible) and G (run from a linked
+# worktree) all reap. I covers branches still in use by another worktree.
 #
 # $GIT_REAP_GONE_BIN overrides the script under test, which is how the
-# discrimination check is run (point it at the pre-fix script; A must fail).
+# discrimination check is run (point it at an older or mutated script).
 set -u
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -92,38 +91,53 @@ else
   bad "A: main not fast-forwarded (still $(git -C "$work" rev-parse --short main))"
 fi
 
-# --- B: HEAD not on the integration base -> exit 1, nothing touched -----------
+# The deletion also drops the branch's config section, as `git branch -d` did.
+if [ -z "$(git -C "$work" config --get-regexp '^branch\.feat\.' || true)" ]; then
+  ok "A: branch.feat.* config is removed with the branch"
+else
+  bad "A: branch.feat.* config left behind"
+  git -C "$work" config --get-regexp '^branch\.feat\.' | sed 's/^/  cfg| /'
+fi
+
+# --- B: HEAD not on the integration base -> still reaped, main not moved ------
+# The local base is only fast-forwarded when it is this worktree's HEAD; from
+# any other HEAD it is left exactly where it was.
 read -r bare work < <(new_case caseB)
 merged_gone "$work"
 git -C "$work" worktree add -q "$tmp/caseB/wt" feat
 git -C "$work" fetch -q --prune
 before_main="$(git -C "$work" rev-parse main)"
 git -C "$work" checkout -q -b side
+before_side="$(git -C "$work" rev-parse side)"
 out="$(cd "$work" && "$src" --no-fetch 2>&1)"; rc=$?
 branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
-if [ "$rc" -eq 1 ] && [ "$branch_left" = yes ] && [ -d "$tmp/caseB/wt" ] \
+if [ "$rc" -eq 0 ] && [ "$branch_left" = no ] && [ ! -d "$tmp/caseB/wt" ] \
    && [ "$(git -C "$work" rev-parse main)" = "$before_main" ] \
-   && grep -q 'git switch main' <<<"$out"; then
-  ok "B: HEAD off the base exits 1 without touching branches, worktrees or main"
+   && [ "$(git -C "$work" symbolic-ref --short HEAD)" = side ] \
+   && [ "$(git -C "$work" rev-parse side)" = "$before_side" ] \
+   && grep -q 'reaped (1)' <<<"$out"; then
+  ok "B: HEAD off the base still reaps, without moving main or HEAD"
 else
   bad "B: rc=$rc branch_left=$branch_left worktree=$([ -d "$tmp/caseB/wt" ] && echo kept || echo gone)"
   sed 's/^/  out| /' <<<"$out"
 fi
 
-# --- C: diverged local base (ff fails) -> preflight skips, worktree KEPT ------
-# The point is the ABSENCE of a half-reaped state: `git branch -d` would refuse
-# here, so the worktree must never be removed in the first place.
+# --- C: diverged local base (ff fails) -> warned, still reaped ----------------
+# A dirty or diverged main checkout must not make the sweep come up empty: the
+# gate measures against origin/main, which does contain feat.
 read -r bare work < <(new_case caseC)
 merged_gone "$work"
 git -C "$work" worktree add -q "$tmp/caseC/wt" feat
 git -C "$work" fetch -q --prune
 commit_in "$work" local.txt "local-only"   # diverges main from origin/main
+diverged_main="$(git -C "$work" rev-parse main)"
 out="$(cd "$work" && "$src" --no-fetch 2>&1)"; rc=$?
 branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
-if [ "$rc" -eq 0 ] && [ "$branch_left" = yes ] && [ -d "$tmp/caseC/wt" ] \
-   && grep -q 'not reachable from HEAD' <<<"$out" \
-   && grep -q 'could not fast-forward' <<<"$out"; then
-  ok "C: a failed fast-forward warns and skips before the worktree is touched"
+if [ "$rc" -eq 0 ] && [ "$branch_left" = no ] && [ ! -d "$tmp/caseC/wt" ] \
+   && [ "$(git -C "$work" rev-parse main)" = "$diverged_main" ] \
+   && grep -q 'could not fast-forward' <<<"$out" \
+   && grep -q 'reaped (1)' <<<"$out"; then
+  ok "C: a failed fast-forward is only warned about; the merged branch is reaped"
 else
   bad "C: rc=$rc branch_left=$branch_left worktree=$([ -d "$tmp/caseC/wt" ] && echo kept || echo gone)"
   sed 's/^/  out| /' <<<"$out"
@@ -187,21 +201,30 @@ else
   bad "F: protected-branch message rc=$rc master_left=$master_left"; sed 's/^/  out| /' <<<"$out"
 fi
 
-# --- G: HEAD off base AND base already checked out in another worktree -------
-# Simulates an agent running the script from inside the very linked
-# worktree it was delegated into. `git switch main` there would fail with
-# "already used by worktree", so the message must point at the other
-# checkout's path instead.
+# --- G: run from a linked worktree -> reaps others, never itself -------------
+# A delegating agent runs this from its own linked worktree while main is
+# checked out in the main working tree. The merged feat (in its own worktree)
+# is reaped; the worktree the script runs in, itself [gone] and merged, is not.
 read -r bare work < <(new_case caseG)
-git -C "$work" checkout -q -b side
-git -C "$work" checkout -q main   # main stays checked out in $work
-git -C "$work" worktree add -q "$tmp/caseG/wt2" side
-out="$(cd "$tmp/caseG/wt2" && "$src" --no-fetch 2>&1)"; rc=$?
-if [ "$rc" -eq 1 ] && grep -q "already checked out at '$work'" <<<"$out" \
-   && ! grep -q 'git switch main' <<<"$out"; then
-  ok "G: HEAD off base from a linked worktree points at the other checkout"
+merged_gone "$work"
+git -C "$work" worktree add -q "$tmp/caseG/wt" feat
+git -C "$work" checkout -q -b self
+git -C "$work" push -q -u origin self
+git -C "$work" checkout -q main
+git -C "$work" push -q origin --delete self
+git -C "$work" worktree add -q "$tmp/caseG/self" self
+before_main="$(git -C "$work" rev-parse main)"
+out="$(cd "$tmp/caseG/self" && "$src" 2>&1)"; rc=$?
+feat_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
+self_left=$(git -C "$work" rev-parse --verify -q refs/heads/self >/dev/null && echo yes || echo no)
+if [ "$rc" -eq 0 ] && [ "$feat_left" = no ] && [ ! -d "$tmp/caseG/wt" ] \
+   && [ "$self_left" = yes ] && [ -d "$tmp/caseG/self" ] \
+   && [ "$(git -C "$work" rev-parse main)" = "$before_main" ] \
+   && grep -q 'checked out in the current worktree' <<<"$out" \
+   && grep -q 'reaped (1)' <<<"$out"; then
+  ok "G: from a linked worktree, merged branches are reaped but not the current one"
 else
-  bad "G: rc=$rc"; sed 's/^/  out| /' <<<"$out"
+  bad "G: rc=$rc feat_left=$feat_left self_left=$self_left"; sed 's/^/  out| /' <<<"$out"
 fi
 
 # --- H: worktree directory hand-removed -> skipped, not misread as clean -----
@@ -222,6 +245,43 @@ if [ "$rc" -eq 0 ] && [ "$branch_left" = yes ] \
   ok "H: a hand-removed worktree directory is skipped, not misread as clean"
 else
   bad "H: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
+fi
+
+# --- I: [gone] branch in use by another worktree -> nothing deleted ----------
+# `git update-ref -d` does not refuse a branch some worktree is using the way
+# `git branch -d` does, so the script must check it. Two ways a branch is used
+# outside "its" worktree: a forced second checkout (`worktree add -f`), and a
+# detached worktree in the middle of rebasing it.
+read -r bare work < <(new_case caseI1)
+merged_gone "$work"
+git -C "$work" worktree add -q "$tmp/caseI1/wt1" feat
+git -C "$work" worktree add -q -f "$tmp/caseI1/wt2" feat
+out="$(cd "$work" && "$src" 2>&1)"; rc=$?
+branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
+if [ "$rc" -eq 0 ] && [ "$branch_left" = yes ] \
+   && [ -d "$tmp/caseI1/wt1" ] && [ -d "$tmp/caseI1/wt2" ] \
+   && grep -q 'in use by worktree' <<<"$out"; then
+  ok "I: a branch checked out in two worktrees is skipped, both worktrees kept"
+else
+  bad "I1: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
+fi
+
+read -r bare work < <(new_case caseI2)
+merged_gone "$work"
+git -C "$work" fetch -q --prune
+git -C "$work" worktree add -q "$tmp/caseI2/rb" feat
+(cd "$tmp/caseI2/rb" && GIT_SEQUENCE_EDITOR='sed -i 1s/^pick/edit/' \
+  git rebase -q -i HEAD~1 >/dev/null 2>&1)
+if [ -n "$(git -C "$tmp/caseI2/rb" symbolic-ref -q HEAD || true)" ]; then
+  bad "I2: setup: rebase did not stop with a detached HEAD"
+fi
+out="$(cd "$work" && "$src" --no-fetch 2>&1)"; rc=$?
+branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
+if [ "$rc" -eq 0 ] && [ "$branch_left" = yes ] && [ -d "$tmp/caseI2/rb" ] \
+   && grep -q "in use by worktree $tmp/caseI2/rb" <<<"$out"; then
+  ok "I: a branch being rebased in a detached worktree is skipped"
+else
+  bad "I2: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
 fi
 
 exit "$fail"
