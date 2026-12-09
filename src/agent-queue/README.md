@@ -48,7 +48,7 @@ make install
 | `agent-queue status` | tmux status-right 用のカウンタ文字列を stdout に出力 |
 | `agent-queue picker` | fzf を popup で起動し、選択 session へ到達する（到達手段の決定は後述）。`--show-working` で一覧を広げる。キー操作は「pin とメモ」と「session の状態」の節を参照。`--show-resumable` / `--show-stale` は受け付けるが何もしない（gone は既定で並び、stale は廃止した） |
 | `agent-queue reconcile` | provider（`claude` / `agy`）ごとに独立して生存一覧と照合する。片方の provider の一覧取得が失敗しても、もう片方の reconcile は完走する。生存一覧に載っていない running の session を gone にし、done なのに running な background session を停止し、`ForcedEnd` で gone になったのに一覧に載っている open な session を running に戻す。それより前に、解決しても会話実体（`claude` は transcript、`agy` は `conversations/<id>.db`）が見つからない gone を done にする。`claude` は transcript が実行環境の config dir 配下にある session だけを対象にする（picker 起動時に自動実行される） |
-| `agent-queue watch [--idle-minutes N] [--pr-debounce-minutes M] [--dry-run]` | 無人の定期処理を 1 回行う。reconcile、PR 監視（監視中の PR に新しい活動があれば session を起こす。後述）、委譲先の PR 番号の解決（後述）のあと、`idle_done` から N 分（既定 120）以上動いていない session のプロセスを止める（休眠。作業は open のまま gone になる）。`dot/systemd-user/claude-queue-watch.timer` が 3 分おきに起動する。止めたもの・skip とその理由を 1 行ずつ出し、exit は常に 0（DB を開けないときだけ 1）。`--dry-run` は reconcile も PR 監視も PR 番号の解決も停止もせず、休眠の対象を出すだけ（後述）。ただし DB を開くこと自体の書き込み（`queue` view の作り直し（定義が変わったとき）・未適用の移行・WAL への切り替え）は止めないので、実データで試すときは `dot/claude/rules/dotrc-deploy.md` §6 に従い DB のコピーを指す |
+| `agent-queue watch [--idle-minutes N] [--pr-debounce-minutes M] [--dry-run]` | 無人の定期処理を 1 回行う。reconcile、PR 監視（監視中の PR に新しい活動があれば session を起こす。後述）、受信トレイの自動配送（未読のある休眠・非表示の session を起こす。`docs/design/agent-queue-inbox.md`）、委譲先の PR 番号の解決（後述）のあと、`idle_done` から N 分（既定 120）以上動いていない session のプロセスを止める（休眠。作業は open のまま gone になる）。`dot/systemd-user/claude-queue-watch.timer` が 3 分おきに起動する。止めたもの・skip とその理由を 1 行ずつ出し、exit は常に 0（DB を開けないときだけ 1）。`--dry-run` は reconcile も PR 監視も受信トレイの配送も PR 番号の解決も停止もせず、休眠の対象を出すだけ（後述）。ただし DB を開くこと自体の書き込み（`queue` view の作り直し（定義が変わったとき）・未適用の移行・WAL への切り替え）は止めないので、実データで試すときは `dot/claude/rules/dotrc-deploy.md` §6 に従い DB のコピーを指す |
 | `agent-queue reset [--force]` | queue DB を削除、対話 y/N |
 | `agent-queue link --parent <session-id> --child <short-id> [--repo <owner/repo>] [--branch <name>]` | 委譲の親子関係と、委譲先の repo / branch を記録する（`bin/claude-worktree` の bg 経路が呼ぶ）。picker の木表示、孤児の判定、PR 番号・branch からの検索に使う。設計は `docs/design/claude-queue-session-tree.md` |
 | `agent-queue mark <session-id>` | pin をトグルする（picker の Tab が呼ぶ）。外すと pin のコメントも消える。done・未知の session は何もせず exit 0 |
@@ -60,9 +60,12 @@ make install
 | `agent-queue done <session-id-or-prefix>` | session の作業を done にする（委譲先も cascade で done）。picker の `ctrl-x` と `bin/claude-stop-bg` が呼ぶ。8 桁以上の前方一致で 1 件に決まらなければ exit 1。既に done でも exit 0 |
 | `agent-queue reopen <session-id-or-prefix>` | done を取り消し、作業を open に戻す。委譲先には波及しない（done の cascade と非対称）。picker の done 一覧の `ctrl-x` が呼ぶ。id の解決は `done` と同じ。done でない・1 件に決まらなければ exit 1 |
 | `agent-queue nav {back\|forward} [--client <name>] [--pane <id>]` | picker で飛んだ履歴をブラウザの戻る / 進むのように 1 つ移動する（後述の「飛んだ履歴の行き来」）。tmux の `C-q C-h` / `C-q C-l` が呼ぶ。行き先が無ければ tmux のメッセージで知らせて exit 0 |
+| `agent-queue send --to <session-id-or-prefix> [--from <id>] [--kind report\|question\|blocked\|note] [--report <path>] [--] <summary>` | 別 session の受信トレイへメッセージを入れ、作成した ID を出力する。宛先が未知・done なら exit 1。`--from` を省くと自分の session id を送信元にする。設計は `docs/design/agent-queue-inbox.md` |
+| `agent-queue inbox [--session <id>] [--mark-read] [--json]` | 自分宛ての未読を古い順に出力する（0 件なら空出力、`--json` なら `[]`）。`--mark-read` は出力した分だけを既読にする |
+| `agent-queue wait [--session <id>] [--from <id-or-prefix>] [--timeout <duration>] [--mark-read] [--json]` | 未読が届くまで待ち、届いたら `inbox` と同じ形で出力して exit 0。live な親がバックグラウンドタスクとして張る。`--timeout` 超過は何も出さず exit 124、SIGINT / SIGTERM は exit 130 |
 | `agent-queue --version` | バージョン表示 |
 
-`memo` / `pin` / `unpin` / `follow` / `unfollow` は `--session`（8 桁以上の前方一致）を省くと `ANTIGRAVITY_CONVERSATION_ID` → `CLAUDE_CODE_SESSION_ID` の順に参照する。エージェントは
+`memo` / `pin` / `unpin` / `follow` / `unfollow` / `inbox` / `wait` は `--session`（8 桁以上の前方一致）を省くと `ANTIGRAVITY_CONVERSATION_ID` → `CLAUDE_CODE_SESSION_ID` の順に参照する。エージェントは
 hook とコマンド実行環境に自分の session id を入れるので、agent は id を知らずに自分の session へ書ける
 （例: `agent-queue pin --note "<待っているもの>"`）。どちらも無いとき、id が 1 件に決まらないとき、done の
 session に書こうとしたときは exit 1 で、理由を stderr に出す。
