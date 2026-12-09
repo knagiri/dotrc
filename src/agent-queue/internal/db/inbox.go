@@ -234,6 +234,25 @@ func InboxRecipients(conn *sql.DB, maxFailures int) ([]InboxRecipient, error) {
 	return out, rows.Err()
 }
 
+// PRDeliveriesInFlight returns the sessions with a PR watch delivery awaiting
+// confirmation (pr_watches.delivered_at set).
+func PRDeliveriesInFlight(conn *sql.DB) (map[string]bool, error) {
+	rows, err := conn.Query(`SELECT DISTINCT session_id FROM pr_watches WHERE delivered_at IS NOT NULL`)
+	if err != nil {
+		return nil, fmt.Errorf("PR deliveries in flight: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
+}
+
 // RunningClaudeDelegatesExcluding counts the delegates of parent (linked by
 // session_links) that are Claude Code sessions still running with their work
 // open, leaving out any whose session id equals, or starts with, one of
