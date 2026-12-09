@@ -1,0 +1,25 @@
+# Check quota degradation twice daily at 12:00 and 21:00 JST.
+#
+# The trailing "Asia/Tokyo" pins the calendar expression to JST regardless of
+# the host's local timezone (systemd.time(7)).
+#
+# Persistent=true runs a missed check on next boot/login; alert deduplication
+# in quota-alert-state.json prevents duplicate issues.
+#
+# Account-level quota alerting is global across hosts: in a multi-host
+# environment, enable this timer on ONE designated host only.
+#
+# Enable with:
+#   loginctl enable-linger "$USER"
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now agent-quota-check.timer
+
+[Unit]
+Description=Check quota utilization trends at 12:00 and 21:00 JST
+
+[Timer]
+OnCalendar=*-*-* 12,21:00:00 Asia/Tokyo
+Persistent=true
+
+[Install]
+WantedBy=timers.target

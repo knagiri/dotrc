@@ -1,0 +1,22 @@
+# Collect Claude and agy quota snapshots hourly.
+#
+# Persistent=false avoids a burst of stale catch-up runs after sleep/shutdown;
+# the next hourly tick captures the live quota state cleanly.
+#
+# Account-level quota is shared across hosts: in a multi-host environment,
+# enable this timer on ONE designated host only.
+#
+# Enable with:
+#   loginctl enable-linger "$USER"
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now agent-quota-collect.timer
+
+[Unit]
+Description=Collect Claude and agy quota utilization hourly
+
+[Timer]
+OnCalendar=*:00:00
+Persistent=false
+
+[Install]
+WantedBy=timers.target
