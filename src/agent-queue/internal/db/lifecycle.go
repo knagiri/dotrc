@@ -367,6 +367,16 @@ func GC(conn *sql.DB, maxAgeSec int64) error {
 	`, maxAgeSec); err != nil {
 		return fmt.Errorf("gc session_links: %w", err)
 	}
+	// Read messages age out; an unread one only when its recipient is no
+	// longer open, so an open session never loses what it has not read.
+	if _, err := tx.Exec(`
+		DELETE FROM inbox_messages
+		WHERE (read_at IS NOT NULL AND read_at < unixepoch() - ?1)
+		   OR (read_at IS NULL AND created_at < unixepoch() - ?1
+		       AND to_session_id NOT IN (SELECT session_id FROM sessions WHERE done_at IS NULL))
+	`, maxAgeSec); err != nil {
+		return fmt.Errorf("gc inbox_messages: %w", err)
+	}
 	return tx.Commit()
 }
 
