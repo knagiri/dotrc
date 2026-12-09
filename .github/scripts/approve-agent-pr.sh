@@ -19,8 +19,9 @@ shopt -s inherit_errexit
 #   GH_TOKEN      the token gh uses for every call (reads and the review)
 #
 # Gates, numbered for reference (the code orders them as 1, 2, the PR's state,
-# author, head repo and base, 3's human reviews, then 5, the base-commit check,
-# 6, 7); the first one that refuses stops the run with a non-zero exit (1, or 4
+# author, head repo and base, 4's first head check, 3's human reviews, then 5,
+# the base-commit check, 6, 7, and 4's checks right before and after the review);
+# the first one that refuses stops the run with a non-zero exit (1, or 4
 # from the checks of bin/lib/gh-request-approval.sh) and its reason on stderr,
 # and nothing is approved:
 #   1. AAP_REF is refs/heads/main and main is the repo's default branch
@@ -222,13 +223,14 @@ aap_check_dotrc() {
 
   # deploy's link map: entry names of dot/ and of each touched dot/<dir>/
   if [ "${#dirs[@]}" -ne 0 ]; then
+    printf '%s\n' "${dirs[@]}" | LC_ALL=C sort -u >"$aap_scratch/dirs" || aap_die "cannot sort the dot/ dirs"
     while IFS= read -r d; do
       aap_names_at_base "$d" >"$aap_scratch/base-names" \
         || { reasons+=("$d: cannot list it at the base (absent or unreadable); deploy's link map may change"); continue; }
       aap_names_at_head "$nwo" "$d" "$sha" >"$aap_scratch/head-names"
       cmp -s "$aap_scratch/base-names" "$aap_scratch/head-names" \
         || reasons+=("$d/: its entries differ between the base and $sha; deploy's link map changes")
-    done < <(printf '%s\n' "${dirs[@]}" | LC_ALL=C sort -u)
+    done <"$aap_scratch/dirs"
   fi
 
   if [ "${#reasons[@]}" -ne 0 ]; then

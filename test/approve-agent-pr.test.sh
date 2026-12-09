@@ -417,6 +417,7 @@ expect_broken nopostbyhand '; an approval may have been recorded: check #$pr and
 expect_broken nolinkmap 'cmp -s "$aap_scratch/base-names" "$aap_scratch/head-names"' 'true' ck_linkmap
 expect_broken nosubdir 'dot/*/*) d="${p#dot/}"; dirs+=("dot/${d%%/*}") ;;' 'dot/*/*) ;;' ck_linkmap
 expect_broken notopdir 'case "$p" in dot/*) dirs+=(dot) ;; esac' ':' ck_linkmap
+expect_broken nodirsfile 'done <"$aap_scratch/dirs"' 'done </dev/null' ck_linkmap
 expect_broken nonamesuffix '([^A-Za-z0-9_.-]|$)' '' ck_happy
 
 exit "$fail"
