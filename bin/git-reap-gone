@@ -262,7 +262,7 @@ for branch in "${gone[@]}"; do
         continue ;;
       2) ;;
       *)
-        reap_skip "$branch" "could not check the worktree stash ($wt): $stash_err"
+        reap_skip "$branch" "could not check the worktree stash ($wt): $(oneline "$stash_err")"
         continue ;;
     esac
     if ! git worktree remove "$wt"; then

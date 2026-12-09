@@ -11,12 +11,15 @@
 #              before its pre-drop check of refs/stash, from another worktree;
 #   recheck    at the second `rev-parse refs/worktree/stash@{N}` of a pop/drop
 #              (the re-resolve before the delete), from the same worktree;
+#   gone       at the same second rev-parse, the entry is deleted from the same
+#              worktree's stash (someone else popped or dropped it);
 #   lastdrop   just before the `update-ref -d` that removes the emptied
 #              refs/worktree/stash, from the same worktree.
 # Other conditions:
 #   translate  `stash drop` succeeds and prints its result in another language
 #              ("... gelöscht"), as under a translated locale;
 #   vanish     the entry just pushed is dropped again by "someone else";
+#   faillast   `update-ref -d` fails (nothing is changed);
 #   failstore  `update-ref --create-reflog` fails;  faildrop  `stash drop` fails;
 #   failread   every reflog read of refs/worktree/stash fails;
 #   failread2  the second one does;  failstashread  reads of refs/stash fail.
@@ -172,6 +175,7 @@ case "\${RACE_ON:-}:\$1:\${2:-}" in
   store:update-ref:--create-reflog) intrude ;;
   translate:stash:drop) "$real_git" "\$@" || exit; echo "stash@{0} (0000000000000000000000000000000000000000) gelöscht"; exit 0 ;;
   vanish:stash:push) "$real_git" "\$@" || exit; "$real_git" stash drop -q; exit 0 ;;
+  faillast:update-ref:-d) echo "stub: update-ref -d failed" >&2; exit 1 ;;
   failstore:update-ref:--create-reflog) echo "stub: update-ref failed" >&2; exit 1 ;;
   faildrop:stash:drop) echo "stub: stash drop failed" >&2; exit 1 ;;
   failread:reflog:show) echo "stub: reflog read failed" >&2; exit 1 ;;
@@ -184,6 +188,14 @@ case "\${RACE_ON:-}:\$1:\${2:-}" in
     echo z >>"\$RACE_DIR/f"
     sha=\$("$real_git" -C "\$RACE_DIR" stash create) && "$real_git" -C "\$RACE_DIR" checkout -q -- f &&
       "$real_git" -C "\$RACE_DIR" update-ref --create-reflog -m intruder refs/worktree/stash "\$sha" ;;
+  gone:rev-parse:*)
+    case "\${!#}" in
+      refs/worktree/stash@*)
+        n=\$(cat "\$RACE_CNT" 2>/dev/null || echo 0); echo \$((n + 1)) >"\$RACE_CNT"
+        if [ "\$n" -eq 1 ]; then
+          "$real_git" -C "\$RACE_DIR" reflog delete --updateref --rewrite 'refs/worktree/stash@{1}'
+        fi ;;
+    esac ;;
   recheck:rev-parse:*)
     case "\${!#}" in
       refs/worktree/stash@*)
@@ -292,8 +304,8 @@ err="$(cd "$d/w1" && PATH="$stub:$PATH" RACE_ON=push RACE_DIR="$d/w2" "$src" pus
 check "push race: exits 1" test "$rc" -eq 1
 line="$(git -C "$d/r" stash list --format='%H %gs' | grep mine)"
 check "push race: stderr names the entry's commit and tag" bash -c "[[ \$1 == *\"commit \$2)\"* && \$1 == *\"\$3\"* ]]" _ "$err" "${line%% *}" "${line##* }"
-check "push race: stderr says the working tree is clean of it" bash -c "[[ \$1 == *'out of the working tree'* ]]" _ "$err"
-if has_ref "$d/w1"; then ng "push race: nothing stored in w1"; else ok "push race: nothing stored in w1"; fi
+check "push race: stderr says the entry is saved in this worktree and a copy remains" bash -c "[[ \$1 == *'saved in this worktree'* && \$1 == *'remains in the shared git stash'* ]]" _ "$err"
+check "push race: our entry is saved in w1" test "$(ws "$d/w1" list)" = 'refs/worktree/stash@{0}: On b1: mine'
 check "push race: both entries stay in the shared git stash" bash -c "git -C '$d/r' stash list | grep -q 'mine' && git -C '$d/r' stash list | grep -q 'intruder'"
 
 # Our push saves nothing, but another session pushes at the same time: that is
@@ -317,11 +329,35 @@ for op in pop drop; do
   d="$tmp/index-race-$op"; fixture "$d"
   echo mine >"$d/w1/f"; ws "$d/w1" push -m mine >/dev/null
   rm -f "$d/cnt"
-  (cd "$d/w1" && PATH="$stub:$PATH" RACE_ON=recheck RACE_DIR="$d/w1" RACE_CNT="$d/cnt" RACE_SRC="$src" "$src" "$op") >/dev/null 2>&1; rc=$?
+  err="$(cd "$d/w1" && PATH="$stub:$PATH" RACE_ON=recheck RACE_DIR="$d/w1" RACE_CNT="$d/cnt" RACE_SRC="$src" "$src" "$op" 2>&1 >/dev/null)"; rc=$?
   check "$op race: exits 1" test "$rc" -eq 1
+  if [ "$op" = pop ]; then
+    check "pop race: says the changes were already applied" bash -c "[[ \$1 == *'already applied'* ]]" _ "$err"
+  fi
   check "$op race: both entries remain" test "$(n_entries "$d/w1")" -eq 2
   check "$op race: ours is still there" bash -c "cd '$d/w1' && '$src' list | grep -q mine"
 done
+
+# Entry 1 is gone by the time pop/drop re-resolves it.
+for op in pop drop; do
+  d="$tmp/gone-$op"; fixture "$d"
+  echo old >"$d/w1/f"; ws "$d/w1" push -m old >/dev/null
+  echo new >"$d/w1/f"; ws "$d/w1" push -m new >/dev/null
+  rm -f "$d/cnt"
+  err="$(cd "$d/w1" && PATH="$stub:$PATH" RACE_ON=gone RACE_DIR="$d/w1" RACE_CNT="$d/cnt" "$src" "$op" 1 2>&1 >/dev/null)"; rc=$?
+  check "$op of an entry that vanished: exits 1" test "$rc" -eq 1
+  check "$op of an entry that vanished: says it is no longer there" bash -c "[[ \$1 == *'is no longer'* ]]" _ "$err"
+  if [ "$op" = pop ]; then
+    check "pop of an entry that vanished: says the changes were already applied" bash -c "[[ \$1 == *'already applied'* ]]" _ "$err"
+  fi
+done
+
+# The last entry is removed but the emptied ref cannot be deleted.
+d="$tmp/faillast"; fixture "$d"
+echo mine >"$d/w1/f"; ws "$d/w1" push -m mine >/dev/null
+err="$(cd "$d/w1" && PATH="$stub:$PATH" RACE_ON=faillast "$src" pop 2>&1 >/dev/null)"; rc=$?
+check "pop whose emptied ref cannot be deleted: exits non-zero" test "$rc" -ne 0
+check "pop whose emptied ref cannot be deleted: says so" bash -c "[[ \$1 == *'could not be deleted'* && \$1 == *'update-ref -d'* && \$1 == *'already applied'* ]]" _ "$err"
 
 # --- failures of the steps after the entry has been staged -------------------
 d="$tmp/failstore"; fixture "$d"
@@ -364,6 +400,22 @@ echo mine >>"$d/w1/f"
 err="$(cd "$d/w1" && PATH="$stub:$PATH" RACE_ON=vanish "$src" push -m mine 2>&1 >/dev/null)"; rc=$?
 check "push whose entry vanished from the shared stash exits 1, not 0" test "$rc" -eq 1
 check "push whose entry vanished stores nothing" bash -c "! git -C '$d/w1' show-ref --exists refs/worktree/stash 2>/dev/null"
+
+# -u with only untracked files: the entry vanishing must not read as "nothing to save".
+d="$tmp/vanish-u"; fixture "$d"
+echo new >"$d/w1/u"
+(cd "$d/w1" && PATH="$stub:$PATH" RACE_ON=vanish "$src" push -u -m mine) >/dev/null 2>&1; rc=$?
+check "push -u of untracked files only whose entry vanished exits 1, not 0" test "$rc" -eq 1
+
+# A change only inside a submodule is not saved by git stash push.
+d="$tmp/submodule"; fixture "$d"
+git init -q -b main "$d/sub"; echo s >"$d/sub/s"; git -C "$d/sub" add s; git -C "$d/sub" commit -q -m init
+git -C "$d/w1" -c protocol.file.allow=always submodule add -q "$d/sub" sub >/dev/null 2>&1
+git -C "$d/w1" commit -q -m addsub
+echo more >>"$d/w1/sub/s"
+out="$(ws "$d/w1" push 2>&1)"; rc=$?
+check "push with only a submodule-internal change exits 0" test "$rc" -eq 0
+check "push with only a submodule-internal change says nothing was saved" bash -c "[[ \$1 == *'No local changes to save'* ]]" _ "$out"
 
 # --- a push into this worktree between the count and the ref delete ----------
 d="$tmp/lastdrop"; fixture "$d"
