@@ -220,9 +220,10 @@ do_push() {
   # Whether there is anything to save, so that "no entry carries the tag" can be
   # told apart from "nothing was saved".
   local dirty rc tag found idx sha subject top
-  # Changes inside a submodule are not saved by `git stash push`, so they do not
-  # count as something to save.
-  dirty="$(git status --porcelain --ignore-submodules=dirty --untracked-files="$status_u")" || exit
+  # Submodule changes (dirty contents, or a gitlink pointing at another commit,
+  # staged or not) are not saved by `git stash push`, so they do not count as
+  # something to save.
+  dirty="$(git status --porcelain --ignore-submodules=all --untracked-files="$status_u")" || exit
 
   tag="[git-wt-stash:$$.$(date +%s%N).$RANDOM]"
   git stash push -q "${untracked[@]}" -m "$msg $tag" || {

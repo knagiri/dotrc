@@ -174,7 +174,8 @@ case "\${RACE_ON:-}:\$1:\${2:-}" in
   push:stash:push) "$real_git" "\$@" || exit; intrude; exit 0 ;;
   store:update-ref:--create-reflog) intrude ;;
   translate:stash:drop) "$real_git" "\$@" || exit; echo "stash@{0} (0000000000000000000000000000000000000000) gelöscht"; exit 0 ;;
-  vanish:stash:push) "$real_git" "\$@" || exit; "$real_git" stash drop -q; exit 0 ;;
+  gonetop:update-ref:--create-reflog) "$real_git" "\$@" || exit; "$real_git" update-ref -d refs/stash; exit 0 ;;
+  vanish:stash:push)"$real_git" "\$@" || exit; "$real_git" stash drop -q; exit 0 ;;
   faillast:update-ref:-d) echo "stub: update-ref -d failed" >&2; exit 1 ;;
   failstore:update-ref:--create-reflog) echo "stub: update-ref failed" >&2; exit 1 ;;
   faildrop:stash:drop) echo "stub: stash drop failed" >&2; exit 1 ;;
@@ -416,6 +417,25 @@ echo more >>"$d/w1/sub/s"
 out="$(ws "$d/w1" push 2>&1)"; rc=$?
 check "push with only a submodule-internal change exits 0" test "$rc" -eq 0
 check "push with only a submodule-internal change says nothing was saved" bash -c "[[ \$1 == *'No local changes to save'* ]]" _ "$out"
+
+# (a) the gitlink points at a new commit (unstaged), (b) the same, staged.
+git -C "$d/w1/sub" checkout -q -- s
+echo newer >>"$d/w1/sub/s"; git -C "$d/w1/sub" commit -q -a -m newer
+out="$(ws "$d/w1" push 2>&1)"; rc=$?
+check "push with only a moved submodule commit exits 0" test "$rc" -eq 0
+check "push with only a moved submodule commit says nothing was saved" bash -c "[[ \$1 == *'No local changes to save'* ]]" _ "$out"
+git -C "$d/w1" add sub
+out="$(ws "$d/w1" push 2>&1)"; rc=$?
+check "push with only a staged moved submodule commit exits 0" test "$rc" -eq 0
+check "push with only a staged moved submodule commit says nothing was saved" bash -c "[[ \$1 == *'No local changes to save'* ]]" _ "$out"
+
+# refs/stash is gone right after our entry is stored in this worktree.
+d="$tmp/gonetop"; fixture "$d"
+echo mine >>"$d/w1/f"
+err="$(cd "$d/w1" && PATH="$stub:$PATH" RACE_ON=gonetop "$src" push -m mine 2>&1 >/dev/null)"; rc=$?
+check "push whose refs/stash is gone exits 1" test "$rc" -eq 1
+check "push whose refs/stash is gone says so and names the tag" bash -c "[[ \$1 == *'could not be read or is gone'* && \$1 == *'[git-wt-stash:'* ]]" _ "$err"
+check "push whose refs/stash is gone saved the entry in w1" test "$(ws "$d/w1" list)" = 'refs/worktree/stash@{0}: On b1: mine'
 
 # --- a push into this worktree between the count and the ref delete ----------
 d="$tmp/lastdrop"; fixture "$d"
