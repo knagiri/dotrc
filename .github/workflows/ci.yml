@@ -54,7 +54,6 @@ jobs:
             bin/claude-hook-git-guard \
             bin/claude-schedule \
             bin/claude-session \
-            bin/claude-statusline \
             bin/codex-review \
             bin/codex-review-tally \
             bin/db-query \
@@ -96,7 +95,6 @@ jobs:
             test/claude-schedule.test.sh \
             test/claude-session.test.sh \
             test/claude-spinoff.test.sh \
-            test/claude-statusline.test.sh \
             test/claude-stop-bg.test.sh \
             test/claude-token-analyze.test.sh \
             test/claude-worktree.test.sh \
