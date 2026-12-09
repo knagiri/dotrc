@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# pre-commit: refuse a commit Claude Code makes straight onto the integration
-# branch of a main working tree.
+# pre-commit: refuse a commit an AI coding agent makes straight onto the
+# integration branch of a main working tree.
 #
-# Runs only when CLAUDECODE is non-empty (Claude Code sets it in the shells it
-# starts); a commit from a shell where it is empty passes. That includes a
-# human's, but a commit typed from a shell that inherited CLAUDECODE (e.g. a
-# `!` command inside Claude Code) is refused too. Otherwise the commit is refused
-# (stderr message, exit 1) when all of these hold, and passes when any fails:
+# Runs only when CLAUDECODE or ANTIGRAVITY_AGENT is non-empty (Claude Code and
+# Antigravity CLI set these in the shells they start); a commit from a shell
+# where both are empty passes. That includes a human's, but a commit typed from
+# a shell that inherited either marker is refused too. Otherwise the commit is
+# refused (stderr message, exit 1) when all of these hold, and passes when any
+# fails:
 #   a. the repo the commit runs in is a main working tree: --git-common-dir
 #      equals --git-dir, and <toplevel>/.git is a directory (a submodule's
 #      .git is a file even though the two dirs match)
@@ -29,7 +30,7 @@
 # failure while judging (rev-parse cannot answer) lets the commit pass.
 set -u
 
-[ -n "${CLAUDECODE:-}" ] || exit 0
+[ -n "${CLAUDECODE:-}" ] || [ -n "${ANTIGRAVITY_AGENT:-}" ] || exit 0 # agent-env@dotrc
 
 common="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || exit 0
 gitdir="$(git rev-parse --path-format=absolute --git-dir 2>/dev/null)" || exit 0

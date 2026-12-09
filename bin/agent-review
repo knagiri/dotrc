@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# agent-review [--agent claude|agy] <PR#> -- launch an independent reviewer
+# agent for a pull request. (Legacy alias: `claude-review` symlink.)
+#
+# Opens a NEW tmux window (a new pane) in the CURRENT session, anchored to the
+# current directory, running a fresh headless agent (`claude -p` or `agy -p`)
+# that runs the /pr-review-loop skill against the given PR and, once it
+# converges, the /pr-automerge skill.
+#
+# For `agy`, `env -u TMUX_PANE AGENT_QUEUE_IGNORE=1` isolates the ephemeral
+# print-mode run so its hooks neither pollute the queue DB nor overwrite the
+# launching pane's tracking state.
+#
+# stdout is tee'd to a per-run log file under
+# ${XDG_STATE_HOME:-$HOME/.local/state}/agent-review/<repo>/.
+#
+# Run from inside the tmux session of the worktree holding the PR branch.
+#
+# Usage: agent-review [--agent claude|agy] <PR-number>
+
+script_dir="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+# shellcheck source=bin/lib/agent-role.sh
+. "$script_dir/lib/agent-role.sh"
+
+prog="$(basename "$0")"
+usage() { echo "usage: $prog [--agent claude|agy] <PR-number>" >&2; exit "${1:-1}"; }
+
+explicit_agent=""
+pr=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) usage 0 ;;
+    --agent)
+      shift; [ $# -gt 0 ] || usage 1
+      if ! agent_is_valid "$1"; then
+        echo "$prog: --agent must be claude or agy (got: $1)" >&2
+        exit 1
+      fi
+      explicit_agent="$1"; shift ;;
+    -*) echo "$prog: unknown flag: $1" >&2; usage 1 ;;
+    *)
+      if [ -z "$pr" ]; then pr="$1"; shift
+      else usage 1; fi ;;
+  esac
+done
+[ -n "$pr" ] || usage 1
+if [[ ! "$pr" =~ ^[0-9]+$ ]]; then
+  echo "$prog: PR number must be numeric (got: $pr)" >&2
+  exit 1
+fi
+if [ -z "${TMUX:-}" ]; then
+  echo "$prog: must be run inside a tmux session" >&2
+  exit 1
+fi
+
+target_agent="$(agent_resolve_role REVIEW "$explicit_agent")" || exit 1
+
+# Derive a durable log path so the review record survives the pane closing.
+# Repo name from origin (network-free); branch is sanitized for use in a filename.
+repo="$(basename -s .git "$(git remote get-url origin 2>/dev/null)" 2>/dev/null)"
+[ -n "$repo" ] || repo="$(basename "$(git rev-parse --show-toplevel)")"
+branch="$(git rev-parse --abbrev-ref HEAD 2>/dev/null)"
+[ -n "$branch" ] && [ "$branch" != "HEAD" ] || branch="$(git rev-parse --short HEAD)"
+branch="${branch//[^A-Za-z0-9._-]/-}"
+logdir="${XDG_STATE_HOME:-$HOME/.local/state}/agent-review/${repo}"
+mkdir -p "$logdir"
+logfile="${logdir}/pr${pr}_${branch}_$(date +%Y%m%d-%H%M%S).log"
+
+review_prompt="PR ${pr}: /pr-review-loop ${pr} を実行し、収束したら /pr-automerge ${pr} を実行する"
+
+# tee the headless agent's stdout to the log file; the pane still closes when
+# the pipe finishes (no remain-on-exit). Pass prompt and logfile as positional
+# args ($1/$2) so quotes or spaces in paths cannot break the shell command.
+if [ "$target_agent" = agy ]; then
+  tmux new-window -c "$PWD" -n "review-pr${pr}" \
+    bash -c 'env -u TMUX_PANE AGENT_QUEUE_IGNORE=1 agy --mode accept-edits -p "$1" | tee -- "$2"' \
+    bash "$review_prompt" "$logfile"
+else
+  tmux new-window -c "$PWD" -n "review-pr${pr}" \
+    bash -c 'claude -p --permission-mode acceptEdits "$1" | tee -- "$2"' \
+    bash "$review_prompt" "$logfile"
+fi

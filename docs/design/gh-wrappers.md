@@ -8,9 +8,10 @@
 |---|---|
 | `gh-pr-comments` / `gh-pr-checks` / `gh-pr-create` / `gh-pr-edit-body` | `dot/claude/rules/gh-commands.md` §1 |
 | `gh-await-reviews` / `gh-list-threads` / `gh-resolve-thread` / `gh-reply-thread` | `dot/claude/skills/pr-review-loop/SKILL.md`「使うラッパー」 |
-| `gh-automerge <PR>` | `dot/claude/skills/pr-automerge/SKILL.md`「`gh-automerge` の契約」 |
+| `gh-automerge <PR> [<SHA>]` | `dot/claude/skills/pr-automerge/SKILL.md`「`gh-automerge` の契約」 |
 | `gh-automerge --disable <PR>` | `dot/claude/skills/implement-and-review/SKILL.md` 手順 4 |
-| `gh-issue-file` / `gh-issue-mark-delegated` / `gh-issue-group` | `dot/claude/rules/issue-workflow.md` |
+| `gh-request-approval <PR> <SHA>` / `gh-request-approval --enabled` | `bin/gh-request-approval` のヘッダ（下の「`gh-request-approval`」） |
+| `gh-issue-file` / `gh-issue-mark-delegated` / `gh-issue-group` / `gh-issue-read` | `dot/claude/rules/issue-workflow.md` |
 
 allowlist にどう載せるかは `dot/claude/rules/claude-settings.md`「gh コマンドの allow 方針」。
 
@@ -24,7 +25,7 @@ allowlist にどう載せるかは `dot/claude/rules/claude-settings.md`「gh �
 
 ## grant を最小化するためにラッパーを置く
 
-自律的な review→merge ループ（`pr-review-loop` / `pr-automerge`）の判定役・修正役は、信頼できない
+自律的な review→merge ループ（`pr-review-loop` / `pr-automerge`）のレビュー役・修正役は、信頼できない
 PR コメントを読んで自律実行する。raw な `gh pr merge *` / `gh api graphql *` / `gh pr edit *` を
 allow すると、prompt injection 1 つで任意の mutation・protection バイパス・PR の書き換えに届く。
 そこで操作を 1 種類に固定したラッパーだけを allow する。
@@ -50,6 +51,14 @@ allow すると、prompt injection 1 つで任意の mutation・protection バ�
   持つときだけ、操作ごとに固定した `gh issue create` / `edit` / `close` / `reopen` を撃つ（attach は
   既に親を持つ観測を拒否する）。起票者は見ない（issue repo は private で collaborator を招かない
   前提。`docs/design/agent-issue-workflow.md`）
+- **issue repo の読み取りは `gh-issue-read` に限る。** issue repo に届くと仮定できるのは
+  `MISE_ENV=gh` の個人 PAT だけで、hosts.yml の token は届かないことがある（素の gh が使う）ので（`docs/design/agent-issue-workflow.md`）、読み取りにもその token が要る。
+  ただし `MISE_ENV=gh mise exec -- gh *` のような形で allow すると、書き込み権限を持つ token で任意の
+  gh を撃てる。ラッパーはサブコマンドを `issue view` / `issue list` に、repo を `-R <issue repo>` に
+  固定し、token の射程を issue repo の読み取りに限る。flag は素通しするが、repo を差し替えうるもの
+  （`-R` / `--repo`。gh は後に書かれた `-R` を使う）と `--web` は拒否する。repo を呼び出し側に
+  書かせないので、`-R` を付け忘れて cwd の public repo の同番号 issue をエラー無しに読む事故は
+  `gh-issue-read` を使う限り起きない
 
 ラッパーは **repo 単位**で、特定 PR に固定されない（`gh-automerge <別PR>` も allowlist 上は通る）。
 `--auto` は branch protection / required checks を尊重するので、未通過の PR を強制 merge はできない。
@@ -70,8 +79,9 @@ fallback は効かず、merge ステップは完了しない。
 grant 変更を含む PR を auto-merge させない規約の正典は `pr-automerge` skill にある。しかし
 その規約を守る場面は `pr-automerge` を呼ばない場面なので、正典の本文が読まれる経路が無い。
 読み落としたまま呼ばれても止まるよう、allowlist で許可された唯一の merge 経路である
-`gh-automerge` が merge の前に PR の差分を見て、grant 変更があれば merge を撃たずに exit 5 で返す。判定条件はラッパーの
-ヘッダが正典である。
+`gh-automerge` が merge の前に PR の差分を見て、grant 変更があれば merge を撃たずに exit 5 で返す。判定は
+`gh-request-approval` と共有する `bin/lib/grant-gate.sh` が行い、判定条件はそのヘッダ、どの差分を渡すか
+（base の tip・head の固定）はラッパーのヘッダが正典である。
 
 判定は取りこぼしを許さず過検出を許す側に倒す。過検出のコストは人間の approve を 1 回挟む
 ことだけだが、取りこぼすと広い grant が人目を通らず main へ入る。settings ファイルはファイル
@@ -114,11 +124,34 @@ auto 経路では保証ではなく打てる最善の手当てであり、auto-m
 
 実例: dotrc/docs/incidents/convention-in-skill-not-invoked.md
 
+## `gh-automerge` の head 指定と branch rules の確認
+
+`<SHA>` を渡すと、読んだ head がそれと違えば何も撃たず exit 6 で返す。判定する head と固定する
+head が呼び出し側の見た SHA そのものになる。
+
+auto-merge を張る前に、base branch に効いている rules（`rules/branches/<base>`）が review を要求して
+いるかを見る。読めない場合と「review 不要」の場合は区別できず、review を要求しない repo で auto-merge を
+張ると CI が通った時点で誰も見ないまま merge されるため、読めない・形が想定と違う・1 ページに収まった
+と言えない場合も含めて fail closed で exit 7 にする。判定条件（最も厳しい pull_request rule の採用、
+承認数と push 時の stale 解除の閾値）と終了コードの契約は `bin/gh-automerge` のヘッダが正典である。
+
 `--disable` 形は、既存 PR へ修正を積む間に前周回の auto-merge が発火するのを止めるためにある
 （`implement-and-review` 手順 4）。
 
 実例: dotrc/docs/incidents/automerge-clean-status-unreachable.md
 実例: dotrc/docs/incidents/automerge-fired-during-followup-review.md
+
+## `gh-request-approval`
+
+設定を置いた repo で、PR のゲートを確かめてから repo 側の approve 用ワークフローを起動して approve を
+依頼するだけのラッパーである。approve を待たず、merge にも auto-merge の有効化にも触れない。ゲートには
+保護パスと、`gh-automerge` と共有する `bin/lib/grant-gate.sh` による中身の grant 検出を含む。ゲートを
+飛ばす option は持たない。ワークフローを直接 dispatch すればこのラッパーは素通りされるので、関所の実体は
+repo 側のワークフローであり、このラッパーは依頼前の事前チェックにあたる。
+
+ゲート・設定（`~/.config/dotrc/bot-approve/<OWNER>/<NAME>/workflow`。人が置き、agent もラッパーも
+書かない）・起動の引数・終了コード・前提とする repo 側の設定は `bin/gh-request-approval` のヘッダが
+正典である。
 
 ## fine-grained PAT では check runs を読めない
 

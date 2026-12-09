@@ -1,7 +1,7 @@
 ---
 name: design-from-observations
 description: 観測 issue のグループ（label `group` の親 issue）を受け取り、ぶら下がる観測を横断的に読んで構造的な改善策を設計・実装するときに使う。「design-from-observations で group #N を処理して」のように group 番号だけを渡されたときに使う。
-allowed-tools: Read, Glob, Grep, Bash(gh-issue-file --repo), Bash(gh issue view *), Bash(gh pr list *), Bash(gh repo view *), Bash(gh-pr-comments *)
+allowed-tools: Read, Glob, Grep, Bash(gh-issue-read view *), Bash(gh pr list *), Bash(gh repo view *), Bash(gh-pr-comments *)
 ---
 
 # design-from-observations
@@ -22,15 +22,9 @@ group 番号だけ。それ以外の文脈は無い。作業する worktree と 
 ## 手順
 
 1. **観測を集める**
-   - issue repo を `gh-issue-file --repo` で引く（issue は private な issue repo にあり、dotrc には無い）
-   - `gh issue view -R <repo> <N> --json url,title,body,labels,subIssues` でグループを読む
-     （sub-issue は `.subIssues.nodes[]`）
-   - sub-issue ごとに `gh issue view -R <repo> <M> --json url,title,body,createdAt,state` を読む
-   - 読んだ issue ごとに、`url` が `https://github.com/<repo>/issues/` で始まることを、大文字小文字を
-     区別せずに確かめる（GitHub の owner と repo 名は大小を区別せず、設定値と綴りの大小が違っても同じ repo を指す）。外れたら
-     その内容を設計に使わず、止まって報告する。`-R` を落とすと cwd の dotrc（public で誰でも issue を
-     書ける）の同番号 issue をエラー無しに読むが、allowed-tools の `Bash(gh issue view *)` はその形も
-     通すので、ここで検出する
+   - `gh-issue-read view <N> --json title,body,labels,subIssues` でグループを読む（issue は private な
+     issue repo にあり、dotrc には無い。`gh-issue-read` は常にそこを読む）。sub-issue は `.subIssues.nodes[]`
+   - sub-issue ごとに `gh-issue-read view <M> --json title,body,createdAt,state` を読む
 2. **前回の却下理由を読む**: `gh pr list --label auto/structural --state closed --json number,mergedAt,url,headRefName`
    のうち `headRefName` が `group-<N>-` で始まり、merge されずに close された PR があれば、
    `gh-pr-comments <PR>` で close の理由を読む。同じ方針を繰り返さない。dotrc の owner を

@@ -1,0 +1,31 @@
+# Collect account-level Claude Code and Antigravity CLI (agy) quota snapshots
+# into quota-history.jsonl via 0-token CLI calls. Paired with
+# agent-quota-collect.timer.
+#
+# Account-level quota is shared across hosts: in a multi-host environment,
+# enable this timer on ONE designated host only.
+#
+# `deploy.sh` symlinks dot/systemd-user/* into ~/.config/systemd/user, so this
+# file is not templated at deploy time and the repo path below is written out in
+# full. Move the checkout and this unit needs editing.
+#
+# PATH is set explicitly because a systemd user unit inherits none of the
+# shell's: ~/.bashrc returns early for non-interactive shells, so the
+# dotrc bin directory and tools (`claude`, `agy`, `jq`) must be listed here.
+#
+# KillMode is left at its default (control-group): `claude -p "/usage"` does not
+# start a `claude daemon run` process (same assumption as issue-crawl.service),
+# so oneshot exit does not tear down any background daemon.
+#
+# Requires `loginctl enable-linger <user>` to run while logged out.
+
+[Unit]
+Description=Collect Claude and agy quota utilization snapshot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/ghq/github.com/knagiri/dotrc/bin:%h/.local/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/ghq/github.com/knagiri/dotrc/bin/agent-quota collect
+TimeoutStartSec=2min

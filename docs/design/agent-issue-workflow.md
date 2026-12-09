@@ -13,8 +13,8 @@ branch 名だけである。issue repo の名前も public にしないので tr
 wrapper と crawler が source する。未設定（形が不正・設定ファイルが読めない場合を含む）なら
 wrapper も crawler も gh を呼ばずに exit 3 で止まる。設定された repo が private であることは、
 どの wrapper も crawler も issue を読み書きする前に `gh repo view --json isPrivate` で確かめ、
-public だった場合も確かめられなかった場合も exit 5 で止まる（fail closed）。agent が repo 名を要るときは `gh-issue-file --repo` で引き、`gh issue view -R <repo>` のように渡す。
-skill や prompt に直書きしない。
+public だった場合も確かめられなかった場合も exit 5 で止まる（fail closed）。agent が issue repo を読むときは `gh-issue-read` を使い、repo 名を扱わない。repo 名そのものが要るときは
+`gh-issue-file --repo` で引き、skill や prompt に直書きしない。
 
 分けた理由は `docs/incidents/issues-filed-to-public-repo.md` にある。観測は業務 repo の session からも
 起票されるので、public な repo に置くと勤務先由来の具体名が人の目を通らず公開されうる。
@@ -135,12 +135,12 @@ crawler が見ないので、人が close する。close の成立条件の限�
   書けるテキスト」）
 - **書き込みはラッパー経由。** `gh issue edit *` / `gh api *` は allow しない。crawler の書き込みは、
   操作に合う label（`observation` / `group` / `kind/task` + `status/delegated`）を持つことを確かめる
-  `bin/gh-issue-group` に限る。token は `MISE_ENV=gh` 経由（`bin/lib/gh-mise.sh`）。読み取りは素の
-  `gh issue view -R <repo>` / `gh issue list -R <repo>` で足り（hosts.yml の token が issue repo を読めることが前提。
-  setup 参照）、読み取りラッパーは無い。crawler は振り分けの `claude -p` を起こす前に、その session と
-  同じ token（`MISE_ENV=gh` 無し）で issue repo を 1 件読み、読めなければ振り分けだけを飛ばして
-  exit 2 にする。crawler 自身は PAT で読めるので、これが無いと振り分けだけが黙って進まない。
-  振り分けの session が使える書き込みは `create` / `attach` / `detach` / `set-body` / `close` だけ
+  `bin/gh-issue-group` に限る。読み取りも `bin/gh-issue-read`（`view` / `list` だけで、repo は issue repo に
+  固定）を通す。token は読み書きとも `MISE_ENV=gh` 経由（`bin/lib/gh-mise.sh`）で、hosts.yml の token は
+  issue repo に届かなくてよい。fine-grained PAT は resource owner を 1 つ（ユーザーか 1 つの org）しか
+  持てないので、hosts.yml の token を org 用にしていると個人所有の issue repo を読めないため
+  （`docs/incidents/issue-read-token-cannot-reach-issue-repo.md`）。振り分けの session も、PATH 上の `gh-issue-read` が
+  同じ dotrc checkout の mise 設定（`MISE_ENV=gh`）で読む。振り分けの session が使える書き込みは `create` / `attach` / `detach` / `set-body` / `close` だけ
   で、`close-task`・`reopen`・`mark` は crawler の手順であり session には許さない
 - **merge は人。** 全 PR が人の merge なので、grant 変更を含む PR の規約（`pr-automerge` skill）も
   自然に満たす
@@ -153,7 +153,7 @@ crawler が見ないので、人が close する。close の成立条件の限�
 - **勤務先由来の具体名が public に出る経路は、委譲先の PR だけ。** 観測を読んだ委譲先が内容を
   PR 本文・title・commit message・差分・branch 名へ写すと、public に載る。`task-<N>-<slug>` の
   slug は issue の title から作られやすい。issue repo の名前と issue の URL も public に出さない。
-  守りは 3 つある。dotrc の `CLAUDE.md` の規約、`pr-review-loop` の判定役が PR 本文・title・
+  守りは 3 つある。dotrc の `CLAUDE.md` の規約、`pr-review-loop` のレビュー役が PR 本文・title・
   branch 名・commit message・差分に具体名・issue 番号・issue repo の名前・issue の URL が無いかを
   見ること、人の merge。issue 側は private なので、観測の title と本文は具体名を含んでよいが、
   機構で書く習慣は残す
@@ -206,11 +206,6 @@ form を正典にすると本文骨格をラッパーへ再実装することに
   グループは `group/delegated` のまま残り、crawler は外さない。in-flight の枠を占め続けるので、
   人が `gh-issue-group mark <N> clear` で外す
 - dotrc 以外の repo を対象にした task は crawler が close しない。人が close する
-- `design-from-observations` の `-R` 漏れは、手順で読んだ issue の `url` を検査して検出する。allowlist では
-  縛っていない。振り分けの `claude -p` は読み取りを `gh issue view -R <issue repo> *` と
-  `gh issue list -R <issue repo> *` に絞り、`GH_REPO` も渡すが、末尾の `*` は 2 つ目の `-R` も通し、
-  gh は後に書かれた `-R` を使うので、別の repo を読めてしまう。pattern では塞げない。読めるだけで書けない
-  ので影響は小さい
 - crawler の `gh issue list` と `gh pr list`（automatic PR 一覧・merged PR 一覧 `--state merged`）は
   `--limit 1000`、振り分けの `claude -p` と `--list-groups` は `--limit 200` までしか読まない。
   超えた分は読まれない
@@ -218,7 +213,11 @@ form を正典にすると本文骨格をラッパーへ再実装することに
   PR を複数に分けた task は最初の merge で閉じるので、最後の PR より前の PR は branch 名を
   `task-<N>-` で始めない。reopen して `status/delegated` に戻した task は、過去の merged PR が
   残っているので次の pass で即 close される。再着手では `status/delegated` に戻さず、人が close する
-- 委譲先が観測の内容を PR へ写す経路は、規約・判定役の観点・人の merge で守るだけで、機械的な
+- 素の `gh issue view` / `gh issue list` は他 repo の閲覧用に allow が残っており、`--allowedTools` は
+  事前承認を足すだけで制限しない。手順から外れて素の gh で読むと、`-R` を付け忘れた場合に cwd の
+  public な dotrc の同番号 issue を読みうる（読むだけで書けない）。振り分けの `claude -p` は
+  `GH_REPO` を issue repo に向けて、この読み取りが public repo に落ちないようにしている
+- 委譲先が観測の内容を PR へ写す経路は、規約・レビュー役の観点・人の merge で守るだけで、機械的な
   歯止めが無い
 
 ## setup（人間が 1 回実行する）
@@ -232,14 +231,16 @@ echo 'ISSUE_REPO=<issue repo>' >>~/.config/dotrc/config
 repo="$(gh-issue-file --repo)"   # 以下のコマンドはこの変数を使う
 ```
 
-token は 2 種類とも issue repo に届いている必要がある。読み取りは hosts.yml の token、書き込みは
-`MISE_ENV=gh` の token で、fine-grained PAT なら repository access に issue repo を加える（書き込みには
-Issues: Read and write）。届いているかは次で確かめる。
+wrapper 経由の読み書きに要るのは、issue repo に届く `MISE_ENV=gh` の token だけである。
+fine-grained PAT なら repository access に issue repo を加え、Issues: Read and write を与える。
+hosts.yml の token は issue repo に届かなくてよい。届いているかは次で確かめる。
 
 ```bash
-gh issue list -R "$repo" --limit 1
-MISE_ENV=gh mise exec -- gh issue list -R "$repo" --limit 1
+gh-issue-read list --limit 1
 ```
+
+以下の `gh label create` も issue repo へ書き込むので、issue repo に届く token で実行する（hosts.yml の
+token が届かなければ `MISE_ENV=gh mise exec --` を前置する。mise の env 設定は repo の mise 設定から読まれるので、dotrc の checkout 内で実行する）。
 
 label はラッパーに作らせない。作成権限までラッパーに持たせると grant の射程が広がるためで、
 label が無い状態の `gh issue create` はそのまま失敗する。

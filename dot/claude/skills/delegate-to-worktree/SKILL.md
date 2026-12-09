@@ -47,7 +47,7 @@ allowed-tools: Bash(claude-worktree *), Bash(claude-stop-bg *), Bash(git worktre
   作らない、外部へ送信しない。該当が無ければ節ごと省略してよい。単発の委譲でも書く。
   委譲先とその subagent は fresh context なので、委譲元の会話にしか無い制約は知り得ず、
   破壊的な制約は書き漏れがそのまま事故になる。書いた節は `implement-and-review` が実装役・
-  判定役・修正役・専門レビュー agent へ転記する（同 skill 手順 2・手順 4）。制約として転記
+  レビュー役・修正役・専門レビュー agent へ転記する（同 skill 手順 2・手順 4）。制約として転記
   されるので、破壊的・不可逆・外向きの操作に限り、他の用途（並列委譲の担当領域等）を混ぜない。
   節名は `禁止事項` で固定する。強度を名前に埋め込むと、後から非目標（やらないこと）を書く節を
   足したときに意味が被るため。
@@ -70,6 +70,14 @@ allowed-tools: Bash(claude-worktree *), Bash(claude-stop-bg *), Bash(git worktre
     留める（規約の出所を 1 つに保ち、片方だけ更新されて食い違うのを避けるため）。
   - **担当外の気づきは直さず完了報告に列挙させる。** 他の委譲が並行していると分かって
     いれば、委譲先は自分で直さず報告へ回せる。委譲元が拾って然るべき担当へ渡す。
+- **ユーザーと合意した上位の方針があれば、プロンプトの `## 判断の基準` 節に書く。** 例:「方針は
+  一般則 1 本にし、状況ごとの例外を避ける」。書くのは、委譲先が自分で決めてよい範囲と、その根拠に
+  なる方針。該当が無ければ節ごと省略してよい。委譲先は会話履歴を持たないので、上位方針を渡さないと
+  HOW に無い論点を決める材料が無く、既存の方針から導ける論点まで人間の判断待ちとして返してくる。
+  ADR のように論点のほぼ全部が設計判断の doc では特に多い。
+  この節は `implement-and-review` が実装役へ転記し、レビュー役へは `pr-review-loop` の `<SCOPE>` 経由で
+  届ける（`implement-and-review` 手順 2・手順 4）。破壊的操作の制約ではないので `## 禁止事項` には混ぜない。
+  実例: dotrc/docs/incidents/delegate-escalates-derivable-decisions.md
 - **add-only 例外**: 「worktree だけ作って」など、明示的に初期タスクを伴わない要求の
   ときに限り `--` 無しで呼ぶ。判断に迷ったら session 起動を選ぶ。
 - 起動後は fire-and-forget。起動成否の二重検証はしない（重複 session・dir 既存・name 検証は
@@ -98,7 +106,7 @@ allowed-tools: Bash(claude-worktree *), Bash(claude-stop-bg *), Bash(git worktre
    `status/triage` の issue は HOW が未確定でありうるので委譲しない（上の「WHAT と HOW が固まって
    いるか確認」を label で表現したもの）。`triage → ready` の遷移は人間が行う。
 
-   - `gh issue view -R <repo> <N> --json title,body`（`<repo>` は `gh-issue-file --repo`）の body をそのまま手順 2 の `## やること（WHAT）` /
+   - `gh-issue-read view <N> --json title,body` の body をそのまま手順 2 の `## やること（WHAT）` /
      `## 設計（HOW）` として畳む。issue template の `## やること（WHAT）` / `## 設計（HOW）` は手順 2 の雛形と
      一致させてあるので加工は要らない。issue template に `## 禁止事項` は無いので、該当する
      破壊的操作があれば委譲元が書き足す。
@@ -121,6 +129,11 @@ allowed-tools: Bash(claude-worktree *), Bash(claude-stop-bg *), Bash(git worktre
 2. **自己完結プロンプトを組む**。起動先 claude は会話履歴を持たない。追加質問なしに
    着手できるよう、目的・背景・制約・関連ファイル・期待成果物に加え、**確定した設計（HOW）**を
    畳み込む。先頭に `implement-and-review` の明示起動命令を置く。
+
+   HOW に事実（対象外にする理由・外部の状態・手順の帰結・データの意味等）を書くなら、確かめた
+   ものだけを断定で書き、確かめていないものには「未確認」と添える。委譲先が成果物に断定で書く事実は
+   `dot/claude/rules/evidence-over-guesswork.md` §6 に従って確かめるが、確度が明示されていれば
+   どこから確かめるかの見当が付く。
 
    自己完結は**ファイルシステム的にも**要る。委譲プロンプトが参照するファイルは、原則すべて
    新 worktree の中に在る状態にしてから起動し、worktree 外の絶対パスを読ませない。
@@ -151,6 +164,9 @@ allowed-tools: Bash(claude-worktree *), Bash(claude-stop-bg *), Bash(git worktre
    ## 設計（HOW）
    <確定した設計。非自明なら --seed した spec / 実装計画を相対パスで指し、
     「これに厳密に従う」と明示する。軽いタスクならここに畳む>
+
+   ## 判断の基準
+   <ユーザーと合意した上位の方針と、委譲先が自分で決めてよい範囲。該当が無ければ節ごと省略（不変条件参照）>
 
    ## 禁止事項
    <スコープ外の破壊的・不可逆・外向きの操作。該当が無ければ節ごと省略（不変条件参照）>
@@ -189,6 +205,22 @@ allowed-tools: Bash(claude-worktree *), Bash(claude-stop-bg *), Bash(git worktre
      まま claude-queue の一覧に残る。閉じ忘れた委譲先は、最後のターンが完了報告の SendMessage なので
      委譲元が done になるまで休眠もしない。閉じるのは委譲元の `claude-stop-bg` か、委譲元の done による
      cascade だけ。
+   - **報告に判断待ちが含まれていたら、ユーザーに伝える前に仕分ける**（完了・中断・不足のどれで
+     届いても同じ）。各項目について、判断の基準（委譲時の `## 判断の基準` と会話で合意した方針）と
+     doc・repo の既存の記述から答えが一意に導けるかを見る。線引きは `pr-review-loop` の
+     `reviewer-prompt.md`「担当領域（`<SCOPE>`）の線引き」と同じにする。
+     - 導けるものは、委譲元の推奨する答えと根拠を添えて再委譲の候補にまとめ、ユーザーには一覧で
+       確認だけを求める
+     - ユーザーに選択を求めるのは、妥当な答えが複数あってトレードオフが変わるものだけにする。選択肢は番号
+       だけにせず、中身とトレードオフを書く
+     - follow-up の候補（差分外の事実誤り等）は、切り出すか（`delegate-to-worktree` /
+       `spin-off-session`）を推奨とともに添える
+
+     委譲先の判定は人間不在で行われるので、導けるはずの論点が判断待ちとして混ざって届くことがある。
+     全件をそのまま出すと、ユーザーは即決できる論点にも 1 件ずつ答えることになる。ユーザーが新しい
+     上位方針を示したら、次の再委譲の `## 判断の基準` 節に足す（同じ型の論点が再び判断待ちで
+     返ってくるのを防ぐため）。
+     実例: dotrc/docs/incidents/delegate-escalates-derivable-decisions.md
    - **PR が人の review・merge 待ち**: 閉じたあと、自分の session に
      `claude-queue follow --pr <owner/repo#N> --note "<何を待つか>"` を付ける。PR に新しい review / comment が
      付くか merge / close されると、claude-queue の PR 監視がこの session を resume
@@ -202,7 +234,7 @@ allowed-tools: Bash(claude-worktree *), Bash(claude-stop-bg *), Bash(git worktre
      元の目的から乖離するため。`claude-worktree` は既存の worktree dir を再利用し、拒否するのは
      その worktree で background session が動いているときだけなので、前の委譲先を閉じてあれば
      同じ worktree・branch のまま起動できる。新しい委譲先が指摘のどこまでを直すかの線引きは
-     `pr-review-loop` skill の「判定 subagent prompt」の担当領域の段落に従う。有効化済みの
+     `pr-review-loop` skill の `reviewer-prompt.md`「担当領域（`<SCOPE>`）の線引き」に従う。有効化済みの
      auto-merge は委譲先が着手直後に止める（`implement-and-review` 手順 4）。
      実例: dotrc/docs/incidents/delegate-session-reuse-drifts.md
    - **不足（質問）**: 答えられるなら SendMessage で返信する。判断がユーザーに属する質問は、

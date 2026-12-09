@@ -1,0 +1,63 @@
+package status
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/knagiri/dotrc/src/agent-queue/internal/db"
+)
+
+// order drives the left-to-right layout of the status string. It is also what
+// is counted at all: the queue view's gone rows (open, but no process running)
+// are left out, since the status line is about what is running.
+var order = []string{"awaiting_approval", "idle_done", "working"}
+
+var emoji = map[string]string{
+	"awaiting_approval": "⏳",
+	"idle_done":         "✅",
+	"working":           "⚙️",
+}
+
+var ascii = map[string]string{
+	"awaiting_approval": "[!]",
+	"idle_done":         "[.]",
+	"working":           "[*]",
+}
+
+// Format builds the status-right string for tmux.
+func Format(counts map[string]int, asciiMode bool) string {
+	icons := emoji
+	if asciiMode {
+		icons = ascii
+	}
+	var parts []string
+	for _, s := range order {
+		n := counts[s]
+		if n == 0 {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%s%d", icons[s], n))
+	}
+	return strings.Join(parts, " ")
+}
+
+// Run is the CLI entrypoint for `claude-queue status`.
+// Never returns a non-zero exit: on error prints empty string.
+func Run() {
+	path := db.DefaultPath()
+	conn, err := db.Open(path)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+
+	counts, err := db.Counts(conn)
+	if err != nil {
+		return
+	}
+	fmt.Print(Format(counts, asciiEnv()))
+}
+
+func asciiEnv() bool {
+	return db.ASCIIEnabled()
+}

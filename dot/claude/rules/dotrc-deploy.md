@@ -2,7 +2,7 @@
 paths:
   - "**/dot/**"
   - "**/bin/deploy.sh"
-  - "**/src/claude-queue/**"
+  - "**/src/agent-queue/**"
 ---
 
 ## dotrc の展開経路（`bin/deploy.sh`）と新規エントリの落とし穴
@@ -10,7 +10,7 @@ paths:
 このリポジトリ（dotrc）の `dot/` 配下は、`bin/deploy.sh` が張る symlink 経由でホームから
 参照される。**symlink はエントリ単位で張られるため、新しいトップレベルエントリを足しても
 `deploy.sh` を再実行するまでホーム側からは不可視のまま**になる。この rule は dotrc の
-`dot/` ツリー、`bin/deploy.sh`、`src/claude-queue` を触る作業でだけロードする（他リポジトリ
+`dot/` ツリー、`bin/deploy.sh`、`src/agent-queue` を触る作業でだけロードする（他リポジトリ
 では効かない話なので `paths` でスコープする）。
 
 ### 1. 実物を読んでから書く
@@ -25,12 +25,12 @@ paths:
 
 | 対象 | 挙動 | 結果 |
 |---|---|---|
-| `MergeLinkMap` に載るもの（現状 `claude` / `systemd-user`） | ディレクトリ丸ごとではなく、**配下の各エントリを個別に** link。展開先は `:` 区切りで複数持てる | `dot/claude/<entry>` → `~/.claude/<entry>`。`dot/systemd-user/<entry>` → `~/.config/systemd/user/<entry>` |
+| `MergeLinkMap` に載るもの（現状 `claude` / `gemini-config` / `agy-cli` / `systemd-user`） | ディレクトリ丸ごとではなく、**配下の各エントリを個別に** link。展開先は `:` 区切りで複数持てる | `dot/claude/<entry>` → `~/.claude/<entry>`、`dot/gemini-config/<entry>` → `~/.gemini/config/<entry>`、`dot/agy-cli/<entry>` → `~/.gemini/antigravity-cli/<entry>`、`dot/systemd-user/<entry>` → `~/.config/systemd/user/<entry>` |
+| `dot/agent` | 共通指示 `AGENTS.md` を両 agent 側へ link（`~/.agent` は作らない） | `dot/agent/AGENTS.md` → `~/.claude/AGENTS.md` および `~/.gemini/config/AGENTS.md` |
 | `CustomLocationMap` に載るもの（現状 `git` / `nvim`） | ディレクトリ丸ごとを指定先へ link | `dot/git` → `~/.config/git` |
 | それ以外 | ディレクトリ／ファイル丸ごとを link | `dot/<name>` → `~/.<name>` |
 
-`claude` が merge 方式なのは、`~/.claude` に Claude Code 自身が作る実体（`projects/`,
-`sessions/`, `.credentials.json` 等）が同居しており、丸ごと差し替えられないため。
+`claude` と `agy-cli` / `gemini-config` が merge 方式なのは、各ディレクトリにツール自身が作る実体（`projects/`, `sessions/`, `brain/`, `conversations/` 等）が同居しており、丸ごと差し替えられないため。また `dot/claude/rules/` の共通 rule は `bin/lib/agy-rules-sync.sh` で frontmatter を変換して `~/.gemini/config/rules/` へ書き出し、`dot/claude/skills/` の共通 skill は `~/.gemini/config/skills/` へ個別に link する（どちらも `bin/deploy.sh` の再実行で反映される）。
 
 ### 3. 帰結 — 何が自動反映され、何が反映されないか
 
@@ -75,7 +75,7 @@ merge して終わりにすると、repo 上は正しいのにホーム側は未
 （checkout パスの変更等で）別の checkout を指していても「入っている」と判定して追記を
 skip する。その場合 `deploy.sh` は stderr に一言出す（`already in ...; skipped (it may
 point at another checkout)`）ので、黙って乖離することは無い。Go が入っている環境では
-claude-queue の `make install` は再実行のたびに走る。
+agent-queue の `make install` は再実行のたびに走る。
 
 ガードが入る前に再実行した環境には、DOTRC ブロックが重複したまま残っていることがある。
 ガードは既存の重複を掃除しないので（ホームのファイルを書き換える話なのでスクリプトには
@@ -83,16 +83,17 @@ claude-queue の `make install` は再実行のたびに走る。
 
 ### 5. symlink では届かないもの — ビルド成果物は再ビルドが要る
 
-`bin/claude-queue` は symlink ではなく `make -C src/claude-queue install` が `bin/` へ吐く
-バイナリで、`.gitignore` に入っている（実体は checkout ごとのローカルビルド）。したがって
-`src/claude-queue` を変更した PR を merge / pull しても、**バイナリは更新されない**。symlink
+`bin/agent-queue` は symlink ではなく `make -C src/agent-queue install` が `bin/` へ吐く
+バイナリで、`.gitignore` に入っている（実体は checkout ごとのローカルビルド。`bin/claude-queue` は
+同じ `make build` が張る `agent-queue` への相対互換 symlink で、同じく `.gitignore` 対象）。したがって
+`src/agent-queue` を変更した PR を merge / pull しても、**バイナリは更新されない**。symlink
 経由で反映される skill / rule（`dot/` 配下、§2〜§3）とも、`bin/deploy.sh` が `~/.bashrc` へ
 PATH を追加するだけで symlink は張らない `bin/` のスクリプトとも、反映経路がそもそも違う
 （`bin/deploy.sh` 冒頭を参照）。
 
-`src/claude-queue` を触ったら、merge 後に再ビルドする。通常は `githooks/post-merge` が行う。
+`src/agent-queue` を触ったら、merge 後に再ビルドする。通常は `githooks/post-merge` が行う。
 `bin/deploy.sh` がこれを repo 共通の hooks dir（全 worktree で共有。`git rev-parse --git-path hooks`）へ
-symlink し、merge（`pull.rebase=false` の pull を含む）で `src/claude-queue` に差分が入れば、その
+symlink し、merge（`pull.rebase=false` の pull を含む）で `src/agent-queue` に差分が入れば、その
 checkout で `make build` が走る。再ビルドされない場合は下の手順で手動で再ビルドする。されないのは、
 rebase pull・衝突を解決して commit した merge・hook 未導入の checkout・`git merge --squash`
 （hook は走るが HEAD が動かないので差分無しとして何もしない）、
@@ -112,28 +113,28 @@ main の working tree）側で再ビルドするか、worktree の変更をそ�
 （`working-directory.md`）。merge 後に再ビルドが要る旨を委譲元・人間へ報告し、そこで止まる。
 
 ```
-make -C src/claude-queue install
-find src/claude-queue -name '*.go' -newer bin/claude-queue   # 出力が空ならバイナリがソースより新しい
+make -C src/agent-queue install
+find src/agent-queue -name '*.go' -newer bin/agent-queue   # 出力が空ならバイナリがソースより新しい
 ```
 
 ソースは直っているのにバイナリは古い、という乖離は「直したはずの挙動が直っていない」として
 現れる。修正内容そのものを疑う方向へ切り分けが向かうので、原因に辿り着くまでが遠い。
 
-### 6. claude-queue を実データで確かめるときは DB のコピーを指す
+### 6. agent-queue を実データで確かめるときは DB のコピーを指す
 
-claude-queue の DB を開くサブコマンドは（status や picker のような読むだけのものも含めて）
+agent-queue の DB を開くサブコマンドは（status や picker のような読むだけのものも含めて）
 どれも、開いた時点で `queue` view の作り直し（定義が変わっているとき）・未適用の移行・WAL への
 切り替えを行いうる（`internal/db/open.go` の `Open`）。`reset` は DB ファイルそのものを消すので、
 なおさら実 DB を指さない。したがって `--dry-run` や読むだけのつもりの
 コマンドでも、指した DB に書き込みうる。`--dry-run` が止めるのは休眠などの副作用であって、DB を
 開くことによる書き込みではない。
 
-実 DB（`~/.claude/session-queue.db`）の挙動を確かめたいときは、`.backup` で取ったコピーを
-`CLAUDE_QUEUE_DB` で指して実行する。
+実 DB（`${XDG_STATE_HOME:-~/.local/state}/agent-queue/session-queue.db`、既存環境は `~/.claude/session-queue.db`）の挙動を確かめたいときは、`.backup` で取ったコピーを
+`AGENT_QUEUE_DB`（または `CLAUDE_QUEUE_DB`）で指して実行する。
 
 ```
 sqlite3 -readonly ~/.claude/session-queue.db ".backup <コピー先>"
-CLAUDE_QUEUE_DB=<コピー先> claude-queue watch --dry-run
+AGENT_QUEUE_DB=<コピー先> agent-queue watch --dry-run
 ```
 
 ファイルの `cp` ではなく `.backup` を使うのは、WAL モードで hook が書き込み中の DB を一貫した

@@ -20,8 +20,8 @@ jobs:
         with:
           # Track the toolchain the module declares instead of pinning a second
           # version here that would drift from go.mod.
-          go-version-file: src/claude-queue/go.mod
-      - run: make -C src/claude-queue test vet fmt-check
+          go-version-file: src/agent-queue/go.mod
+      - run: make -C src/agent-queue test vet fmt-check
 
   bash:
     runs-on: ubuntu-latest
@@ -36,7 +36,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       # Files are listed one by one rather than globbed, for two reasons.
-      # `bin/claude-queue` is a build artifact (a gitignored Go binary), so
+      # `bin/agent-queue` is a build artifact (a gitignored Go binary), so
       # `bin/*` would hand shellcheck something it cannot parse. And three legacy
       # scripts -- bin/deploy.sh, bin/list-install.sh, bin/ghq-tmux-session --
       # still carry warnings; cleaning those up is separate work, so the gate
@@ -45,12 +45,14 @@ jobs:
       - name: shellcheck
         run: |
           shellcheck -S warning \
+            bin/agent-quota \
+            bin/agent-review \
+            bin/agent-spinoff \
+            bin/agent-stop-bg \
+            bin/agent-worktree \
             bin/claude-digest \
-            bin/claude-review \
+            bin/claude-schedule \
             bin/claude-session \
-            bin/claude-spinoff \
-            bin/claude-stop-bg \
-            bin/claude-worktree \
             bin/codex-review \
             bin/codex-review-tally \
             bin/db-query \
@@ -59,6 +61,7 @@ jobs:
             bin/gh-issue-file \
             bin/gh-issue-group \
             bin/gh-issue-mark-delegated \
+            bin/gh-issue-read \
             bin/issue-crawl \
             bin/gh-list-threads \
             bin/gh-pr-checks \
@@ -66,31 +69,46 @@ jobs:
             bin/gh-pr-create \
             bin/gh-pr-edit-body \
             bin/gh-reply-thread \
+            bin/gh-request-approval \
             bin/gh-resolve-thread \
             bin/git-reap-gone \
             bin/git-set-commit-sign \
             bin/git-wt-stash \
+            bin/lib/agent-env.sh \
+            bin/lib/agent-role.sh \
+            bin/lib/agy-rules-sync.sh \
             bin/lib/claude-queue-db.sh \
             bin/lib/dotrc-config.sh \
             bin/lib/gh-mise.sh \
+            bin/lib/gh-request-approval.sh \
+            bin/lib/grant-gate.sh \
             bin/lib/issue-repo.sh \
             githooks/post-merge \
             githooks/pre-commit \
+            test/agent-quota.test.sh \
+            test/agent-role.test.sh \
+            test/agy-rules-sync.test.sh \
             test/claude-digest.test.sh \
+            test/claude-queue-db.test.sh \
             test/claude-review.test.sh \
+            test/claude-schedule.test.sh \
             test/claude-session.test.sh \
             test/claude-spinoff.test.sh \
             test/claude-stop-bg.test.sh \
+            test/claude-token-analyze.test.sh \
             test/claude-worktree.test.sh \
             test/codex-review.test.sh \
             test/codex-review-tally.test.sh \
+            test/context-size-limits.test.sh \
             test/db-query.test.sh \
             test/deploy.test.sh \
             test/dotrc-config.test.sh \
             test/gh-automerge.test.sh \
             test/gh-issue-file.test.sh \
             test/gh-issue-group.test.sh \
+            test/gh-issue-read.test.sh \
             test/gh-mise.test.sh \
+            test/gh-request-approval.test.sh \
             test/gh-wrappers.test.sh \
             test/issue-crawl.test.sh \
             test/git-reap-gone.test.sh \

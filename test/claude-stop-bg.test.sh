@@ -281,6 +281,117 @@ if command -v sqlite3 >/dev/null 2>&1; then
   if [ "$rc" -eq 0 ] && [ ! -s "$stoplog" ] && [ ! -s "$donelog" ] && grep -qF 'nothing to do' <<<"$out"; then
     echo "ok: an id neither running nor in the ledger is a reported no-op"
   else echo "FAIL: unknown id rc=$rc out=$out"; fail=1; fi
+
+  # --- multi-agent: delegated agy sessions ------------------------------------
+  agydb="$tmp/agy.db"
+  agyapp="$tmp/agy-app"
+  mkdir -p "$agyapp/presence"
+  sqlite3 "$agydb" "
+    CREATE TABLE sessions (
+      session_id TEXT PRIMARY KEY,
+      agent TEXT NOT NULL DEFAULT 'claude',
+      config_dir TEXT,
+      kind TEXT,
+      transcript_path TEXT
+    );
+    CREATE TABLE session_links (
+      child_short TEXT PRIMARY KEY,
+      parent_session_id TEXT NOT NULL,
+      repo TEXT,
+      branch TEXT,
+      pr INTEGER,
+      created_at INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT INTO sessions VALUES ('aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001', 'agy', NULL, 'interactive', NULL);
+    INSERT INTO sessions VALUES ('bbbb2222-cccc-4ddd-8eee-ffffffff0002', 'agy', NULL, 'interactive', NULL);
+    INSERT INTO sessions VALUES ('cccc3333-dddd-4eee-8fff-aaaaaaaa0003', 'agy', NULL, 'interactive', NULL);
+    INSERT INTO sessions VALUES ('dddd4444-eeee-4fff-8000-bbbbbbbb0004', 'claude', NULL, 'background', NULL);
+    INSERT INTO sessions VALUES ('dddd4444-ffff-4000-8111-cccccccc0005', 'agy', NULL, 'interactive', NULL);
+    INSERT INTO session_links(child_short, parent_session_id) VALUES ('aaaa1111', 'parent-0001');
+    INSERT INTO session_links(child_short, parent_session_id) VALUES ('bbbb2222', 'parent-0001');
+  "
+  # 1. Running delegated agy session: marked done and terminated via SIGTERM,
+  #    even on a host without the `claude` CLI on PATH.
+  fakeproc="$tmp/fakeproc"
+  sleep 60 &
+  agy_live_pid=$!
+  mkdir -p "$fakeproc/$agy_live_pid/fd"
+  printf 'agy\n' >"$fakeproc/$agy_live_pid/comm"
+  ln -s "$agyapp/presence/aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001.lock" "$fakeproc/$agy_live_pid/fd/3"
+  agyonlybin="$tmp/agyonlybin"
+  mkdir -p "$agyonlybin"
+  for c in bash sqlite3 readlink dirname grep sleep; do ln -sf "$(command -v "$c")" "$agyonlybin/$c"; done
+  cp "$stubbin/claude-queue" "$agyonlybin/agent-queue"
+  chmod +x "$agyonlybin/agent-queue"
+  : >"$donelog"
+  out="$(PATH="$agyonlybin" AGENT_QUEUE_DB="$agydb" ANTIGRAVITY_APP_DATA_DIR="$agyapp" \
+    AGENT_STOP_BG_PROC_ROOT="$fakeproc" AGENT_STOP_BG_STOP_TIMEOUT=3 \
+    "$here/../bin/agent-stop-bg" aaaa1111 2>&1)"; rc=$?
+  wait "$agy_live_pid" 2>/dev/null || true
+  if [ "$rc" -eq 0 ] && [ "$(cat "$donelog")" = "aaaa1111" ] && ! kill -0 "$agy_live_pid" 2>/dev/null; then
+    echo "ok: delegated running agy session is marked done and stopped via SIGTERM without claude CLI"
+  else
+    kill -9 "$agy_live_pid" 2>/dev/null || true
+    echo "FAIL: running delegated agy rc=$rc out=$out donelog=$(cat "$donelog")"; fail=1
+  fi
+
+  # 2. Gone delegated agy session (no live process): marked done and exit 0.
+  : >"$donelog"
+  out="$(PATH="$agyonlybin" AGENT_QUEUE_DB="$agydb" ANTIGRAVITY_APP_DATA_DIR="$agyapp" \
+    AGENT_STOP_BG_PROC_ROOT="$fakeproc" \
+    "$here/../bin/agent-stop-bg" bbbb2222 2>&1)"; rc=$?
+  if [ "$rc" -eq 0 ] && [ "$(cat "$donelog")" = "bbbb2222" ] && grep -qF 'is not running; marked done' <<<"$out"; then
+    echo "ok: delegated gone agy session is marked done"
+  else echo "FAIL: gone delegated agy rc=$rc out=$out donelog=$(cat "$donelog")"; fail=1; fi
+
+  # 3. Non-delegated (human) interactive agy session: MUST be refused, leaving
+  #    both the live process and queue DB untouched.
+  sleep 60 &
+  agy_human_pid=$!
+  mkdir -p "$fakeproc/$agy_human_pid/fd"
+  printf 'agy\n' >"$fakeproc/$agy_human_pid/comm"
+  ln -s "$agyapp/presence/cccc3333-dddd-4eee-8fff-aaaaaaaa0003.lock" "$fakeproc/$agy_human_pid/fd/3"
+  : >"$donelog"
+  out="$(PATH="$agyonlybin" AGENT_QUEUE_DB="$agydb" ANTIGRAVITY_APP_DATA_DIR="$agyapp" \
+    AGENT_STOP_BG_PROC_ROOT="$fakeproc" \
+    "$here/../bin/agent-stop-bg" cccc3333 2>&1)"; rc=$?
+  still_alive=0
+  kill -0 "$agy_human_pid" 2>/dev/null && still_alive=1
+  kill -9 "$agy_human_pid" 2>/dev/null || true
+  wait "$agy_human_pid" 2>/dev/null || true
+  if [ "$rc" -ne 0 ] && [ ! -s "$donelog" ] && [ "$still_alive" -eq 1 ] \
+     && grep -qF 'refusing to stop a non-delegated agy session' <<<"$out"; then
+    echo "ok: non-delegated human agy session is refused without killing or marking done"
+  else echo "FAIL: non-delegated agy rc=$rc alive=$still_alive out=$out donelog=$(cat "$donelog")"; fail=1; fi
+
+  # 4. Prefix matching both claude and agy rows: refused as ambiguous.
+  : >"$donelog"
+  out="$(PATH="$agyonlybin" AGENT_QUEUE_DB="$agydb" "$here/../bin/agent-stop-bg" dddd4444 2>&1)"; rc=$?
+  if [ "$rc" -ne 0 ] && [ ! -s "$donelog" ] && grep -qF 'more than one agent' <<<"$out"; then
+    echo "ok: prefix matching both claude and agy is refused as ambiguous"
+  else echo "FAIL: ambiguous agent prefix rc=$rc out=$out"; fail=1; fi
+
+  # 5. Running delegated agy whose /proc fd target is symlink-resolved and has
+  #    Linux's ` (deleted)` suffix is still found and terminated.
+  agyapp_link="$tmp/agy-app-symlink"
+  ln -s "$agyapp" "$agyapp_link"
+  real_agyapp="$(readlink -f "$agyapp")"
+  sleep 60 &
+  agy_del_pid=$!
+  mkdir -p "$fakeproc/$agy_del_pid/fd"
+  printf 'agy\n' >"$fakeproc/$agy_del_pid/comm"
+  ln -s "${real_agyapp}/presence/aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001.lock (deleted)" "$fakeproc/$agy_del_pid/fd/3"
+  : >"$donelog"
+  out="$(PATH="$agyonlybin" AGENT_QUEUE_DB="$agydb" ANTIGRAVITY_APP_DATA_DIR="$agyapp_link" \
+    AGENT_STOP_BG_PROC_ROOT="$fakeproc" AGENT_STOP_BG_STOP_TIMEOUT=3 \
+    "$here/../bin/agent-stop-bg" aaaa1111 2>&1)"; rc=$?
+  wait "$agy_del_pid" 2>/dev/null || true
+  if [ "$rc" -eq 0 ] && [ "$(cat "$donelog")" = "aaaa1111" ] && ! kill -0 "$agy_del_pid" 2>/dev/null; then
+    echo "ok: delegated agy matched across symlinked app dir and ' (deleted)' fd suffix"
+  else
+    kill -9 "$agy_del_pid" 2>/dev/null || true
+    echo "FAIL: symlink/deleted agy match rc=$rc out=$out"; fail=1
+  fi
 else
   echo "skip: sqlite3 not available; ledger kind checks not exercised"
 fi

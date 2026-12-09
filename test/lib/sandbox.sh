@@ -13,15 +13,17 @@
 #     ~/.local/state/mise/tracked-configs/ symlinks; a `git -C <dir>` would
 #     still act on the repo GIT_DIR names, e.g. when the suite runs inside a
 #     git hook).
-#   - CLAUDE_QUEUE_DB points into the same dir. It is what
-#     src/claude-queue/internal/db/path.go reads before falling back to
-#     ~/.claude/session-queue.db, so a test that reaches a real claude-queue
-#     still cannot write the real ledger.
+#   - AGENT_QUEUE_DB is unset (so an inherited override cannot reach the real
+#     ledger) and CLAUDE_QUEUE_DB points into the same dir. It is what
+#     src/agent-queue/internal/db/path.go falls back to when AGENT_QUEUE_DB is
+#     unset, so a test that reaches a real agent-queue / claude-queue still
+#     cannot write the real ledger, while tests that override CLAUDE_QUEUE_DB
+#     keep working without needing to unset AGENT_QUEUE_DB.
 #   - PATH loses dotrc's bin/ -- both this checkout's and the main working
 #     tree's (the one deploy.sh puts on PATH; from a linked worktree the two
-#     differ) -- and any other directory holding a claude-queue. A test reaches
-#     a script under test by its path, and puts its own stub dir in front of
-#     PATH as before.
+#     differ) -- and any other directory holding an agent-queue or claude-queue.
+#     A test reaches a script under test by its path, and puts its own stub dir
+#     in front of PATH as before.
 #
 # Call sandbox_assert right after sourcing: it fails the test if any of the
 # above did not take. A test that sets its own EXIT trap calls sandbox_cleanup
@@ -39,7 +41,15 @@ export CLAUDE_QUEUE_DB="$sandbox_dir/session-queue.db"
 # Variables that override a HOME-derived location (or select a real mise
 # profile). sandbox_assert checks each stays unset.
 sandbox_unset_vars=(
+  AGENT_QUEUE_DB
   CLAUDE_CONFIG_DIR
+  ANTIGRAVITY_APP_DATA_DIR
+  ANTIGRAVITY_CONVERSATION_ID
+  CLAUDE_CODE_SESSION_ID
+  AGENT_DEFAULT
+  AGENT_ROLE_DELEGATE AGENT_ROLE_REVIEW AGENT_ROLE_SECOND_OPINION
+  AGENT_ROLE_CRAWL AGENT_ROLE_SPINOFF
+  AGENT_DELEGATOR_SESSION_ID AGENT_DELEGATE_REPO AGENT_DELEGATE_BRANCH
   XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME
   GIT_CONFIG_GLOBAL
   GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_PREFIX
@@ -65,7 +75,7 @@ sandbox_is_dropped() { # <PATH entry>
   for b in "${sandbox_bindirs[@]}"; do
     [ "$r" = "$b" ] && return 0
   done
-  [ -x "$e/claude-queue" ]
+  [ -x "$e/agent-queue" ] || [ -x "$e/claude-queue" ]
 }
 
 sandbox_path=""
@@ -95,6 +105,9 @@ sandbox_assert() {
       echo "FAIL: sandbox: $v is set (${!v})"; bad=1
     fi
   done
+  if cq="$(command -v agent-queue)"; then
+    echo "FAIL: sandbox: agent-queue resolves to $cq; want it absent until a test stubs it"; bad=1
+  fi
   if cq="$(command -v claude-queue)"; then
     echo "FAIL: sandbox: claude-queue resolves to $cq; want it absent until a test stubs it"; bad=1
   fi

@@ -519,7 +519,7 @@ done
 # and the fallback is said on stderr so a LIVE session is not silently
 # misreported as resumable.
 roster="$(claude agents --json 2>/dev/null)" && jq -e 'type == "array"' <<<"$roster" >/dev/null 2>&1 || {
-  echo 'claude-digest: could not read the session roster; reachability falls back to RESUMABLE/CWD_GONE' >&2
+  echo 'claude-digest: could not read the `claude agents` listing; reachability falls back to RESUMABLE/CWD_GONE' >&2
   roster="[]"
 }
 declare -A s_reach=() s_state=() s_cwd=()

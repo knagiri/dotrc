@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# gh-issue-read -- the read path for the issue repo (bin/lib/issue-repo.sh;
+# dot/claude/rules/issue-workflow.md).
+#
+# Runs `gh issue view` or `gh issue list` against the issue repo with the token
+# gh_mise loads (bin/lib/gh-mise.sh). Only these two subcommands exist, and the
+# target repo is always the issue repo: flags that could point gh elsewhere or
+# open a browser are refused, every other flag is passed to gh unchanged.
+#
+# Usage:
+#   gh-issue-read view <N> [gh issue view flags...]
+#       <N> must be an issue number (not a URL: a URL names its own repo).
+#   gh-issue-read list [gh issue list flags...]
+#
+# Refused flags: -R / --repo / --repo=<v> / -R<v>, -w / --web / --web=<v>, and
+# any short-flag cluster containing R or w (e.g. -cR<v>, -cw). The check looks
+# at every argument that starts with a single `-`, including the value of a
+# preceding flag: pass such a value in `--flag=<value>` form.
+# GH_REPO in the environment has no effect: the repo is given with -R.
+#
+# Exit: 0 done / 1 bad input (unknown subcommand, missing or non-numeric <N>,
+#       a refused flag; no gh call is made), or gh's own exit 1: a wrapper
+#       refusal is told apart by stderr starting with `gh-issue-read:` /
+#       3 the issue repo is not configured, is malformed, or its setting cannot
+#       be read (bin/lib/issue-repo.sh; no gh call) / 5 the issue repo is not
+#       private, or that could not be verified (nothing read beyond that one
+#       check) / anything else: gh's own exit code (bin/lib/gh-mise.sh).
+
+usage() {
+  sed -n '/^# Usage:/,/^# Refused flags:/p' "$0" | sed -e 's/^# \{0,1\}//' -e '/^Refused flags:/d' >&2
+  exit "${1:-1}"
+}
+die() { echo "gh-issue-read: $*" >&2; exit 1; }
+
+[ $# -ge 1 ] || usage 1
+cmd="$1"; shift
+case "$cmd" in
+  -h|--help) usage 0 ;;
+  view)
+    [ $# -ge 1 ] || usage 1
+    case "$1" in -h|--help) usage 0 ;; esac
+    [[ "$1" =~ ^[0-9]+$ ]] || die "issue number must be numeric (got: $1)" ;;
+  list) ;;
+  *) die "unknown subcommand: $cmd (view or list)" ;;
+esac
+
+for a in "$@"; do
+  case "$a" in
+    --repo|--repo=*|--web|--web=*) die "refused flag: $a (the repo is fixed; no browser)" ;;  # refuse-long@dotrc
+    --*) ;;
+    -*[Rw]*) die "refused flag: $a (the repo is fixed; no browser; pass a flag value as --flag=<value>)" ;;  # refuse-short@dotrc
+  esac
+done
+
+here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+# shellcheck source=bin/lib/gh-mise.sh
+. "$here/lib/gh-mise.sh"
+# shellcheck source=bin/lib/issue-repo.sh
+. "$here/lib/issue-repo.sh"
+# gh runs in this script's repo, for its token; the target is always -R.
+gh_mise_use "$(gh_mise_repo_root "$here")"
+issue_repo_require_private  # private-check@dotrc
+
+gh_mise issue "$cmd" -R "$ISSUE_REPO" "$@"
