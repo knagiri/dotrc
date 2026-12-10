@@ -10,6 +10,7 @@
 # (checkout, rebase, bisect, rebase --update-refs), J-L use a git shim to fail
 # the worktree listing and to race the deletion, M covers slashed branch names,
 # N the local-main fallback base, O a same-named local ref shadowing the base.
+# U-W cover the refs/worktree/stash (git-wt-stash) guard.
 #
 # $GIT_REAP_GONE_BIN overrides the script under test, which is how the
 # discrimination check is run (point it at an older or mutated script).
@@ -94,6 +95,11 @@ if [ "${1:-}" = worktree ] && [ "${2:-}" = list ] && [ -n "${SHIM_FAIL_LIST_FROM
   n=$(( $(cat "$SHIM_COUNT_FILE" 2>/dev/null || echo 0) + 1 ))
   echo "$n" >"$SHIM_COUNT_FILE"
   [ "$n" -lt "$SHIM_FAIL_LIST_FROM" ] || exit 1
+fi
+# SHIM_FAIL_STASH_CHECK: fail the refs/worktree/stash existence check (exit 128,
+# as for an unreadable ref store).
+if [ -n "${SHIM_FAIL_STASH_CHECK:-}" ]; then
+  case "$*" in *"show-ref --exists refs/worktree/stash"*) echo "fatal: shim failure" >&2; exit 128 ;; esac
 fi
 if [ "${1:-}" = worktree ] && [ "${2:-}" = remove ] && [ -n "${SHIM_HOOK:-}" ]; then
   eval "$SHIM_HOOK"
@@ -283,7 +289,9 @@ out="$(cd "$work" && "$src" 2>&1)"; rc=$?
 branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
 if [ "$rc" -eq 0 ] && [ "$branch_left" = yes ] \
    && grep -q 'worktree directory is missing' <<<"$out" \
-   && grep -q 'git worktree prune' <<<"$out"; then
+   && grep -q 'git worktree prune' <<<"$out" \
+   && grep -q 'refs/worktree/stash' <<<"$out" \
+   && grep -q 'git reflog show worktrees/<id>/refs/worktree/stash' <<<"$out"; then
   ok "H: a hand-removed worktree directory is skipped, not misread as clean"
 else
   bad "H: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
@@ -731,6 +739,60 @@ if [ "$rc" -eq 0 ] && [ "$branch_left" = yes ] \
   ok "O: a same-named local ref does not stand in for the remote base"
 else
   bad "O: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
+fi
+
+# --- U: worktree stash holds an entry -> skipped, entry kept ------------------
+# refs/worktree/stash (git-wt-stash) lives in the worktree's own git dir, so
+# `git worktree remove` would take it along. The worktree is otherwise
+# reapable (case A is the same setup without the entry).
+read -r bare work < <(new_case caseU)
+merged_gone "$work"
+git -C "$work" worktree add -q "$tmp/caseU/wt" feat
+git -C "$tmp/caseU/wt" update-ref --create-reflog -m kept refs/worktree/stash HEAD
+out="$(cd "$work" && "$src" 2>&1)"; rc=$?
+branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
+stash_left=$(git -C "$tmp/caseU/wt" rev-parse -q --verify refs/worktree/stash >/dev/null 2>&1 && echo yes || echo no)
+if [ "$rc" -eq 0 ] && [ "$branch_left" = yes ] && [ -d "$tmp/caseU/wt" ] && [ "$stash_left" = yes ] \
+   && grep -q 'worktree stash ref exists' <<<"$out" \
+   && grep -q 'git-wt-stash list' <<<"$out"; then
+  ok "U: a worktree with a worktree stash entry is skipped, entry intact"
+else
+  bad "U: rc=$rc branch_left=$branch_left stash_left=$stash_left worktree=$([ -d "$tmp/caseU/wt" ] && echo kept || echo gone)"
+  sed 's/^/  out| /' <<<"$out"
+fi
+
+# --- V: the stash check itself fails -> skipped, not treated as "no stash" ----
+read -r bare work < <(new_case caseV)
+merged_gone "$work"
+git -C "$work" worktree add -q "$tmp/caseV/wt" feat
+git -C "$work" fetch -q --prune
+out="$(cd "$work" && SHIM_FAIL_STASH_CHECK=1 PATH="$tmp/shim:$PATH" "$src" --no-fetch 2>&1)"; rc=$?
+branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
+if [ "$rc" -eq 0 ] && [ "$branch_left" = yes ] && [ -d "$tmp/caseV/wt" ] \
+   && grep -q 'could not check the worktree stash' <<<"$out"; then
+  ok "V: a failing stash check skips the worktree (fail closed)"
+else
+  bad "V: rc=$rc branch_left=$branch_left worktree=$([ -d "$tmp/caseV/wt" ] && echo kept || echo gone)"
+  sed 's/^/  out| /' <<<"$out"
+fi
+
+# --- W: only the main working tree has a worktree stash -> target is reaped --
+# refs/worktree/stash resolves per worktree, so the check must ask the target
+# (git -C "$wt"), not the worktree reap runs in. Asking the wrong one skips a
+# reapable worktree.
+read -r bare work < <(new_case caseW)
+merged_gone "$work"
+git -C "$work" worktree add -q "$tmp/caseW/wt" feat
+git -C "$work" update-ref --create-reflog -m main-entry refs/worktree/stash HEAD
+out="$(cd "$work" && "$src" feat 2>&1)"; rc=$?
+branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
+main_stash=$(git -C "$work" rev-parse -q --verify refs/worktree/stash >/dev/null 2>&1 && echo yes || echo no)
+if [ "$rc" -eq 0 ] && [ "$branch_left" = no ] && [ ! -d "$tmp/caseW/wt" ] && [ "$main_stash" = yes ] \
+   && grep -q 'reaped (1)' <<<"$out"; then
+  ok "W: a stash only in the main working tree does not block reaping the target"
+else
+  bad "W: rc=$rc branch_left=$branch_left main_stash=$main_stash worktree=$([ -d "$tmp/caseW/wt" ] && echo kept || echo gone)"
+  sed 's/^/  out| /' <<<"$out"
 fi
 
 exit "$fail"
