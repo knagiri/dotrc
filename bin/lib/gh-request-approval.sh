@@ -9,8 +9,9 @@
 # (see bin/gh-request-approval).
 #
 # Prerequisites: bin/lib/gh-mise.sh, bin/lib/grant-gate.sh and
-# bin/lib/approve-dotrc.sh are sourced; jq and git are on PATH; the caller has set gra_config_root (a plain shell variable,
-# not read from the environment): the directory holding <OWNER>/<NAME>/workflow.
+# bin/lib/approve-dotrc.sh are sourced; jq, git, realpath and readlink are on PATH; the
+# caller has set gra_config_root (a plain shell variable, not read from the
+# environment): the directory holding <OWNER>/<NAME>/workflow.
 # Defines gg_fetch_file for grant-gate.sh.
 #
 # Every failure prints its reason to stderr and exits with one of these codes:
@@ -25,8 +26,8 @@ gra_config_root=""
 gra_host=""
 # set by gra_main: the repo as `gh repo view` names it (OWNER/NAME).
 gra_nwo=""
-# set by gra_check_paths: the default branch's tip the range starts from, and
-# the number of files the compare lists for that range.
+# set by gra_list_paths: the default branch's tip (the range runs from its merge
+# base with <sha>), and the number of files the compare lists for that range.
 gra_base_sha=""
 gra_nfiles=""
 
