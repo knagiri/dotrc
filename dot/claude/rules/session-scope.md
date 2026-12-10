@@ -62,8 +62,9 @@ worktree で共有され、ある session の `pop` が別 worktree の entry �
 `git-wt-stash` は entry を worktree ごとの ref に置く。同じ worktree を共有する session（親と
 subagent 等）同士は区別しない。
 
-worktree を消す前に `git-wt-stash list` で残りを確認する（`git worktree remove` は entry を警告無しに
-消す）。仕組みと限界は `dotrc/docs/design/git-wt-stash.md`。
+worktree を消す前に `git-wt-stash list` で残りを確認する（`git worktree remove` と、作業 dir を
+手で消した後の `git worktree prune` は entry を警告無しに消す。`git-reap-gone` 以外の削除経路は
+entry を守らない）。仕組みと限界は `dotrc/docs/design/git-wt-stash.md`。
 
 実例: dotrc/docs/incidents/shared-stash-popped-by-subagent.md
 

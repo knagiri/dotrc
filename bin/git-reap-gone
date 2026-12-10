@@ -242,7 +242,7 @@ for branch in "${gone[@]}"; do
     # it explicitly: `git -C <gone dir> status` fails, and its empty output would
     # otherwise read as "clean" and lead to a misleading "remove refused".
     if [ ! -d "$wt" ]; then
-      reap_skip "$branch" "worktree directory is missing ($wt); run \`git worktree prune\` first"
+      reap_skip "$branch" "worktree directory is missing ($wt); \`git worktree prune\` would also delete its refs/worktree/stash, so first check \`git reflog show worktrees/<id>/refs/worktree/stash\` (<id> is the entry under \$(git rev-parse --git-common-dir)/worktrees/ whose gitdir file names $wt/.git), then prune"
       continue
     fi
     if [ -n "$(git -C "$wt" status --porcelain)" ]; then

@@ -44,17 +44,23 @@ working tree の変更の有無を push の前に `git status --porcelain` で�
 ref はあるが reflog が空の状態（期限切れの後など）に積むと、`update-ref --create-reflog` で古い
 commit は `list` に出なくなり、次の pop / drop が reflog を書き換えるとその記録も失われる。
 push はこの状態を検出したら何も積まず exit 1 で、commit を stderr に出す。`list` と、
-`entry_arg` を通る `show` / `pop` / `apply` / `drop` も同じ commit を stderr に出す。
+N を取る `show` / `pop` / `apply` / `drop` も同じ commit を stderr に出す。
+
+`git stash push` の後から entry を per-worktree ref へ写し終えるまでの間に INT / TERM を受けると、
+変更は共有スタックにだけ残る。push はその区間に trap を張り、印と「共有スタックに残っている」旨を
+stderr に出して 130 / 143 で終わる。
 
 ## pop / drop
 
 `pop` / `apply` / `show` は `refs/worktree/stash@{N}` を commit に一度解決し、その commit を
 `git stash apply` / `show` に渡す。`pop` と `drop` は削除の直前にもう一度解決して同じ commit
-であることを確かめ、ずれていれば（間に同じ worktree への push が入った）消さず exit 1 にする。
+であることを確かめ、ずれていれば（間に同じ worktree で別の push・pop・drop が入って index が
+動いた、または entry が消えた）消さず exit 1 にする。この場合は 1 つのメッセージで
+「何も消していない。list で現状を見る」と伝え、ずれと消失は区別しない。
 `pop` と `drop` のうち、変更を apply するのは `pop` だけで、`drop` は削除だけを行う。`pop` で
 apply が失敗したら entry は残し、apply が済んだ後の削除が失敗・拒否されたら、変更は apply 済みと
-伝える。再解決で entry が消えていた場合と、削除は済んで空になった ref の削除だけが失敗した場合は
-entry がもう無いので、再度 apply しないよう併せて伝える（後者は `git update-ref -d` の手順も出す）。
+伝える。削除は済んで空になった ref の削除だけが失敗した場合は entry がもう無いので、再度 apply
+しないよう併せて伝え、`git update-ref -d` の手順も出す。
 
 最後の 1 件を `git reflog delete --updateref --rewrite` で消しても reflog が空になるだけで ref は
 残る。そのため件数は reflog の行数で数え、0 になったら `git update-ref -d <ref> <消した commit>`
@@ -79,9 +85,16 @@ repo の config が黙って書き換わる副作用になるので採らない�
 
 ## worktree の後片付け
 
-`git worktree remove` は per-worktree ref を worktree の git dir ごと、警告無しに消す。
+`git worktree remove` は per-worktree ref を worktree の git dir ごと、警告無しに消す。作業 dir を
+手で消した worktree に対する `git worktree prune` も、登録を消すときに `.git/worktrees/<id>` ごと
+`refs/worktree/stash` を消す（一時 repo で、prune 前は
+`git show-ref --exists worktrees/<id>/refs/worktree/stash` が 0、prune 後は 2 になることを確かめた）。
 `bin/git-reap-gone` はそのため `refs/worktree/stash` が残る worktree を skip する
-（`docs/design/claude-tmux-worktree.md`「委譲 worktree の後片付け」の条件⑤）。
+（`docs/design/claude-tmux-worktree.md`「委譲 worktree の後片付け」の条件⑤）。作業 dir が無い
+worktree も skip するが、その skip 理由は prune の前に
+`git reflog show worktrees/<id>/refs/worktree/stash` で中身を確かめるよう案内する。`<id>` は
+`$(git rev-parse --git-common-dir)/worktrees/` 下で、`gitdir` ファイルが作業 dir の `.git` を指す
+ディレクトリ名である。
 
 ## 既知の限界
 
@@ -102,11 +115,14 @@ repo の config が黙って書き換わる副作用になるので採らない�
   コマンドで、その間に別 session が積む窓が残る。push では窓に入られると、相手の entry を drop
   しうる。pop / drop では index がずれた entry を消しうる。「drop しない」「消さない」は照合した
   時点の保証であり、窓は閉じない（直列化は範囲外）。stderr で回収できるのは照合で検出した不一致
-  に限り、窓の中で起きた取り違えは検出されず exit 0 で stderr も出ない。窓で失われたものは
-  `git fsck --unreachable` 等で探すしかない。
+  に限り、窓の中で起きた取り違えは検出されず exit 0 になる。push が出す `git stash drop` の行は
+  落とした commit を示すので、自分の entry でなければ手がかりになる。それ以外で窓で失われた
+  ものは `git fsck --unreachable` 等で探すしかない。
 - reflog の期限切れ対策は global git config に依る。`dot/git/config` が展開されていない環境
   （別マシン・CI・HOME の違う実行環境）では効かず、期限を過ぎた entry は `git gc` で黙って
   消える。`git reflog expire --expire=<time>` のように期限を明示すると config は上書きされる。
 - `git-reap-gone` の条件⑤は確認した時点の状態である。確認と `git worktree remove` の間に完了した
-  push は守らないので、後片付けと stash 操作は並行させない前提になる。手で worktree を消すとき
-  は先に `git-wt-stash list` で残りを確認する。
+  push は守らないので、後片付けと stash 操作は並行させない前提になる。
+- entry が守られるのは `git-reap-gone` を通る経路だけである。それ以外の削除経路（手作業の
+  `git worktree remove` / `prune`、ツールによる自動片付け等）は条件⑤を通らないので、消す前に
+  `git-wt-stash list` で残りを確認する。

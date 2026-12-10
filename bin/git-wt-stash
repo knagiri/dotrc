@@ -36,10 +36,12 @@
 # drop is not excluded; the failure messages name the tag and commit so the
 # entry can be recovered. What stderr tells is what the checks detected. A
 # window that is entered undetected (an entry of someone else dropped after the
-# check, or the wrong @{N} deleted by pop/drop after the re-resolve) is exit 0
-# with no stderr, and what was lost that way can only be searched for (e.g.
-# `git fsck --unreachable`). Translated git messages are not read: entries are
-# matched on the reflog's `%H %gs`, and success is git's exit status.
+# check, or the wrong @{N} deleted by pop/drop after the re-resolve) is exit 0.
+# push prints git's `stash drop` line (it names the dropped commit) on stderr,
+# so a drop of someone else's entry leaves its commit there; compare it with
+# the commit now at refs/worktree/stash. What is lost without that trace can only be searched for (`git fsck
+# --unreachable`). Translated git messages are not read: entries are matched on
+# the reflog's `%H %gs`, and success is git's exit status.
 #
 # pop/apply/show resolve refs/worktree/stash@{N} to a commit once and hand that
 # commit to `git stash apply` / `show`. pop and drop re-resolve @{N} just before
@@ -56,10 +58,14 @@
 # and can take each other's entries.
 #
 # Exit: 0 on success (including push with nothing to save, and list with no
-# entries); 2 on a usage error or a missing entry; 1 for a condition detected
-# here (an interleaved push, a shifted entry index, a step that failed after the
-# entry had moved, a ref state push will not overwrite); otherwise git's own
-# status (128 outside a repo).
+# entries); 2 on a usage error or a missing entry; 1 for a condition checked
+# here: in push an interleaved push, an entry not found or not readable in the
+# shared stack, a failed `update-ref` or `stash drop`, a ref state push will not
+# overwrite; in pop/drop a shifted or vanished entry, or an emptied ref that
+# could not be deleted. A signal during push exits 130 (INT) or 143 (TERM).
+# Every other git failure (`git stash push`, `git status`, reading a subject,
+# reading or counting a reflog, `reflog delete`, the apply of a pop) passes
+# git's own status through (128 outside a repo).
 #
 # Design and known limits: docs/design/git-wt-stash.md
 set -u
@@ -221,9 +227,9 @@ do_push() {
   # Whether there is anything to save, so that "no entry carries the tag" can be
   # told apart from "nothing was saved".
   local dirty rc tag found idx sha subject top
-  # Submodule changes (dirty contents, or a gitlink pointing at another commit,
-  # staged or not) are not saved by `git stash push`, so they do not count as
-  # something to save.
+  # `git stash push` saves nothing ("No local changes to save") when the only
+  # changes are in a submodule (dirty contents, or a gitlink pointing at another
+  # commit, staged or not), so those are left out of this decision.
   dirty="$(git status --porcelain --ignore-submodules=all --untracked-files="$status_u")" || exit
 
   tag="[git-wt-stash:$$.$(date +%s%N).$RANDOM]"
@@ -232,13 +238,17 @@ do_push() {
     echo "git-wt-stash: git stash push failed (tag $tag); check the working tree and the shared git stash." >&2
     exit "$rc"
   }
+  # From here until the entry has moved, an interrupt would leave the changes
+  # only in the shared stash, silently.
+  trap 'echo "git-wt-stash: interrupted; the changes may be only in the shared git stash, under the tag $tag (git stash list, then git stash apply <that entry>)." >&2; exit 130' INT
+  trap 'echo "git-wt-stash: terminated; the changes may be only in the shared git stash, under the tag $tag (git stash list, then git stash apply <that entry>)." >&2; exit 143' TERM
   if ! found="$(find_tagged "$tag")"; then
     echo "git-wt-stash: could not read the shared git stash to find the entry $tag. Any changes were moved out of the working tree into it; find the entry by that tag." >&2
     exit 1
   fi
   if [ -z "$found" ]; then
     if [ -n "$dirty" ]; then
-      echo "git-wt-stash: the working tree had changes but no entry in the shared git stash carries the tag $tag (another session may have dropped it). The working tree is clean; check the shared git stash." >&2
+      echo "git-wt-stash: the working tree had changes but no entry in the shared git stash carries the tag $tag (another session may have dropped it, so it is no longer in the shared git stash). The working tree is clean. To look for the entry among unreachable commits, run \`git fsck --unreachable --no-reflogs\` and match the tag against the message of each commit (\`git show -s --format=%s <commit>\`)." >&2
       exit 1
     fi
     echo "No local changes to save"
@@ -268,10 +278,13 @@ do_push() {
     echo "git-wt-stash: another push came in, so nothing was dropped from the shared git stash. Ours is saved in this worktree; a copy $tag (commit $sha) also remains in the shared git stash, where it may be gone if someone popped it; ask a human to remove the copy." >&2
     exit 1
   fi
-  if ! git stash drop -q 'stash@{0}'; then
+  # Not -q, and stdout goes to stderr: the line names the dropped commit, the
+  # only trace left if that is not ours (a push that came in after the check).
+  if ! git stash drop 'stash@{0}' >&2; then
     echo "git-wt-stash: saved in this worktree, but dropping it from the shared git stash failed; a copy $tag (commit $sha) may remain there; ask a human to remove it." >&2
     exit 1
   fi
+  trap - INT TERM
   echo "Saved to the worktree stash: ${subject% "$tag"}"
 }
 

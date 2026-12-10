@@ -218,7 +218,9 @@ out="$(cd "$work" && "$src" 2>&1)"; rc=$?
 branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
 if [ "$rc" -eq 0 ] && [ "$branch_left" = yes ] \
    && grep -q 'worktree directory is missing' <<<"$out" \
-   && grep -q 'git worktree prune' <<<"$out"; then
+   && grep -q 'git worktree prune' <<<"$out" \
+   && grep -q 'refs/worktree/stash' <<<"$out" \
+   && grep -q 'git reflog show worktrees/<id>/refs/worktree/stash' <<<"$out"; then
   ok "H: a hand-removed worktree directory is skipped, not misread as clean"
 else
   bad "H: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
@@ -264,6 +266,25 @@ if [ "$rc" -eq 0 ] && [ "$branch_left" = yes ] && [ -d "$tmp/caseJ/wt" ] \
   ok "J: a failing stash check skips the worktree"
 else
   bad "J: rc=$rc branch_left=$branch_left worktree=$([ -d "$tmp/caseJ/wt" ] && echo kept || echo gone)"
+  sed 's/^/  out| /' <<<"$out"
+fi
+
+# --- K: only the main working tree has a worktree stash -> target is reaped --
+# refs/worktree/stash resolves per worktree, so the check must ask the target
+# (git -C "$wt"), not the worktree reap runs in. Asking the wrong one skips a
+# reapable worktree.
+read -r bare work < <(new_case caseK)
+merged_gone "$work"
+git -C "$work" worktree add -q "$tmp/caseK/wt" feat
+git -C "$work" update-ref --create-reflog -m main-entry refs/worktree/stash HEAD
+out="$(cd "$work" && "$src" feat 2>&1)"; rc=$?
+branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
+main_stash=$(git -C "$work" rev-parse -q --verify refs/worktree/stash >/dev/null 2>&1 && echo yes || echo no)
+if [ "$rc" -eq 0 ] && [ "$branch_left" = no ] && [ ! -d "$tmp/caseK/wt" ] && [ "$main_stash" = yes ] \
+   && grep -q 'reaped (1)' <<<"$out"; then
+  ok "K: a stash only in the main working tree does not block reaping the target"
+else
+  bad "K: rc=$rc branch_left=$branch_left main_stash=$main_stash worktree=$([ -d "$tmp/caseK/wt" ] && echo kept || echo gone)"
   sed 's/^/  out| /' <<<"$out"
 fi
 

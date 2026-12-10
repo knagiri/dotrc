@@ -23,7 +23,9 @@
 #   failstore  `update-ref --create-reflog` fails;  faildrop  `stash drop` fails;
 #   failreflogdel  `reflog delete` fails (exit 5);
 #   failread   every reflog read of refs/worktree/stash fails;
-#   failread2  the second one does;  failstashread  reads of refs/stash fail.
+#   failread2  the second one does;  failstashread  reads of refs/stash fail;
+#   failexists the existence check of refs/worktree/stash fails (exit 1);
+#   sigterm    the wrapper receives SIGTERM during its `update-ref --create-reflog`.
 #
 # $GIT_WT_STASH_BIN overrides the script under test, which is how the
 # discrimination check is run (point it at a mutated copy).
@@ -182,6 +184,9 @@ case "\${RACE_ON:-}:\$1:\${2:-}" in
   faildrop:stash:drop) echo "stub: stash drop failed" >&2; exit 1 ;;
   failreflogdel:reflog:delete) echo "stub: reflog delete failed" >&2; exit 5 ;;
   failread:reflog:show) echo "stub: reflog read failed" >&2; exit 1 ;;
+  failexists:show-ref:--exists)
+    case "\$*" in *refs/worktree/stash*) echo "stub: show-ref failed" >&2; exit 1 ;; esac ;;
+  sigterm:update-ref:--create-reflog) kill -TERM "\$PPID" ;;
   failstashread:reflog:show)
     case "\$*" in *refs/stash*) echo "stub: reflog read failed" >&2; exit 1 ;; esac ;;
   failread2:reflog:show)
@@ -417,6 +422,49 @@ echo mine >>"$d/w1/f"
 err="$(cd "$d/w1" && PATH="$stub:$PATH" RACE_ON=vanish "$src" push -m mine 2>&1 >/dev/null)"; rc=$?
 check "push whose entry vanished from the shared stash exits 1, not 0" test "$rc" -eq 1
 check "push whose entry vanished stores nothing" bash -c "! git -C '$d/w1' show-ref --exists refs/worktree/stash 2>/dev/null"
+check "push whose entry vanished points to unreachable commits, not to the shared stash" bash -c "[[ \$1 == *'git fsck --unreachable'* && \$1 == *'no longer in the shared git stash'* ]]" _ "$err"
+
+# The drop line (it names the dropped commit) is kept on stderr, not discarded.
+d="$tmp/droplog"; fixture "$d"
+echo mine >>"$d/w1/f"
+err="$(cd "$d/w1" && "$src" push -m mine 2>&1 >/dev/null)"; rc=$?
+check "push prints the dropped commit on stderr" bash -c "[ $rc -eq 0 ] && [[ \$1 == *\"\$(git -C '$d/w1' rev-parse refs/worktree/stash)\"* ]]" _ "$err"
+
+# SIGTERM after the entry went to the shared stash: not silent, and non-zero.
+d="$tmp/sigterm"; fixture "$d"
+echo mine >>"$d/w1/f"
+err="$(cd "$d/w1" && PATH="$stub:$PATH" RACE_ON=sigterm "$src" push -m mine 2>&1 >/dev/null)"; rc=$?
+check "push killed by SIGTERM exits 143" test "$rc" -eq 143
+check "push killed by SIGTERM says the changes are in the shared stash and names the tag" bash -c "[[ \$1 == *'shared git stash'* && \$1 == *'[git-wt-stash:'* ]]" _ "$err"
+check "push killed by SIGTERM left the entry in the shared stash" test "$(n_shared "$d/r")" -eq 1
+
+# show-ref --exists failing with something other than 2 is not "no such ref".
+d="$tmp/existsfail"; fixture "$d"
+echo mine >"$d/w1/f"; ws "$d/w1" push -m mine >/dev/null
+(cd "$d/w1" && PATH="$stub:$PATH" RACE_ON=failexists "$src" list) >/dev/null 2>&1; rc=$?
+check "list fails when the ref check fails" test "$rc" -ne 0
+(cd "$d/w1" && PATH="$stub:$PATH" RACE_ON=failexists "$src" drop) >/dev/null 2>&1; rc=$?
+check "drop fails when the ref check fails" test "$rc" -ne 0
+check "drop that could not check the ref keeps the entry" test "$(n_entries "$d/w1")" -eq 1
+
+# detached HEAD, and a subdirectory of the worktree.
+d="$tmp/detached"; fixture "$d"
+git -C "$d/w1" checkout -q --detach
+echo det >>"$d/w1/f"
+ws "$d/w1" push -m det >/dev/null; rc=$?
+check "push on a detached HEAD exits 0 and cleans the tree" bash -c "[ $rc -eq 0 ] && [ -z \"\$(git -C '$d/w1' status --porcelain)\" ]"
+check "list on a detached HEAD shows the entry" bash -c "(cd '$d/w1' && '$src' list) | grep -q ': .*det\$'"
+ws "$d/w1" pop >/dev/null 2>&1
+check "pop on a detached HEAD restores the change" grep -qx det "$d/w1/f"
+check "pop on a detached HEAD empties the stash" test "$(n_entries "$d/w1")" -eq 0
+
+d="$tmp/subdir"; fixture "$d"
+mkdir -p "$d/w1/sub"; echo s >"$d/w1/sub/g"; git -C "$d/w1" add sub/g; git -C "$d/w1" commit -q -m g
+echo top >>"$d/w1/f"; echo inner >>"$d/w1/sub/g"
+ws "$d/w1/sub" push -m fromsub >/dev/null; rc=$?
+check "push from a subdirectory saves changes elsewhere in the worktree too" bash -c "[ $rc -eq 0 ] && [ -z \"\$(git -C '$d/w1' status --porcelain)\" ] && [ \$(git -C '$d/r' stash list | wc -l) -eq 0 ]"
+ws "$d/w1/sub" pop >/dev/null 2>&1
+check "pop from a subdirectory restores both files" bash -c "grep -qx top '$d/w1/f' && grep -qx inner '$d/w1/sub/g'"
 
 # -u with only untracked files: the entry vanishing must not read as "nothing to save".
 d="$tmp/vanish-u"; fixture "$d"
@@ -491,6 +539,13 @@ check "push onto a ref with no reflog entries exits 1" test "$rc" -eq 1
 check "push onto a ref with no reflog entries leaves the commit in place" test "$(git -C "$d/w1" rev-parse refs/worktree/stash)" = "$c"
 check "push onto a ref with no reflog entries leaves the changes in the working tree" grep -qx again "$d/w1/f"
 check "push onto a ref with no reflog entries names the commit" bash -c "[[ \$1 == *\"\$2\"* ]]" _ "$err" "$c"
+
+for op in show pop apply drop; do
+  err="$(ws "$d/w1" "$op" 2>&1 >/dev/null)"; rc=$?
+  check "$op on a ref with no reflog entries exits 2" test "$rc" -eq 2
+  check "$op on a ref with no reflog entries names the commit and how to take it back" bash -c "[[ \$1 == *\"\$2\"* && \$1 == *\"git stash apply \$2\"* ]]" _ "$err" "$c"
+done
+check "those left the orphan commit in place" test "$(git -C "$d/w1" rev-parse refs/worktree/stash)" = "$c"
 
 # --- untracked files without -u ---------------------------------------------
 d="$tmp/no-u"; fixture "$d"
