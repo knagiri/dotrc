@@ -347,8 +347,8 @@ merge 済みの委譲 worktree とブランチは、手作業の `git worktree r
   合図にする。`--no-fetch` で冒頭 fetch を抑制できる（呼び出し側／cron が fetch を制御する場合）。
 - **HEAD にもローカル統合先にも依存しない**。統合の判定は `origin/HEAD`（未設定なら `origin/main`）を
   基準にするので、その repo のどの worktree から・どのブランチを checkout した状態でも実行できる
-  （今いる worktree とそのブランチだけは消さない）。どちらも無い repo に限り、ローカルの `main` を
-  基準にする。`git branch -d` は「upstream があればそれ、無ければ
+  （今いる worktree とそのブランチだけは消さない）。どちらも無い repo で、ローカルの `main` があるときに限り
+  それを基準にする（使った基準は stderr に出し、ローカルへ落ちたときは警告する）。`git branch -d` は「upstream があればそれ、無ければ
   HEAD」でしか判定できず、`[gone]` ブランチは必ず HEAD 基準に落ちる。これを使うと HEAD を統合先に固定し、ローカル統合先を
   fast-forward させる必要が出て、linked worktree から実行できず、main checkout が dirty で ff できない
   ときは merge 済みブランチが全部 skip される。そこで削除は gate を通した後の
@@ -358,7 +358,7 @@ merge 済みの委譲 worktree とブランチは、手作業の `git worktree r
   checkout しているブランチの ref を裏で動かさないため）。
 - **reap してよい条件（全通過のみ削除）**: ①統合先に対し未統合コミットが無い、②他の worktree で
   checkout・rebase（head-name と `rebase-merge/update-refs`）・bisect 中でない（`git branch -d` の
-  保護のうちこの範囲を自前で持つ。worktree 一覧が読めなければ使用中として skip する。worktree を消した
+  保護のうちこの範囲を自前で持つ。worktree 一覧が読めない・worktree を admin dir に対応付けられない・状態ファイルが読めない場合は使用中として skip する。worktree を消した
   後、削除直前にも引き直す）、③紐づく worktree が今いる worktree でない、④その worktree が clean で
   ディレクトリが残っている。裸ブランチ（worktree 無し）は①②で判定する。統合先そのものは対象にしない。
 - **削除は安全形だけ**: `git worktree remove`（`--force` 無し）と、SHA 一致を条件にした

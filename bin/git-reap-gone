@@ -27,7 +27,9 @@ set -euo pipefail
 #     in any worktree other than its own (to-be-removed) one, and its own
 #     worktree must not be the worktree this script runs in. This covers
 #     checkout, rebase and bisect only -- not every case `git branch -d`
-#     refuses. If the worktree list cannot be read the branch is skipped.
+#     refuses. If the worktree list cannot be read, or a worktree cannot be
+#     mapped to its admin dir or its state files cannot be read, the branch is
+#     skipped.
 #   * if a worktree is checked out on the branch: its directory must exist and
 #     it must be clean (`git status --porcelain` empty). Then
 #     `git worktree remove` (NO --force).
@@ -85,6 +87,8 @@ while [ $# -gt 0 ]; do
 done
 
 # Report accumulators. Each entry is "<branch>\t<detail>".
+rl_errf="$(mktemp)"
+trap 'rm -f "$rl_errf"' EXIT
 declare -a reaped=()
 declare -a skipped=()
 declare -a warnings=()
@@ -107,13 +111,22 @@ fi
 # Held as a FULL ref name: a short "origin/main" would resolve to a local branch
 # or tag of that name first.
 base=""
-if b="$(git symbolic-ref -q refs/remotes/origin/HEAD 2>/dev/null)" \
-   && git rev-parse --verify --quiet "$b^{commit}" >/dev/null; then
-  base="$b"
-elif git rev-parse --verify --quiet "refs/remotes/origin/main^{commit}" >/dev/null; then
-  base="refs/remotes/origin/main"
-elif git rev-parse --verify --quiet "refs/heads/main^{commit}" >/dev/null; then
-  base="refs/heads/main"
+head_dangling=""
+if b="$(git symbolic-ref -q refs/remotes/origin/HEAD 2>/dev/null)"; then
+  if git rev-parse --verify --quiet "$b^{commit}" >/dev/null; then
+    base="$b"
+  else
+    head_dangling="$b"
+  fi
+fi
+if [ -z "$base" ]; then
+  if git rev-parse --verify --quiet "refs/remotes/origin/main^{commit}" >/dev/null; then
+    base="refs/remotes/origin/main"
+    [ -z "$head_dangling" ] || warn "origin/HEAD points at $head_dangling, which does not resolve; using origin/main as the base"
+  elif git rev-parse --verify --quiet "refs/heads/main^{commit}" >/dev/null; then
+    base="refs/heads/main"
+    warn "no origin base resolves; using the LOCAL main as the base (branches merged only locally pass the gate)"
+  fi
 fi
 
 # The LOCAL counterpart of the base. Strip the literal ref prefix rather than
@@ -124,6 +137,10 @@ case "$base" in
   refs/remotes/origin/*) base_local="${base#refs/remotes/origin/}"; base_short="origin/$base_local" ;;
   refs/heads/*)          base_local="${base#refs/heads/}"; base_short="$base_local" ;;
 esac
+
+if [ -n "$base" ]; then
+  echo "git-reap-gone: base: ${base_short}" >&2
+fi
 
 # The worktree this script is invoked from -- never remove it.
 self_wt="$(git rev-parse --show-toplevel 2>/dev/null || true)"
@@ -148,18 +165,20 @@ fi
 # or $common itself for the main worktree), found via the admin dir's `gitdir`
 # file. That keeps them readable when the worktree directory is gone, and needs
 # no `git -C <worktree>`.
-# Returns 1 when the worktree list or an admin dir cannot be read: the caller
-# must then treat the branch as in use (an empty map would read as "unused").
+# Returns 1 when the worktree list, a worktree's admin dir or one of its state
+# files cannot be read, leaving the reason in $scan_err: the caller must then
+# treat the branch as in use (an empty map would read as "unused").
 # Re-run before every deletion: worktrees can come and go while we sweep.
 common="$(git rev-parse --path-format=absolute --git-common-dir)"
 declare -A wt_of=()
 declare -A users_of=()
+scan_err=""
 add_user() { users_of["$1"]+="$2"$'\n'; }
 scan_worktrees() {
-  wt_of=(); users_of=()
+  wt_of=(); users_of=(); scan_err=""
   local out line cur="" idx=0 g p admin f ref
   local -A admin_of=()
-  out="$(git worktree list --porcelain)" || return 1
+  out="$(git worktree list --porcelain)" || { scan_err="cannot list worktrees"; return 1; }
   for g in "$common"/worktrees/*/gitdir; do
     [ -f "$g" ] || continue
     IFS= read -r p <"$g" || [ -n "$p" ] || continue
@@ -181,17 +200,24 @@ scan_worktrees() {
         # git lists the main worktree first; it has no worktrees/<id>/ entry.
         if [ "$idx" = 0 ]; then admin="$common"; else admin="${admin_of[$(realpath -m -- "$cur")]:-}"; fi
         idx=$((idx + 1))
-        [ -n "$admin" ] || return 1
+        [ -n "$admin" ] || { scan_err="cannot map worktree $cur to its admin dir"; return 1; }
         for f in rebase-merge/head-name rebase-apply/head-name BISECT_START; do
-          [ -f "$admin/$f" ] || continue
-          ref=""; IFS= read -r ref <"$admin/$f" || [ -n "$ref" ] || continue
+          [ -e "$admin/$f" ] || continue
+          # Existing but unreadable (EACCES/EIO) must not read as "not in use".
+          exec 9<"$admin/$f" 2>/dev/null || { scan_err="cannot read $admin/$f"; return 1; }
+          ref=""; IFS= read -r ref <&9 || true
+          exec 9<&-
           ref="${ref#refs/heads/}"
           [ -n "$ref" ] && add_user "$ref" "$cur"
         done
-        if [ -f "$admin/rebase-merge/update-refs" ]; then
-          while IFS= read -r ref || [ -n "$ref" ]; do
+        if [ -e "$admin/rebase-merge/update-refs" ]; then
+          # Open it first: a failed redirect on the loop itself would be silent.
+          exec 9<"$admin/rebase-merge/update-refs" 2>/dev/null \
+            || { scan_err="cannot read $admin/rebase-merge/update-refs"; return 1; }
+          while IFS= read -r ref <&9 || [ -n "$ref" ]; do
             case "$ref" in refs/heads/*) add_user "${ref#refs/heads/}" "$cur" ;; esac
-          done <"$admin/rebase-merge/update-refs"
+          done
+          exec 9<&-
         fi
         cur="" ;;
     esac
@@ -251,8 +277,8 @@ for branch in "${gone[@]}"; do
     reap_skip "$branch" "cannot resolve refs/heads/$branch"
     continue
   fi
-  if ! ahead="$(git rev-list --count "$base..$sha" 2>/dev/null)"; then
-    reap_skip "$branch" "git rev-list $base_short..$branch failed; cannot judge integration"
+  if ! ahead="$(git rev-list --count "$base..$sha" 2>"$rl_errf")"; then
+    reap_skip "$branch" "git rev-list $base_short..$branch failed; cannot judge integration: $(oneline "$(cat "$rl_errf")")"
     continue
   fi
   if [ "$ahead" != 0 ]; then
@@ -261,7 +287,7 @@ for branch in "${gone[@]}"; do
   fi
 
   if ! scan_worktrees; then
-    reap_skip "$branch" "cannot list worktrees; assuming the branch is in use"
+    reap_skip "$branch" "$scan_err; assuming the branch is in use"
     continue
   fi
   wt="${wt_of[$branch]:-}"
@@ -296,14 +322,14 @@ for branch in "${gone[@]}"; do
   # so re-check right before deleting: our own worktree is gone by now, and any
   # worktree still using the branch appeared since the scan above.
   if ! scan_worktrees; then
-    reap_skip "$branch" "${wt:+worktree ALREADY REMOVED; }cannot list worktrees; assuming the branch is in use"
+    reap_skip "$branch" "${wt:+worktree ALREADY REMOVED; }$scan_err; assuming the branch is in use"
     continue
   fi
   if other="$(in_use_elsewhere "$branch" "")"; then
     reap_skip "$branch" "${wt:+worktree ALREADY REMOVED; }in use by worktree $other"
     continue
   fi
-  if ! del_err="$(git update-ref -m "git-reap-gone: merged into $base_short" -d "refs/heads/$branch" "$sha" 2>&1 >/dev/null)"; then
+  if ! del_err="$(git update-ref -d "refs/heads/$branch" "$sha" 2>&1 >/dev/null)"; then
     reap_skip "$branch" "${wt:+worktree ALREADY REMOVED; }git update-ref -d refused: $(oneline "$del_err")"
     continue
   fi

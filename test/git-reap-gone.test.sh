@@ -80,6 +80,21 @@ cat >"$tmp/shim/git" <<'SHIM'
 if [ "${1:-}" = worktree ] && [ "${2:-}" = list ] && [ -n "${SHIM_FAIL_LIST:-}" ]; then
   exit 1
 fi
+# SHIM_EXTRA_WT=<path>: append a worktree block git itself never emits for a
+# worktree without a usable gitdir file (git omits those), so the script sees a
+# listed worktree it cannot map to an admin dir.
+if [ "${1:-}" = worktree ] && [ "${2:-}" = list ] && [ -n "${SHIM_EXTRA_WT:-}" ]; then
+  "$REAL_GIT" "$@" || exit $?
+  printf 'worktree %s\nHEAD 0000000000000000000000000000000000000000\nbranch refs/heads/zz\n\n' "$SHIM_EXTRA_WT"
+  exit 0
+fi
+# SHIM_FAIL_LIST_FROM=N: count `worktree list` calls in $SHIM_COUNT_FILE and
+# fail from the Nth call on.
+if [ "${1:-}" = worktree ] && [ "${2:-}" = list ] && [ -n "${SHIM_FAIL_LIST_FROM:-}" ]; then
+  n=$(( $(cat "$SHIM_COUNT_FILE" 2>/dev/null || echo 0) + 1 ))
+  echo "$n" >"$SHIM_COUNT_FILE"
+  [ "$n" -lt "$SHIM_FAIL_LIST_FROM" ] || exit 1
+fi
 if [ "${1:-}" = worktree ] && [ "${2:-}" = remove ] && [ -n "${SHIM_HOOK:-}" ]; then
   eval "$SHIM_HOOK"
 fi
@@ -378,6 +393,13 @@ read -r bare work < <(new_case caseI5r)
 merged_gone "$work"
 git -C "$work" fetch -q --prune
 git -C "$work" -c worktree.useRelativePaths=true worktree add -q -b other "$tmp/caseI5r/other"
+rel_ok=1
+for g in "$(git -C "$work" rev-parse --path-format=absolute --git-common-dir)"/worktrees/*/gitdir; do
+  case "$(cat "$g")" in /*) rel_ok=0 ;; esac
+done
+if [ "$rel_ok" = 0 ]; then
+  echo "skip: I5r: this git does not write relative worktree gitdir paths (setup not met)"
+fi
 out="$(cd "$work" && "$src" --no-fetch 2>&1)"; rc=$?
 branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
 if [ "$rc" -eq 0 ] && [ "$branch_left" = no ]; then
@@ -389,6 +411,9 @@ read -r bare work < <(new_case caseI5s)
 merged_gone "$work"
 git -C "$work" fetch -q --prune
 git -C "$work" -c worktree.useRelativePaths=true worktree add -q "$tmp/caseI5s/rb" feat
+case "$(cat "$(git -C "$work" rev-parse --path-format=absolute --git-common-dir)"/worktrees/rb/gitdir)" in
+  /*) echo "skip: I5s: this git does not write relative worktree gitdir paths (setup not met)" ;;
+esac
 (cd "$tmp/caseI5s/rb" && GIT_SEQUENCE_EDITOR='sed -i 1s/^pick/edit/' \
   git rebase -q -i HEAD~1 >/dev/null 2>&1)
 mv "$tmp/caseI5s/rb" "$tmp/caseI5s/rb-moved"
@@ -445,8 +470,9 @@ newc="$(git -C "$work" commit-tree 'feat^{tree}' -p feat -m moved)"
 out="$(cd "$work" && SHIM_HOOK="\"\$REAL_GIT\" -C '$work' update-ref refs/heads/feat $newc" \
   PATH="$tmp/shim:$PATH" "$src" --no-fetch 2>&1)"; rc=$?
 if [ "$rc" -eq 0 ] && [ "$(git -C "$work" rev-parse -q --verify refs/heads/feat || true)" = "$newc" ] \
-   && grep -q 'update-ref -d refused' <<<"$out"; then
-  ok "K: a branch that moved after the gate is kept (compare-and-swap)"
+   && grep -q 'update-ref -d refused' <<<"$out" \
+   && [ -n "$(git -C "$work" config --get-regexp '^branch\.feat\.' || true)" ]; then
+  ok "K: a branch that moved after the gate is kept (compare-and-swap), with its config"
 else
   bad "K: rc=$rc"; sed 's/^/  out| /' <<<"$out"
 fi
@@ -460,10 +486,137 @@ out="$(cd "$work" && SHIM_HOOK="\"\$REAL_GIT\" -C '$work' worktree add -q -f '$t
   PATH="$tmp/shim:$PATH" "$src" --no-fetch 2>&1)"; rc=$?
 branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
 if [ "$rc" -eq 0 ] && [ "$branch_left" = yes ] && [ -d "$tmp/caseL/other" ] \
-   && grep -q 'worktree ALREADY REMOVED; in use by worktree' <<<"$out"; then
-  ok "L: a worktree added after the first scan blocks the deletion"
+   && grep -q 'worktree ALREADY REMOVED; in use by worktree' <<<"$out" \
+   && [ -n "$(git -C "$work" config --get-regexp '^branch\.feat\.' || true)" ]; then
+  ok "L: a worktree added after the first scan blocks the deletion, config kept"
 else
   bad "L: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
+fi
+
+# --- L2: the re-scan after `worktree remove` fails -> branch kept, reported ---
+read -r bare work < <(new_case caseL2)
+merged_gone "$work"
+git -C "$work" worktree add -q "$tmp/caseL2/wt" feat
+git -C "$work" fetch -q --prune
+rm -f "$tmp/caseL2.count"
+out="$(cd "$work" && SHIM_FAIL_LIST_FROM=2 SHIM_COUNT_FILE="$tmp/caseL2.count" \
+  PATH="$tmp/shim:$PATH" "$src" --no-fetch 2>&1)"; rc=$?
+branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
+if [ "$rc" -eq 0 ] && [ "$branch_left" = yes ] \
+   && grep -q 'worktree ALREADY REMOVED; cannot list worktrees' <<<"$out"; then
+  ok "L2: a failing re-scan after the worktree removal keeps the branch"
+else
+  bad "L2: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
+fi
+
+# --- P: admin dir cannot be mapped -> branch kept as in use ------------------
+# (git omits worktrees whose gitdir file is missing/empty/unreadable, so the
+# unmappable listing is simulated by the shim.)
+read -r bare work < <(new_case caseP)
+merged_gone "$work"
+git -C "$work" fetch -q --prune
+git -C "$work" worktree add -q "$tmp/caseP/wt" feat
+out="$(cd "$work" && SHIM_EXTRA_WT="$tmp/caseP/other" PATH="$tmp/shim:$PATH" "$src" --no-fetch 2>&1)"; rc=$?
+branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
+if [ "$rc" -eq 0 ] && [ "$branch_left" = yes ] && [ -d "$tmp/caseP/wt" ] \
+   && grep -q 'cannot map worktree .*caseP/other to its admin dir' <<<"$out"; then
+  ok "P: a worktree that cannot be mapped to its admin dir keeps the branch"
+else
+  bad "P: rc=$rc branch_left=$branch_left"
+  git -C "$work" worktree list --porcelain | sed 's/^/  wt| /'; sed 's/^/  out| /' <<<"$out"
+fi
+
+# --- Q: unreadable rebase state file -> branch kept (fail-closed) ------------
+if [ "$(id -u)" = 0 ]; then
+  echo "skip: Q: running as root, chmod 000 does not block reads"
+else
+  read -r bare work < <(new_case caseQ)
+  merged_gone "$work"
+  git -C "$work" fetch -q --prune
+  git -C "$work" worktree add -q "$tmp/caseQ/rb" feat
+  (cd "$tmp/caseQ/rb" && GIT_SEQUENCE_EDITOR='sed -i 1s/^pick/edit/' \
+    git rebase -q -i HEAD~1 >/dev/null 2>&1)
+  hn="$(git -C "$tmp/caseQ/rb" rev-parse --path-format=absolute --git-path rebase-merge/head-name)"
+  chmod 000 "$hn"
+  if cat "$hn" >/dev/null 2>&1; then bad "Q: setup: head-name still readable"; fi
+  out="$(cd "$work" && "$src" --no-fetch 2>&1)"; rc=$?
+  chmod 600 "$hn"
+  branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
+  if [ "$rc" -eq 0 ] && [ "$branch_left" = yes ] && grep -q 'cannot read .*head-name' <<<"$out"; then
+    ok "Q: an unreadable rebase state file keeps the branch"
+  else
+    bad "Q: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
+  fi
+fi
+
+# --- R: the main working tree rebases / bisects the branch -------------------
+# Run from a linked worktree; the main worktree's state lives in the common dir.
+read -r bare work < <(new_case caseR1)
+merged_gone "$work"
+git -C "$work" fetch -q --prune
+git -C "$work" checkout -q feat
+(cd "$work" && GIT_SEQUENCE_EDITOR='sed -i 1s/^pick/edit/' git rebase -q -i HEAD~1 >/dev/null 2>&1)
+git -C "$work" worktree add -q -b runner "$tmp/caseR1/runner" origin/main
+out="$(cd "$tmp/caseR1/runner" && "$src" --no-fetch 2>&1)"; rc=$?
+branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
+if [ "$rc" -eq 0 ] && [ "$branch_left" = yes ] && grep -q "in use by worktree $work" <<<"$out"; then
+  ok "R: a branch being rebased in the main working tree is skipped"
+else
+  bad "R1: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
+fi
+read -r bare work < <(new_case caseR2)
+for i in 1 2 3; do commit_in "$work" "m$i.txt" "m$i"; done
+git -C "$work" push -q origin main
+merged_gone "$work"
+git -C "$work" fetch -q --prune
+git -C "$work" checkout -q feat
+(cd "$work" && git bisect start HEAD HEAD~3 >/dev/null 2>&1)
+git -C "$work" worktree add -q -b runner "$tmp/caseR2/runner" origin/main
+out="$(cd "$tmp/caseR2/runner" && "$src" --no-fetch 2>&1)"; rc=$?
+branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
+if [ "$rc" -eq 0 ] && [ "$branch_left" = yes ] && grep -q "in use by worktree $work" <<<"$out"; then
+  ok "R: a branch being bisected in the main working tree is skipped"
+else
+  bad "R2: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
+fi
+
+# --- S: origin/HEAD missing or dangling -> origin/main is the base ------------
+# feat is merged into origin/main only; local main stays stale, so a fall to
+# the local main would skip it.
+for variant in missing dangling; do
+  read -r bare work < <(new_case caseS$variant)
+  merged_gone "$work"
+  git -C "$work" fetch -q --prune
+  git -C "$work" symbolic-ref --delete refs/remotes/origin/HEAD
+  [ "$variant" = missing ] || git -C "$work" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/nonexistent
+  out="$(cd "$work" && "$src" --no-fetch 2>&1)"; rc=$?
+  branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
+  if [ "$rc" -eq 0 ] && [ "$branch_left" = no ] && grep -q 'base: origin/main' <<<"$out" \
+     && grep -q 'reaped (1)' <<<"$out" \
+     && { [ "$variant" = missing ] || grep -q 'does not resolve; using origin/main' <<<"$out"; }; then
+    ok "S: origin/HEAD $variant -> origin/main is the base"
+  else
+    bad "S($variant): rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
+  fi
+done
+# Merged only into the local main: skipped against origin/main.
+read -r bare work < <(new_case caseS3)
+merged_gone "$work"
+git -C "$work" fetch -q --prune
+git -C "$work" update-ref -d refs/remotes/origin/HEAD 2>/dev/null || git -C "$work" symbolic-ref --delete refs/remotes/origin/HEAD
+git -C "$work" checkout -q -b feat2
+commit_in "$work" f2.txt f2
+git -C "$work" push -q -u origin feat2
+git -C "$work" checkout -q main
+git -C "$work" merge -q --ff-only feat2
+git -C "$work" push -q origin --delete feat2
+git -C "$work" fetch -q --prune
+out="$(cd "$work" && "$src" --no-fetch feat2 2>&1)"; rc=$?
+branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat2 >/dev/null && echo yes || echo no)
+if [ "$rc" -eq 0 ] && [ "$branch_left" = yes ] && grep -q 'unintegrated commit(s) ahead of origin/main' <<<"$out"; then
+  ok "S: a branch merged only into the local main is skipped when origin/main exists"
+else
+  bad "S3: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
 fi
 
 # --- M: a branch name with a slash (delegated branches are fix/foo) ----------

@@ -492,7 +492,7 @@ for key in "${!branch_repo[@]}"; do
   fi
   # Without a base there is nothing to measure the branch against, so landing
   # cannot be shown. Fall to OPEN: LANDED feeds REAP_CANDIDATES, and although
-  # git-reap-gone would fall back to the local main, the digest does not take a
+  # git-reap-gone may fall back to a local main if one exists, the digest does not take a
   # local integration branch as proof of landing, so no reap advice is given.
   if [ -z "$base" ]; then
     branch_state[$key]="OPEN"; branch_detail[$key]="base=unknown"

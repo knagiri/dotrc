@@ -337,7 +337,7 @@ git log -F --author="$pat" --no-merges "<merge>^1..<merge>^2"
 無い、あるいは `origin/HEAD` 未設定で既定ブランチが `main` でもない — では、ブランチを測る
 相手が無い。この場合は着地を証明できないとみなして OPEN（`base=unknown`）に倒す。
 LANDED は「片付け」欄すなわち `git-reap-gone` の対象を意味する。`git-reap-gone` は
-`origin/HEAD` と `origin/main` が無いとローカルの `main` を base にして測るが、日報はローカルの
+`origin/HEAD` と `origin/main` が無い場合でもローカルの `main` があればそれを base にして測るが、日報はローカルの
 統合先を着地の証明に使わないので、この repo では片付け助言を出さない。着地側の集計も base の
 解決できない repo を対象外にしており、両者の扱いが揃う。
 
