@@ -26,7 +26,10 @@
 #   failread   every reflog read of refs/worktree/stash fails;
 #   failread2  the second one does;  failstashread  reads of refs/stash fail;
 #   failexists the existence check of refs/worktree/stash fails (exit 1);
-#   sigterm    the wrapper receives SIGTERM during its `update-ref --create-reflog`.
+#   sigterm    the wrapper receives SIGTERM during its `update-ref --create-reflog`;
+#   sigtermdel the same during its `reflog delete` (pop, drop);
+#   lockcheck  records in $RACE_CNT whether the wrapper holds $RACE_LOCK at
+#              `stash drop` / `reflog delete`.
 #
 # $GIT_WT_STASH_BIN overrides the script under test, which is how the
 # discrimination check is run (point it at a mutated copy).
@@ -188,6 +191,7 @@ case "\${RACE_ON:-}:\$1:\${2:-}" in
   failexists:show-ref:--exists)
     case "\$*" in *refs/worktree/stash*) echo "stub: show-ref failed" >&2; exit 1 ;; esac ;;
   sigterm:update-ref:--create-reflog) kill -TERM "\$PPID" ;;
+  sigtermdel:reflog:delete) kill -TERM "\$PPID" ;;
   failstashread:reflog:show)
     case "\$*" in *refs/stash*) echo "stub: reflog read failed" >&2; exit 1 ;; esac ;;
   failread2:reflog:show)
@@ -614,7 +618,30 @@ check "live lock: the entry is untouched" test "$(ws "$d/w1" list)" = 'refs/work
 check "live lock: the working tree change is still there" grep -qx change "$d/w1/f"
 check "live lock: nothing went to the shared stash" test "$(n_shared "$d/r")" -eq 0
 check "live lock: list and show do not wait for it" bash -c "cd '$d/w1' && timeout 2 '$src' list >/dev/null && timeout 2 '$src' show >/dev/null"
+git -C "$d/w1" checkout -q f
+(cd "$d/w1" && timeout 2 "$src" apply) >/dev/null 2>&1; rc=$?
+check "live lock: apply does not wait for it (exits 0 within 2 s)" test "$rc" -eq 0
+check "live lock: apply restored the entry's change" grep -qx keep "$d/w1/f"
 kill "$live" 2>/dev/null; wait "$live" 2>/dev/null
+
+# A running holder that lets go after about 0.5 s: the waiting command takes the
+# lock then and does its work (the retry path, not the give-up path).
+d="$tmp/lock-wait"; fixture "$d"
+echo keep >>"$d/w1/f"; ws "$d/w1" push -m kept >/dev/null
+echo more >"$d/w1/g"; git -C "$d/w1" add g
+bash -c 'sleep 0.5; rm -rf "$1"' _ "$(lockdir "$d")" & holder=$!
+mkdir "$(lockdir "$d")"; echo "$holder" >"$(lockdir "$d")/pid"
+(cd "$d/w1" && timeout 4 "$src" push -m waited) >/dev/null 2>&1; rc=$?
+wait "$holder" 2>/dev/null
+check "lock wait: push waits for the holder, then exits 0" test "$rc" -eq 0
+check "lock wait: push saved its entry" test "$(ws "$d/w1" list | wc -l)" -eq 2
+check "lock wait: the lock is released afterwards" no_lock_left "$d"
+bash -c 'sleep 0.5; rm -rf "$1"' _ "$(lockdir "$d")" & holder=$!
+mkdir "$(lockdir "$d")"; echo "$holder" >"$(lockdir "$d")/pid"
+(cd "$d/w1" && timeout 4 "$src" drop) >/dev/null 2>&1; rc=$?
+wait "$holder" 2>/dev/null
+check "lock wait: drop waits for the holder, then exits 0" test "$rc" -eq 0
+check "lock wait: drop removed its entry" test "$(ws "$d/w1" list | wc -l)" -eq 1
 
 # A lock dir with no pid yet (its holder may be between mkdir and writing it)
 # is not taken over either.
@@ -645,6 +672,15 @@ echo change >>"$d/w1/f"
 (cd "$d/w1" && PATH="$stub:$PATH" RACE_ON=sigterm "$src" push -m mine) >/dev/null 2>&1; rc=$?
 check "TERM during push: exits 143" test "$rc" -eq 143
 check "TERM during push: the lock is released" no_lock_left "$d"
+
+# ...and during pop and drop.
+for op in pop drop; do
+  d="$tmp/lock-term-$op"; fixture "$d"
+  echo change >>"$d/w1/f"; ws "$d/w1" push -m mine >/dev/null
+  (cd "$d/w1" && PATH="$stub:$PATH" RACE_ON=sigtermdel "$src" "$op") >/dev/null 2>&1; rc=$?
+  check "TERM during $op: exits 143" test "$rc" -eq 143
+  check "TERM during $op: the lock is released" no_lock_left "$d"
+done
 
 # --- permissions: raw git stash is denied, the wrapper is allowed -------------
 settings="$here/../dot/claude/settings.json"

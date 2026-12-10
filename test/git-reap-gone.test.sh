@@ -102,6 +102,10 @@ fi
 if [ -n "${SHIM_FAIL_STASH_CHECK:-}" ]; then
   case "$*" in *"show-ref --exists refs/worktree/stash"*) echo "fatal: shim failure" >&2; exit 128 ;; esac
 fi
+# SHIM_HOOK_STASH: run at the refs/worktree/stash existence check.
+if [ -n "${SHIM_HOOK_STASH:-}" ]; then
+  case "$*" in *"show-ref --exists refs/worktree/stash"*) eval "$SHIM_HOOK_STASH" ;; esac
+fi
 if [ "${1:-}" = worktree ] && [ "${2:-}" = remove ] && [ -n "${SHIM_HOOK:-}" ]; then
   eval "$SHIM_HOOK"
 fi
@@ -801,21 +805,30 @@ fi
 read -r bare work < <(new_case caseX)
 merged_gone "$work"
 git -C "$work" worktree add -q "$tmp/caseX/wt" feat
+# A second [gone] branch (feat2) sorts after feat: the sweep stops at feat, so
+# feat2 is neither waited for nor reported.
+git -C "$work" branch feat2 feat
+git -C "$work" push -q -u origin feat2
+git -C "$work" push -q origin --delete feat2
+git -C "$work" worktree add -q "$tmp/caseX/wt2" feat2
 sleep 60 & live=$!
 mkdir "$work/.git/git-wt-stash.lock"; echo "$live" >"$work/.git/git-wt-stash.lock/pid"
 start=$SECONDS
-out="$(cd "$work" && "$src" feat 2>&1)"; rc=$?
+out="$(cd "$work" && "$src" 2>&1)"; rc=$?
 waited=$((SECONDS - start))
 branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
+branch2_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat2 >/dev/null && echo yes || echo no)
 holder=$(cat "$work/.git/git-wt-stash.lock/pid" 2>/dev/null)
 kill "$live" 2>/dev/null; wait "$live" 2>/dev/null
-if [ "$rc" -eq 1 ] && [ "$waited" -ge 4 ] && [ "$branch_left" = yes ] && [ -d "$tmp/caseX/wt" ] \
+if [ "$rc" -eq 1 ] && [ "$waited" -ge 4 ] && [ "$waited" -lt 8 ] && [ "$branch_left" = yes ] && [ -d "$tmp/caseX/wt" ] \
+   && [ "$branch2_left" = yes ] && [ -d "$tmp/caseX/wt2" ] \
    && [ "$holder" = "$live" ] \
    && grep -q "pid $live" <<<"$out" \
-   && grep -q 'could not take the git-wt-stash lock' <<<"$out"; then
-  ok "X: a live git-wt-stash lock makes reap wait, then stop without removing anything"
+   && [ "$(grep -c 'could not take the git-wt-stash lock' <<<"$out")" -eq 1 ] \
+   && ! grep -q 'feat2' <<<"$out"; then
+  ok "X: a live git-wt-stash lock makes reap wait, then stop without removing anything or touching later branches"
 else
-  bad "X: rc=$rc waited=$waited branch_left=$branch_left holder=$holder worktree=$([ -d "$tmp/caseX/wt" ] && echo kept || echo gone)"
+  bad "X: rc=$rc waited=$waited branch_left=$branch_left branch2_left=$branch2_left holder=$holder worktree=$([ -d "$tmp/caseX/wt" ] && echo kept || echo gone)"
   sed 's/^/  out| /' <<<"$out"
 fi
 
@@ -842,13 +855,16 @@ merged_gone "$work"
 git -C "$work" worktree add -q "$tmp/caseZ/wt" feat
 git -C "$work" fetch -q --prune
 # shellcheck disable=SC2016 # expanded by the shim
-out="$(cd "$work" && SHIM_HOOK='[ "$(cat "$(git rev-parse --git-common-dir)/git-wt-stash.lock/pid" 2>/dev/null)" = "$PPID" ] && echo held >"'"$tmp/caseZ/seen"'"' \
+# The stash check runs in a command substitution, so the shim's parent may be that
+# subshell: its parent (reap) is accepted too.
+held_hook='p=$(cat "$(git rev-parse --git-common-dir)/git-wt-stash.lock/pid" 2>/dev/null); { [ "$p" = "$PPID" ] || [ "$p" = "$(ps -o ppid= -p "$PPID" | tr -d " ")" ]; } && echo held >>"'"$tmp/caseZ/seen"'"'
+out="$(cd "$work" && SHIM_HOOK="$held_hook" SHIM_HOOK_STASH="$held_hook" \
   PATH="$tmp/shim:$PATH" "$src" --no-fetch feat 2>&1)"; rc=$?
-if [ "$rc" -eq 0 ] && [ "$(cat "$tmp/caseZ/seen" 2>/dev/null)" = held ] && [ ! -d "$tmp/caseZ/wt" ] \
+if [ "$rc" -eq 0 ] && [ "$(cat "$tmp/caseZ/seen" 2>/dev/null)" = $'held\nheld' ] && [ ! -d "$tmp/caseZ/wt" ] \
    && [ ! -e "$work/.git/git-wt-stash.lock" ]; then
-  ok "Z: the lock is held at git worktree remove and released afterwards"
+  ok "Z: the lock is held at the stash check and at git worktree remove, and released afterwards"
 else
-  bad "Z: rc=$rc seen=$(cat "$tmp/caseZ/seen" 2>/dev/null) lock=$([ -e "$work/.git/git-wt-stash.lock" ] && echo left || echo gone)"
+  bad "Z: rc=$rc seen=$(cat "$tmp/caseZ/seen" 2>/dev/null | tr '\n' ,) lock=$([ -e "$work/.git/git-wt-stash.lock" ] && echo left || echo gone)"
   sed 's/^/  out| /' <<<"$out"
 fi
 
@@ -868,6 +884,62 @@ if [ "$rc" -eq 0 ] && [ ! -d "$tmp/caseZ2/wt1" ] && [ ! -d "$tmp/caseZ2/wt2" ] \
   ok "Z2: one sweep reaps two worktrees, taking the lock for each in turn"
 else
   bad "Z2: rc=$rc wt1=$([ -d "$tmp/caseZ2/wt1" ] && echo kept || echo gone) wt2=$([ -d "$tmp/caseZ2/wt2" ] && echo kept || echo gone)"
+  sed 's/^/  out| /' <<<"$out"
+fi
+
+# Z3: the first worktree is skipped (its refs/worktree/stash exists) and the
+# second is reaped: the skip path releases the lock, or the second would wait
+# on it for 5 s and stop the sweep.
+read -r bare work < <(new_case caseZ3)
+merged_gone "$work"
+git -C "$work" branch feat2 feat
+git -C "$work" push -q -u origin feat2
+git -C "$work" push -q origin --delete feat2
+git -C "$work" worktree add -q "$tmp/caseZ3/wt1" feat
+git -C "$work" worktree add -q "$tmp/caseZ3/wt2" feat2
+git -C "$tmp/caseZ3/wt1" update-ref --create-reflog -m kept refs/worktree/stash HEAD
+start=$SECONDS
+out="$(cd "$work" && "$src" 2>&1)"; rc=$?
+if [ "$rc" -eq 0 ] && [ $((SECONDS - start)) -lt 4 ] && [ -d "$tmp/caseZ3/wt1" ] && [ ! -d "$tmp/caseZ3/wt2" ] \
+   && grep -q 'reaped (1)' <<<"$out" && grep -q 'worktree stash ref exists' <<<"$out" \
+   && [ ! -e "$work/.git/git-wt-stash.lock" ]; then
+  ok "Z3: a worktree skipped for its stash releases the lock before the next one"
+else
+  bad "Z3: rc=$rc wt1=$([ -d "$tmp/caseZ3/wt1" ] && echo kept || echo gone) wt2=$([ -d "$tmp/caseZ3/wt2" ] && echo kept || echo gone)"
+  sed 's/^/  out| /' <<<"$out"
+fi
+
+# Z4: the lock is held by a running process that lets go after about 0.5 s: reap
+# waits, then takes it and reaps.
+read -r bare work < <(new_case caseZ4)
+merged_gone "$work"
+git -C "$work" worktree add -q "$tmp/caseZ4/wt" feat
+bash -c 'sleep 0.5; rm -rf "$1"' _ "$work/.git/git-wt-stash.lock" & holder=$!
+mkdir "$work/.git/git-wt-stash.lock"; echo "$holder" >"$work/.git/git-wt-stash.lock/pid"
+out="$(cd "$work" && timeout 8 "$src" feat 2>&1)"; rc=$?
+wait "$holder" 2>/dev/null
+if [ "$rc" -eq 0 ] && [ ! -d "$tmp/caseZ4/wt" ] && grep -q 'reaped (1)' <<<"$out" \
+   && [ ! -e "$work/.git/git-wt-stash.lock" ]; then
+  ok "Z4: reap waits for a holder that lets go, then reaps"
+else
+  bad "Z4: rc=$rc worktree=$([ -d "$tmp/caseZ4/wt" ] && echo kept || echo gone)"
+  sed 's/^/  out| /' <<<"$out"
+fi
+
+# Z5: the lock dir cannot be removed at release (a stray file in it): reap warns
+# naming the dir, still prints its report, and exits 0 (it runs with set -e).
+read -r bare work < <(new_case caseZ5)
+merged_gone "$work"
+git -C "$work" worktree add -q "$tmp/caseZ5/wt" feat
+git -C "$work" fetch -q --prune
+# shellcheck disable=SC2016 # expanded by the shim
+out="$(cd "$work" && SHIM_HOOK='touch "$(git rev-parse --git-common-dir)/git-wt-stash.lock/extra"' \
+  PATH="$tmp/shim:$PATH" "$src" --no-fetch feat 2>&1)"; rc=$?
+if [ "$rc" -eq 0 ] && grep -q 'reaped (1)' <<<"$out" \
+   && grep -q "could not remove the lock .*git-wt-stash.lock" <<<"$out"; then
+  ok "Z5: a lock dir that cannot be removed is warned about and the sweep goes on"
+else
+  bad "Z5: rc=$rc"
   sed 's/^/  out| /' <<<"$out"
 fi
 

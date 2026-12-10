@@ -124,4 +124,5 @@ jobs:
             test/pre-commit-hook.test.sh \
             test/lib/sandbox.sh \
             test/sandbox-usage.test.sh \
-            test/skill-permissions.test.sh
+            test/skill-permissions.test.sh \
+            test/wt-stash-lock.test.sh

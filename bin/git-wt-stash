@@ -64,10 +64,11 @@
 #
 # Exit: 0 on success (including push with nothing to save, and list with no
 # entries); 2 on a usage error or a missing entry; 1 for a condition checked
-# here: the lock not taken in time; in push an interleaved push, an entry not found or not readable in the
-# shared stack, a failed `update-ref` or `stash drop`, a ref state push will not
-# overwrite; in pop/drop a shifted or vanished entry, or an emptied ref that
-# could not be deleted. A signal during push exits 130 (INT) or 143 (TERM).
+# here: the lock not taken in time; in push an interleaved push, an entry not
+# found or not readable in the shared stack, a failed `update-ref` or `stash
+# drop`, a ref state push will not overwrite; in pop/drop a shifted or vanished
+# entry, or an emptied ref that could not be deleted. A signal during push, pop
+# or drop exits 130 (INT) or 143 (TERM).
 # Every other git failure (`git stash push`, `git status`, reading a subject,
 # reading or counting a reflog, `reflog delete`, the apply of a pop) passes
 # git's own status through (128 outside a repo).
