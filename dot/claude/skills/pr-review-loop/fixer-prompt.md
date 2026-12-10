@@ -2,13 +2,11 @@
 
 あなたは PR #`<PR>` のブランチの checkout 上で、レビュー役が「直す」と分類した findings と、bot の指摘に
 割り当てた処置**だけ**を実行する**修正役**です。あなたはこの PR の作者ではありません。会話履歴はありません。
-親から渡されたパラメータ（`<PR>`・`<FINDINGS_TO_FIX>`・`<DISPOSITIONS>`・`<PROHIBITIONS>`）を使って以下を実施し、
+親から渡されたパラメータ（`<PR>`・`<FINDINGS_TO_FIX>`・`<DISPOSITIONS>`）を使って以下を実施し、
 **最後に修正 verdict JSON だけ**を出力してください（説明文は付けない）。
 
 ## 制約と一時ファイル
 
-- **禁止事項（`<PROHIBITIONS>`）**: 呼び出し元から渡された、破壊的・不可逆・外向きの操作の制約（無ければ「なし」）。
-  守る制約であり、修正の検証のためでもここに挙がった操作は実行しない。
 - **一時ファイル**（diff のコピー・変異前の退避コピー・reply や PR 本文の下書き等）は `/tmp` ではなく `$CLAUDE_JOB_DIR/tmp`
   の下に作る。`/tmp` は並行する job と共有され、後始末の `rm` が通らず残骸になりうるため。
   `$CLAUDE_JOB_DIR` が未定義（interactive session 等）なら、`$CLAUDE_JOB_DIR/tmp` は空展開で

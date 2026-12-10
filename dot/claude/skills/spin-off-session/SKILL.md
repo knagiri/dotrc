@@ -1,7 +1,7 @@
 ---
 name: spin-off-session
 description: 作業中に、今の session の担当範囲（最初の依頼とユーザーが明示的に広げた範囲）の外にあるタスクに気づいたとき、自分から切り出しを提案するのに使う。「切り出して」「別 session で」「これは別でやりたい」「spin off して」系の依頼でも使う。
-allowed-tools: Bash(claude-spinoff *), Read, Glob, Grep
+allowed-tools: Bash(agent-spinoff *), Read, Glob, Grep
 ---
 
 # spin-off-session
@@ -10,13 +10,13 @@ allowed-tools: Bash(claude-spinoff *), Read, Glob, Grep
 不要な文脈を抱えた長命 session が生まれる。範囲外のタスクは出し先へ渡し、元 session は
 元のタスクに閉じて短命に保つ。
 
-`claude-worktree` が起こすのは今の session の**子**（同じ担当範囲の実装を worktree で進め、
-委譲元へ報告する）である。`claude-spinoff` はこれと違い、**独立 root** の interactive session を
-起こす。worktree も branch も作らず main working tree で動き、`## 委譲元` も親子 link も付かない
+`agent-worktree` が起こすのは今の session の**子**（同じ担当範囲の実装を worktree で進め、
+委譲元へ報告する）である。`agent-spinoff` はこれと違い、**独立 root** の interactive session を
+起こす（`AGENT_ROLE_SPINOFF` 既定 `inherit`、`--agent` で切替可）。worktree も branch も作らず main working tree で動き、`## 委譲元` も親子 link も付かない
 （委譲元の done が cascade せず、元 session が報告待ちで生き残らない）。置き場所は tmux session
 `<repo basename>` の新しい window。実装が要る段になれば、切り出し先が
-`dot/claude/rules/session-scope.md` §5 に従って自分で委譲する。settings.json で allow 済み
-（`claude-spinoff` / `claude-spinoff *`）。
+`dot/claude/rules/session-scope.md` §5 に従って自分で委譲する。settings で allow 済み
+（`agent-spinoff`。旧名 `claude-spinoff` は互換 symlink）。
 
 ## 発火と同意
 
@@ -26,9 +26,9 @@ allowed-tools: Bash(claude-spinoff *), Read, Glob, Grep
 - 勝手に実行しない。下の表で決めた出し先と理由を示し、ユーザーの了承を取ってから実行する。
   出し先の判断はユーザーが覆してよい。
 
-**人間不在の委譲先（`claude-worktree` の background 経路（`claude --bg`）で起動され、プロンプトに `## 委譲元` 節を受け取った session）では `claude-spinoff` を呼ばない。**
-`claude-spinoff` は人間が同席する interactive session を起こし、この skill の手順もユーザーの
-了承と `claude-queue done` の承認に依存するので、誰も答えない場で止まる。委譲先は気づきを
+**人間不在の委譲先（`agent-worktree` の無人起動経路で起動され、プロンプトに `## 委譲元` 節を受け取った session）では `agent-spinoff` を呼ばない。**
+`agent-spinoff` は人間が同席する interactive session を起こし、この skill の手順もユーザーの
+了承と `agent-queue done` の承認に依存するので、誰も答えない場で止まる。委譲先は気づきを
 完了報告に書いて委譲元へ回す（`issue-workflow.md` §5 の粒度を満たすなら `gh-issue-file` で
 起票してもよい）。以下の手順は人間が同席する session 向け。
 
@@ -44,7 +44,7 @@ allowed-tools: Bash(claude-spinoff *), Read, Glob, Grep
 | 範囲内 | WHAT と HOW が確定 | `delegate-to-worktree`（子として報告を受ける） |
 | 範囲内 | HOW 未確定 | この session で詰める（この skill の対象外） |
 | 範囲外 | 後回しでよい | `gh-issue-file`（`dot/claude/rules/issue-workflow.md`） |
-| 範囲外 | 今やる | `claude-spinoff`。HOW の確定の有無を問わない |
+| 範囲外 | 今やる | `agent-spinoff`。HOW の確定の有無を問わない |
 
 範囲外を `delegate-to-worktree` に出さないのは、委譲先が今の session の子になるため。
 元 session が報告の受け手として生き残り、元 session の done が委譲先へ cascade する。
@@ -54,10 +54,10 @@ allowed-tools: Bash(claude-spinoff *), Read, Glob, Grep
 1. 上の表で出し先を決め、ユーザーに提示して了承を取る。範囲内なら既存 skill かこの
    session へ戻す。
 2. **範囲外・後回し**: `gh-issue-file` で起票して終わる（`issue-workflow.md` §1〜§2）。
-3. **範囲外・今やる**: handoff prompt を組んで `claude-spinoff` を呼ぶ。
+3. **範囲外・今やる**: handoff prompt を組んで `agent-spinoff` を呼ぶ。
 
    ```
-   claude-spinoff [--global] [--model <alias>] -- "<handoff prompt>"
+   agent-spinoff [--agent claude|agy] [--global] [--model <tier|name>] -- "<handoff prompt>"
    ```
 
    handoff は会話履歴を渡さず、それだけで自己完結させる。次を書く。
@@ -75,18 +75,18 @@ allowed-tools: Bash(claude-spinoff *), Read, Glob, Grep
      詰める」を明記する
 
    dotrc のグローバル harness（rules / skills / bin）に関する切り出しを、他 repo の session から
-   出すときは `claude-spinoff --global` を付ける（issue 起票の `gh-issue-file` に `--global` は要らない）。
+   出すときは `agent-spinoff --global` を付ける（issue 起票の `gh-issue-file` に `--global` は要らない）。
+   `--model` には tier 名（`heavy` / `standard` / `light`）または具体モデル名を渡せる。
 4. 起動後、出力の `window` 行（作った window と pane）と `attach` 行（tmux 内なら
    `tmux switch-client -t <pane_id>`、外なら `tmux attach -t <pane_id>`。その window まで直接
    飛ぶ）をユーザーに伝える。共有 session には window が複数あるので、session 名だけでは
    切り出し先が分からない。
 5. **元 session の後始末**:
    - 元のタスクが終わっていれば、ユーザーの確認を取ったうえで
-     `claude-queue done "$CLAUDE_CODE_SESSION_ID"` で done にし、window を閉じてよい旨を伝える。
+     `agent-queue done "${ANTIGRAVITY_CONVERSATION_ID:-${CLAUDE_CODE_SESSION_ID:-}}"` で done にし、window を閉じてよい旨を伝える。
      done にしてもこの session のプロセスは止まらない。止めるのは window を閉じる人間である。
    - 途中なら元のタスクに戻る。切り出した話題には以後触れず、聞かれたら切り出し先を案内する。
 
-`CLAUDE_CODE_SESSION_ID` は Claude Code が Bash tool の env に置く自分の session id で、
-interactive・background とも `claude agents --json` の `sessionId` と一致する。
-`claude-queue done` は allowlist に入れていない。元 session を done にする判断はユーザーの
+`ANTIGRAVITY_CONVERSATION_ID`（`agy`）/ `CLAUDE_CODE_SESSION_ID`（Claude Code）は各 agent が env に置く自分の session id である。
+`agent-queue done` は allowlist に入れていない。元 session を done にする判断はユーザーの
 ものなので、承認プロンプトをその確認として残す。

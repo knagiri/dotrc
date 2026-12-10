@@ -79,7 +79,7 @@ set -euo pipefail
 # path and `git-reap-gone` still sees a clean worktree.
 #
 # Usage:
-#   agent-worktree [--agent claude|agy] [--global] [--tmux] [--model <alias>] [--delegator <name>:<session-id>] [--seed <path>]... <name> [-b <branch>] [-- <prompt...>]
+#   agent-worktree [--agent claude|agy] [--global] [--tmux] [--model <tier|name>] [--delegator <name>:<session-id>] [--seed <path>]... <name> [-b <branch>] [-- <prompt...>]
 #
 #   --agent <claude|agy>
 #                  agent to launch (overrides AGENT_ROLE_DELEGATE / AGENT_DEFAULT).
@@ -100,11 +100,13 @@ set -euo pipefail
 #                  Runs with `acceptEdits`, not the background mode's `auto`:
 #                  someone is present to answer prompts, and their judgment
 #                  beats a classifier's in that setting.
-#   --model <alias>
-#                  pass --model <alias> to the launched claude (e.g. opus), so the
-#                  caller picks the model for the role it is delegating. Omitted
-#                  means claude keeps its inherited default model; an empty value
-#                  is rejected rather than silently falling back to it.
+#   --model <tier|name>
+#                  pass --model <resolved> to the launched agent. Tier names
+#                  (`heavy` | `standard` | `light`) resolve per target agent via
+#                  `agent_resolve_model`; any other non-empty name is passed
+#                  through verbatim. Omitted means the agent keeps its inherited
+#                  default model; an empty value is rejected rather than silently
+#                  falling back to it.
 #   --delegator <name>:<session-id>
 #                  use this session as the delegator instead of resolving the
 #                  caller from this process's ancestors (split at the last ':').
@@ -232,6 +234,9 @@ branch="${branch:-$name}"
 target_agent=""
 if [ -n "$prompt" ]; then
   target_agent="$(agent_resolve_role DELEGATE "$explicit_agent")" || exit 1
+  if [ -n "$model" ]; then
+    model="$(agent_resolve_model "$target_agent" "$model")" || exit 1
+  fi
 fi
 
 # origin_owner_repo <worktree-path>: the GitHub owner/repo of the worktree's

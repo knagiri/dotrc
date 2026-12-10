@@ -5,11 +5,11 @@ description: worktree に委譲されたタスクを実装→merge で完遂す�
 
 # implement-and-review
 
-別 workspace（background agent, permission mode auto）に委譲されたタスクを実装 → verification → merge まで完遂する。作業スコープは起動された worktree 内に閉じる（`dot/claude/rules/session-scope.md` §2）。
+別 workspace（無人委譲 agent, auto mode）に委譲されたタスクを実装 → verification → merge まで完遂する。作業スコープは起動された worktree 内に閉じる（`dot/claude/rules/session-scope.md` §2）。
 
 ## 入力
 
-プロンプトの `## やること（WHAT）` に目的・背景・制約・期待成果物、`## 設計（HOW）` に確定済みの設計（非自明タスクでは `--seed` された spec / 実装計画の相対パス）が自己完結で渡される。任意の `## 禁止事項`・`## 判断の基準`・`## 並行している委譲`（他委譲の担当領域。**情報であり制約ではない**）も入力で、前 2 者は手順 2・4 で、後者は手順 4 で転記する。会話履歴は無い。**HOW は確定済み**であり設計をやり直さない。HOW に無い論点は `## 判断の基準` と既存 doc/repo から一意に導けるなら自分で決めて完了報告の「判断した点」に残し、妥当な答えが複数ありトレードオフが変わるものだけ委譲元へ返す（線引きの正典は `pr-review-loop` の `reviewer-prompt.md`「担当領域（`<SCOPE>`）の線引き」）。
+プロンプトの `## やること（WHAT）` に目的・背景・制約・期待成果物、`## 設計（HOW）` に確定済みの設計（非自明タスクでは `--seed` された spec / 実装計画の相対パス）が自己完結で渡される。任意の `## 判断の基準`・`## 並行している委譲`（他委譲の担当領域。**情報であり制約ではない**）も入力で、前者は手順 2・4 で、後者は手順 4 で転記する。会話履歴は無い。**HOW は確定済み**であり設計をやり直さない。HOW に無い論点は `## 判断の基準` と既存 doc/repo から一意に導けるなら自分で決めて完了報告の「判断した点」に残し、妥当な答えが複数ありトレードオフが変わるものだけ委譲元へ返す（線引きの正典は `pr-review-loop` の `reviewer-prompt.md`「担当領域（`<SCOPE>`）の線引き」）。
 
 ## 手順
 
@@ -26,12 +26,12 @@ description: worktree に委譲されたタスクを実装→merge で完遂す�
    fi
    ```
 
-2. **実装**: 実装計画があれば `superpowers:executing-plans` に従いタスク単位で進める。subagent へ dispatch するときは難度別 agent を選ぶ（モデルは frontmatter 固定）:
-   - `impl-light` — 機械的・低リスク（定型編集、リネーム、単純追記）
-   - `impl-standard` — 既定（一定のロジック・複数ファイル変更）
-   - `impl-heavy` — 最難（複雑ロジック・非自明な設計判断）
+2. **実装**: 実装計画があれば `superpowers:executing-plans` に従いタスク単位で進める。subagent へ dispatch するときは難度別 agent を選ぶ（Claude は frontmatter 固定、`agy` は `invoke_subagent` の `Model` に `flash_lite` / `flash` / `pro` を指定）:
+   - `impl-light`（軽量 tier `light`）— 機械的・低リスク（定型編集、リネーム、単純追記）
+   - `impl-standard`（標準 tier `standard`）— 既定（一定のロジック・複数ファイル変更）
+   - `impl-heavy`（上位 tier `heavy`）— 最難（複雑ロジック・非自明な設計判断）
 
-   - **`## 禁止事項` と `## 判断の基準` は実装 subagent へ原文のまま転記する**（手順 4 のレビュー役・修正役・専門レビュー agent へは `<PROHIBITIONS>` / `<SCOPE>` 経由。要約すると制約の強度や判断基準がずれる）。
+   - **`## 判断の基準` は実装 subagent へ原文のまま転記する**（手順 4 のレビュー役へは `<SCOPE>` 経由。要約すると判断基準がずれる）。
    - `superpowers:test-driven-development` 等 repo 規約に従い、コミットは論理単位で小さく。
    - **harness 追加タスク**: 規約本文に由来を番号で書かず incident doc を添える（`dot/claude/rules/rule-authoring.md`「由来は一般化して本文に書き、経緯は incident doc に置く」）。
    - **HOW に添えられた事実主張と外部ツール仕様は書く前に裏を取る**: 設計判断には従い、添えられた事実（実装・ツール挙動・理由・例示・前提）は `dot/claude/rules/evidence-over-guesswork.md` §6 で検証する（事実の確認は不変条件「HOW を勝手に作り直さない」と矛盾しない。裏取り結果が HOW の目的を崩すなら手順 1 の質問へ。実例: dotrc/docs/incidents/plan-fact-copied-unverified.md）。外部ツールへ渡す文字列・オプションが同 §1 の「黙って壊れるクラス」に当たるなら一次情報と実効値で裏を取る。
@@ -54,8 +54,8 @@ description: worktree に委譲されたタスクを実装→merge で完遂す�
    **PR 本文に載せる実測値は報告時点の HEAD で測り直す**（整形・lint 修正後のズレ防止）。
 
 4. **review→merge**:
-   - **PR 作成**: 既定は `my-create-pr` skill（生の `gh pr create` は base 決定・3 点 diff・`--base` 明示を迂回するため不可。実例: dotrc/docs/incidents/raw-gh-pr-create-bypassed-skill.md）。**ただし実行先 repo がブランチ名等で PR 作成レーンを定めているならそちらを優先する**（重複 PR 防止）。**PR は委譲された branch から出す**（別 branch が要るなら作成前に報告して止まる。`claude-queue` picker の branch 解決を壊さないため。`src/claude-queue/README.md`「PR 番号の解決」）。
-   - **レビュー→マージ**: `pr-review-loop` を呼ぶ（`## 禁止事項` は `<PROHIBITIONS>` へ原文で、`## 判断の基準`・`## 並行している委譲` は `<SCOPE>` へ担当領域の要約と並べて原文で渡す）。収束し、見送り理由（禁止事項、grant 変更を含む PR＝`pr-automerge` の規約等）が無ければ `pr-automerge` へ収束行の `head_sha` / `last_seen` / `approve_gate` を渡して自律 merge する。見送る場合は `pr-automerge` を呼ばず理由を手順 6 で報告する。
+   - **PR 作成**: 既定は `my-create-pr` skill（生の `gh pr create` は base 決定・3 点 diff・`--base` 明示を迂回するため不可。実例: dotrc/docs/incidents/raw-gh-pr-create-bypassed-skill.md）。**ただし実行先 repo がブランチ名等で PR 作成レーンを定めているならそちらを優先する**（重複 PR 防止）。**PR は委譲された branch から出す**（別 branch が要るなら作成前に報告して止まる。`agent-queue` picker の branch 解決を壊さないため。`src/agent-queue/README.md`「PR 番号の解決」）。
+   - **レビュー→マージ**: `pr-review-loop` を呼ぶ（`## 判断の基準`・`## 並行している委譲` は `<SCOPE>` へ担当領域の要約と並べて原文で渡す）。収束し、見送り理由（grant 変更を含む PR＝`pr-automerge` の規約）が無ければ `pr-automerge` へ収束行の `head_sha` / `last_seen` / `approve_gate` を渡して自律 merge する。見送る場合は `pr-automerge` を呼ばず理由を手順 6 で報告する。
    - **既存 PR 対応の委譲（「既存 PR #N の指摘への対応。新しい PR は作らない」）**: 新 PR は作らず既存 branch へ push し PR #N へ `pr-review-loop` → `pr-automerge` を呼ぶ。
      - **最初の push より前に `gh-automerge --disable <N>` を実行する**（前周回の auto-merge によるレビュー前誤マージ防止。`--disable` を忘れると逆に有効化される。実例: dotrc/docs/incidents/automerge-fired-during-followup-review.md）。exit 0 は続行（既に無効でも 0）、exit 3（merge/close 済み）およびその他非 0 は push せず中断して委譲元へ報告。merge を見送る場合は無効のまま残る旨を報告。
      - **最初の push より前に** `gh pr view <N> --json headRefOid --jq .headRefOid` を記録し、`pr-review-loop` へ `--since <sha>` を渡す（増分のみ専門レビュー。実例: dotrc/docs/incidents/rereview-reruns-specialist-review.md）。ただし前周回の収束を委譲プロンプトや PR 情報で確かめられない・未収束（修正役の最終 commit 未判定を含む）・別主体 push の形跡・head 取得失敗または空のときは `--since` を付けず全体レビューにし（未レビュー commit の抜け防止）、取得失敗・空のときは理由をサマリに書く。
@@ -63,13 +63,13 @@ description: worktree に委譲されたタスクを実装→merge で完遂す�
 
 5. **自己内省（末尾ハーネス）**: 手順 4 から戻ったら（未収束・merge 見送り・`pr-automerge` 停止など停止理由を問わず）、委譲プロンプトにスキップ明示が無い限り `harness-from-retrospective` を呼ぶ（**観測の起票まで・無ければ no-op、実装はしない**。消化は `docs/design/agent-issue-workflow.md`「流れ」の経路）。
 
-6. **委譲元への報告**: `## 委譲元`（`報告先 name: <name>`）があれば SendMessage で報告する（送信失敗は無視して終了処理続行）。
-   - **異種委譲・`agy` 委譲**（`## 委譲元` に `delegator session: <sid>` がある）: `.delegate/report.md` への書き出しと `agent-queue memo` に加え、`agent-queue send --to <sid> --kind report|question|blocked --report .delegate/report.md -- "<1行要約>"` で完了・不足・中断を送る（Claude 同士の SendMessage 経路はそのまま）。
+6. **委譲元への報告**: `## 委譲元` があれば報告する。Claude 同士（`報告先 name:` のみ）は SendMessage（送信失敗は無視して終了処理続行）、`agy` または異種委譲（`delegator session:` 付き）は `.delegate/report.md` に構造化報告を書き `agent-queue memo` で要約と PR URL を記録する。
+   - **異種委譲・`agy` 委譲の通知**（`delegator session: <sid>` がある）: 上に加え、`agent-queue send --to <sid> --kind report|question|blocked --report .delegate/report.md -- "<1行要約>"` で完了・不足・中断を委譲元の受信トレイへ送る（Claude 同士の SendMessage 経路はそのまま）。
    - **完了**: PR URL・review 収束と auto-merge 成否（見送り理由）を 1〜3 行、起票した観測 URL、「判断した点」、`pr-review-loop` の `follow-up:` 候補（正しい値つき）を短く添える。
    - **不足**: 手順 1 のとおり質問を送って待機。
    - **中断**: `pr-review-loop` / `pr-automerge` の停止理由をそのまま載せる。
-   - **添付ファイル**: worktree 内 `.delegate/` に置き相対パスで報告する（`claude-worktree` が `info/exclude` 登録済みのため `git-reap-gone` の clean 判定を塞がず、委譲元からも読める）。
-   - **permission 承認**: 委譲元に代行を求めず（cross-session permission laundering 禁止）、ブロックしたまま人間の `claude attach` を待つ。
+   - **添付ファイル**: worktree 内 `.delegate/` に置き相対パスで報告する（`agent-worktree` が `info/exclude` 登録済みのため `git-reap-gone` の clean 判定を塞がず、委譲元からも読める）。
+   - **permission 承認**: 委譲元に代行を求めず（cross-session permission laundering 禁止）、ブロックしたまま人間の attach（`claude attach` / `gts`）を待つ。
 
 ## 不変条件
 
