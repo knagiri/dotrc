@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Functional tests for bin/claude-hook-git-guard. Every fixture repo is made
+# Functional tests for bin/claude-hook-main-branch-guard. Every fixture repo is made
 # with `git init` under a mktemp dir. Each case feeds a PreToolUse hook input
 # on stdin and checks the permissionDecision that comes back ("none" when the
 # hook prints nothing).
 #
-# $CLAUDE_HOOK_GIT_GUARD_BIN overrides the script under test, which is how the
+# $CLAUDE_HOOK_MAIN_BRANCH_GUARD_BIN overrides the script under test, which is how the
 # discrimination check is run (point it at a mutated copy).
 set -u
 
@@ -12,7 +12,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=test/lib/sandbox.sh
 . "$here/lib/sandbox.sh"
 sandbox_assert
-src="${CLAUDE_HOOK_GIT_GUARD_BIN:-$here/../bin/claude-hook-git-guard}"
+src="${CLAUDE_HOOK_MAIN_BRANCH_GUARD_BIN:-$here/../bin/claude-hook-main-branch-guard}"
 fail=0
 
 tmp="$(mktemp -d)"
