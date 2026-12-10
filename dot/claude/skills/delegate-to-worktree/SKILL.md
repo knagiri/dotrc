@@ -191,8 +191,7 @@ allowed-tools: Bash(agent-worktree *), Bash(agent-stop-bg *), Bash(git worktree 
      を実行してよい。委譲先を止めてから実行するのは、merge 後も自己内省を続けている委譲先の
      worktree を消さないため。PR が未 merge ならブランチは `[gone]` でなく skip されるだけなので、
      完了報告を受けた時点で一度実行し、PR 監視で merge を受けて起こされたときも同じく実行する。
-     未統合・dirty・使用中のものは消さないので、残ったら報告に添える。cwd がそのブランチの repo で
-     ない場合（`--global` 委譲等）は実行せず、対象 repo での実行をユーザーに案内する。worktree 内の
+     未統合・dirty・使用中のものは消さないので、残ったら報告に添える。worktree 内の
      ignored ファイル（`.delegate/` 等）は remove で一緒に消えるので、委譲 worktree は使い捨てとして
      扱い、残したい成果物は報告を受けた時点で読む。挙動の詳細は
      `dotrc/docs/design/claude-tmux-worktree.md`「委譲 worktree の後片付け」。
@@ -237,7 +236,7 @@ allowed-tools: Bash(agent-worktree *), Bash(agent-stop-bg *), Bash(git worktree 
 ## `agent-worktree` の使い方
 
 ```
-agent-worktree [--agent claude|agy] [--global] [--tmux] [--model <tier|name>] [--seed <path>]... <name> [-b <branch>] [-- <prompt...>]
+agent-worktree [--agent claude|agy] [--tmux] [--model <tier|name>] [--seed <path>]... <name> [-b <branch>] [-- <prompt...>]
 ```
 
 settings で allow 済み（`agent-worktree` / `agent-stop-bg`。旧名 `claude-*` は互換 symlink）なので承認なしで実行できる。各挙動の設計理由は
@@ -260,10 +259,9 @@ settings で allow 済み（`agent-worktree` / `agent-stop-bg`。旧名 `claude-
   `agent-queue memo` で報告する。permission 承認だけはこの経路に乗らず、人間が attach して行う。
 - **`--model <tier|name>`**: 起動する agent のモデルを固定する。tier 名（`heavy` / `standard` / `light`）は
   対象 agent ごとのモデルへ解決され、具体モデル名・alias はそのまま渡される。省略すると継承した既定モデルのまま。
-- **`--global`**: worktree の基準 repo を、cwd の repo ではなく `agent-worktree` 自身が置かれて
-  いる repo（symlink 解決後。= dotrc）にする。無関係な project で作業中に dotrc のグローバル
-  harness（rules / skills / bin）を切りたいときに使う。`--seed` のコピー元は cwd の checkout の
-  まま。旧名 `--self` も deprecated alias として動く。
+- **repo をまたぐ作業**: 委譲先は cwd の repo に作られ、委譲元の子になる。別 repo（他 repo の
+  session から見た dotrc のグローバル harness を含む）の作業は委譲せず、`spin-off-session`
+  （`agent-spinoff --global`）で独立 session に切り出す（理由は同 skill「振り分け」）。
 - **`--seed <path>`**（繰り返し可）: 現 checkout の `<path>` を新 worktree の同じ相対位置へコピー
   する。存在しない／checkout 外の seed は worktree 作成前に fail する。
 - **`.claude/worktree-seed` / `.agent/worktree-seed`**: 現 checkout のこれら（1 行 1 パス、repo root からの相対。行頭
