@@ -345,9 +345,10 @@ merge 済みの委譲 worktree とブランチは、手作業の `git worktree r
 - **トリガーは推論せず `[gone]` 状態**。リモートが merge 時にブランチを削除 → `git fetch --prune`
   （スクリプト冒頭で自動実行）で local が `[gone]` 化する、という権威ある外部イベントだけを完了の
   合図にする。`--no-fetch` で冒頭 fetch を抑制できる（呼び出し側／cron が fetch を制御する場合）。
-- **HEAD にもローカル統合先にも依存しない**。統合の判定は `origin/HEAD`（通常 `origin/main`）だけを
+- **HEAD にもローカル統合先にも依存しない**。統合の判定は `origin/HEAD`（未設定なら `origin/main`）を
   基準にするので、その repo のどの worktree から・どのブランチを checkout した状態でも実行できる
-  （今いる worktree とそのブランチだけは消さない）。`git branch -d` は「upstream があればそれ、無ければ
+  （今いる worktree とそのブランチだけは消さない）。どちらも無い repo に限り、ローカルの `main` を
+  基準にする。`git branch -d` は「upstream があればそれ、無ければ
   HEAD」でしか判定できず、`[gone]` ブランチは必ず HEAD 基準に落ちる。これを使うと HEAD を統合先に固定し、ローカル統合先を
   fast-forward させる必要が出て、linked worktree から実行できず、main checkout が dirty で ff できない
   ときは merge 済みブランチが全部 skip される。そこで削除は gate を通した後の
