@@ -54,7 +54,12 @@ description: worktree に委譲されたタスクを実装→merge で完遂す�
    **PR 本文に載せる実測値は報告時点の HEAD で測り直す**（整形・lint 修正後のズレ防止）。
 
 4. **review→merge**:
-   - **PR 作成**: 既定は `my-create-pr` skill（生の `gh pr create` は base 決定・3 点 diff・`--base` 明示を迂回するため不可。実例: dotrc/docs/incidents/raw-gh-pr-create-bypassed-skill.md）。**ただし実行先 repo がブランチ名等で PR 作成レーンを定めているならそちらを優先する**（重複 PR 防止）。**PR は委譲された branch から出す**（別 branch が要るなら作成前に報告して止まる。`claude-queue` picker の branch 解決を壊さないため。`src/claude-queue/README.md`「PR 番号の解決」）。
+   - **人の承認が要る変更を分ける**（`gh-request-approval --enabled` が exit 0 の repo のみ。それ以外は bot approve が無いので分けない）: PR 作成の前に commit を push し、`gh-request-approval --preview <push した HEAD の SHA>` を掛ける。人の承認が要るパスが 1 行 1 件（`<path><TAB><理由>`）で出る。末尾が `/` の行は `dot/` 配下のディレクトリで、そこへのファイルの追加・削除が該当する。終了コードは 0 = 該当なし、4 = 該当あり、1 = 判定できない（4 と同じ扱い）。出力と終了コードの正典は `bin/gh-request-approval` のヘッダ。1 本の PR に該当ファイルが混ざると PR 全体が人の merge 待ちになるので、該当部分だけを別 PR に分け、残りを bot approve と auto-merge で流す。
+     - **0**: 1 本の PR にする。
+     - **4 で、該当しないファイルもある**: 該当ファイルの変更だけの**人の PR** と、それ以外の **bot の PR** の 2 本に分ける。順序は依存で決める。bot の PR が人の PR の変更に依存しないなら（典型は新しいラッパー本体＝bot の PR → その allow 追加＝人の PR）、bot の PR を先に main へ入れ、人の PR は main から切る。依存するなら bot の PR を人の PR に積む（merge は人の PR の後になる）。分けた後、それぞれの branch の push 済み HEAD に preview を掛け直し、bot の PR が 0 になることを確かめる。
+     - **全ファイルが該当、1、または分けると片方が単独で壊れる**（テストが落ちる、意味をなさない。該当ファイルの変更を検証するテストが bot 側へ離れる場合を含む）: 人の PR 1 本にし、分けなかった理由（またはテスト等を人の PR に残した理由）を PR 本文に書く。
+     - 人の PR は `pr-review-loop` で収束させ、`pr-automerge` を呼ばず報告して止まる。
+   - **PR 作成**: 既定は `my-create-pr` skill（生の `gh pr create` は base 決定・3 点 diff・`--base` 明示を迂回するため不可。実例: dotrc/docs/incidents/raw-gh-pr-create-bypassed-skill.md）。**ただし実行先 repo がブランチ名等で PR 作成レーンを定めているならそちらを優先する**（重複 PR 防止）。**PR は委譲された branch から出す**（別 branch が要るなら作成前に報告して止まる。`claude-queue` picker の branch 解決を壊さないため。`src/claude-queue/README.md`「PR 番号の解決」）。ただし上の分割で 2 本にするときは、先に main へ入る側を委譲された branch から出し、もう一方は新しい branch（`<委譲された branch>-<用途>`）から出して、その PR の URL を手順 6 で報告する（picker が追うのは委譲された branch の PR だけ）。
    - **レビュー→マージ**: `pr-review-loop` を呼ぶ（`## 禁止事項` は `<PROHIBITIONS>` へ原文で、`## 判断の基準`・`## 並行している委譲` は `<SCOPE>` へ担当領域の要約と並べて原文で渡す）。収束し、見送り理由（禁止事項、grant 変更を含む PR＝`pr-automerge` の規約等）が無ければ `pr-automerge` へ収束行の `head_sha` / `last_seen` / `approve_gate` を渡して自律 merge する。見送る場合は `pr-automerge` を呼ばず理由を手順 6 で報告する。
    - **既存 PR 対応の委譲（「既存 PR #N の指摘への対応。新しい PR は作らない」）**: 新 PR は作らず既存 branch へ push し PR #N へ `pr-review-loop` → `pr-automerge` を呼ぶ。
      - **最初の push より前に `gh-automerge --disable <N>` を実行する**（前周回の auto-merge によるレビュー前誤マージ防止。`--disable` を忘れると逆に有効化される。実例: dotrc/docs/incidents/automerge-fired-during-followup-review.md）。exit 0 は続行（既に無効でも 0）、exit 3（merge/close 済み）およびその他非 0 は push せず中断して委譲元へ報告。merge を見送る場合は無効のまま残る旨を報告。
