@@ -1118,6 +1118,14 @@ else
   echo "FAIL: injected block is not in the prompt argv element"; fail=1
 fi
 
+# Claude -> Claude keeps the SendMessage return channel: no inbox notification
+# (`agent-queue send`) and no `delegator session:` line is injected.
+if ! grep -Fq 'agent-queue send' "$log" && ! grep -Fq 'delegator session:' "$log"; then
+  echo "ok: Claude -> Claude delegation does not inject agent-queue send"
+else
+  echo "FAIL: Claude -> Claude injected the inbox notification"; sed 's/^/  argv| /' "$log"; fail=1
+fi
+
 # No claude ancestor (a human running the script from a plain shell) -> nothing
 # is injected and no report-to line is printed. Silence is correct here: there
 # is no delegator to report to.
@@ -1582,6 +1590,16 @@ else
   echo "FAIL: --agent agy unattended rc=$rc out=$out"; sed 's/^/  argv| /' "$agy_tmux_log" 2>/dev/null; fail=1
 fi
 
+# agy -> agy with a delegator session id: the prompt also tells the child to
+# notify the parent's inbox with `agent-queue send --to <delegator_sid>`.
+if grep -Fq 'agent-queue send --to aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001 --kind report --report .delegate/report.md' "$agy_tmux_log" \
+   && grep -Fq -- '--kind question' "$agy_tmux_log" \
+   && grep -Fq -- '--kind blocked' "$agy_tmux_log"; then
+  echo "ok: agy delegation injects agent-queue send to the delegator session"
+else
+  echo "FAIL: agy delegation lacks agent-queue send"; sed 's/^/  argv| /' "$agy_tmux_log" 2>/dev/null; fail=1
+fi
+
 if ! grep -qE '^(ANTIGRAVITY_CONVERSATION_ID|ANTIGRAVITY_TRAJECTORY_ID|AGENT_DELEGATOR_SESSION_ID)=' "$agy_tmux_env" \
    && grep -qxF "ANTIGRAVITY_APP_DATA_DIR=$tmp/custom-app" "$agy_tmux_env"; then
   echo "ok: --agent agy strips caller ANTIGRAVITY_* on outer tmux while preserving ANTIGRAVITY_APP_DATA_DIR"
@@ -1675,7 +1693,8 @@ out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
     CLAUDE_STUB_ROSTER="$emptyroster" \
     CLAUDE_CODE_SESSION_ID="11111111-2222-3333-4444-555555555555"
   "$wt" --agent agy fromnameless -- "cross to agy"; } 2>&1)"; rc=$?
-if [ "$rc" -eq 0 ] && grep -Fxq 'AGENT_DELEGATOR_SESSION_ID=11111111-2222-3333-4444-555555555555' "$nameless_agy_log"; then
+if [ "$rc" -eq 0 ] && grep -Fxq 'AGENT_DELEGATOR_SESSION_ID=11111111-2222-3333-4444-555555555555' "$nameless_agy_log" \
+   && grep -Fq 'agent-queue send --to 11111111-2222-3333-4444-555555555555 --kind report' "$nameless_agy_log"; then
   echo "ok: nameless Claude -> agy still passes CLAUDE_CODE_SESSION_ID for auto-link"
 else
   echo "FAIL: nameless Claude -> agy rc=$rc out=$out"; sed 's/^/  argv| /' "$nameless_agy_log" 2>/dev/null; fail=1

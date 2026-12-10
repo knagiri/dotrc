@@ -669,6 +669,11 @@ elif [ -n "$delegator" ] || [ -n "$delegator_sid" ]; then
 delegator session: ${delegator_sid}"
   report_block="${report_block}
 完了時は .delegate/report.md に構造化報告を書き、agent-queue memo で要約と PR URL を記録すること。"
+  # With a delegator session id, also notify the parent's inbox so a live
+  # parent blocked in `agent-queue wait` wakes up and a hibernated one is
+  # resumed by `agent-queue watch` (docs/design/agent-queue-inbox.md).
+  [ -z "$delegator_sid" ] || report_block="${report_block}
+あわせて agent-queue send --to ${delegator_sid} --kind report --report .delegate/report.md -- \"<1行要約>\" で委譲元へ通知すること（不足・質問は --kind question、中断は --kind blocked で同様に送る）。"
   prompt="${prompt}
 
 ${report_block}"
