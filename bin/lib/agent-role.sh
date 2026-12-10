@@ -21,6 +21,12 @@
 #   AGENT_MODEL_AGY_STANDARD    default: gemini-4-neon-medium
 #   AGENT_MODEL_AGY_LIGHT       default: gemini-4-hydrogen-medium
 #
+# Model tier ranking (strongest to lightest): ultra > heavy > standard > light.
+# Family capability rankings used for the builtin defaults:
+#   - claude: fable > opus > sonnet > haiku
+#   - agy (Gemini 4): carbon > neon > hydrogen (ordered further by thinking
+#     level: xhigh > high > medium > low; verify IDs with `agy models`).
+#
 # Allowed values for AGENT_ROLE_<ROLE>: claude | agy | inherit | opposite.
 # Allowed values for AGENT_DEFAULT and an explicit --agent override: claude | agy.
 #
