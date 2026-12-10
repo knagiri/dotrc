@@ -36,7 +36,7 @@ $ rg -n 'seed_top|outside' bin/claude-worktree   # 抜粋
 ```
 
 `--seed` は cwd の checkout 内のパスだけを受け付け（外なら exit 1）、tracked かどうかを問わず
-`cp -a` で新 worktree の同じ相対位置へ写す。したがって patch は checkout 内に置いて渡し、
+`cp -a` で新 worktree の同じ相対位置へ写す。したがって patch は checkout 内の gitignore 済みパスに置いて渡し（未 ignore だと委譲先でも untracked のまま残る）、
 委譲先の起動後に main checkout から消す必要がある。
 
 ## 一般化した失敗の型
