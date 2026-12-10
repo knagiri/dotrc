@@ -19,7 +19,6 @@
       "Bash(echo *)",
       "Bash(sed *)",
       "Bash(awk *)",
-      "Bash(xargs *)",
       "Bash(sort *)",
       "Bash(uniq *)",
       "Bash(wc *)",
