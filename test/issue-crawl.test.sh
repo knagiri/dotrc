@@ -304,7 +304,7 @@ else echo "FAIL: observation body leaked into the delegation prompt"; fail=1; fi
 # claude-worktree call must still start in the repo root. The main run is
 # repeated afterwards so the checks below see its calls again.
 rm -f "$calls.pwd"
-( cd "$tmp" && run )
+( cd "$tmp" && run; exit "$rc" ); rc=$?
 want_root="$(git -C "$here/.." rev-parse --show-toplevel)"
 if [ "$rc" -eq 0 ] && [ -s "$calls.pwd" ] \
   && [ "$(sort -u "$calls.pwd")" = "$want_root" ]; then
