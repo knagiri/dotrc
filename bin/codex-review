@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# codex-review <PR#> <perspective>[,<perspective>...] [<prohibitions-file>] [--since <sha>] --
+# codex-review <PR#> <perspective>[,<perspective>...] [--since <sha>] --
 # run one codex review of a pull request covering every given specialist
 # perspective, and print its findings.
 # codex-review --new-dir -- create a fresh scratch dir and print its path.
@@ -29,10 +29,6 @@ set -euo pipefail
 # `sort -V` in the plugin cache is used (which assumes semver-style directory
 # names and may be a stale version; stderr says which). code-simplifier is
 # refused: that agent rewrites code rather than reporting on it.
-# <prohibitions-file>, if given, is copied verbatim into the prompt as
-# constraints the reviewer must keep. It must live under /tmp or
-# ~/.claude/jobs (see the check below); a file inside a dir made by --new-dir
-# always does.
 #
 # --new-dir (no other argument) prints the resolved path of a new dir as one
 # line. With CLAUDE_JOB_DIR set, it is <CLAUDE_JOB_DIR>/tmp/codex-review.XXXXXX
@@ -76,7 +72,8 @@ set -euo pipefail
 # --increment <PR#> <sha> <dir> computes that increment and writes it, without
 # running codex: <dir>/increment.diff (the diff) and <dir>/increment.files (its
 # changed paths, one per line, `git diff --name-only`). <dir> must be an existing
-# directory under /tmp or ~/.claude/jobs (a dir made by --new-dir always is). It
+# directory under /tmp or ~/.claude/jobs (a dir made by --new-dir always is; the
+# roots are not read from TMPDIR / CLAUDE_JOB_DIR / CLAUDE_CONFIG_DIR). It
 # resolves <sha> like --since and prints nothing on stdout. Exit 0: the increment
 # is non-empty and both files are written. Exit 8: the increment is empty (not a
 # failure; stderr ends with `codex-review: increment: empty`, and neither file
@@ -278,20 +275,18 @@ set -euo pipefail
 # through either. The scoped variant also sends local files: only convention
 # files under the checkout root and rules under <config>/rules/ (see "Prompt
 # variant"), so CLAUDE_CONFIG_DIR can also choose which rules go. For the same
-# reason those two inputs choose dirs the sandbox may read (see "Sandbox"). The
-# prohibitions roots are not read from the environment, but that is not the same
-# as being unaffected by it (see CLAUDE_CONFIG_DIR below).
+# reason those two inputs choose dirs the sandbox may read (see "Sandbox").
 #
 # Environment:
 #   CODEX_REVIEW_PLUGIN_ROOT  directory holding the plugin's version dirs; used
 #     only when installed_plugins.json has no entry
 #     (default <config>/plugins/cache/claude-plugins-official/pr-review-toolkit)
 #   CLAUDE_CONFIG_DIR         the <config> above (default ~/.claude). The
-#     prohibitions root is $HOME/.claude/jobs; it does not follow
-#     CLAUDE_CONFIG_DIR, TMPDIR or CLAUDE_JOB_DIR (see the check below). It does
-#     derive from $HOME.
+#     temp root $HOME/.claude/jobs does not follow
+#     CLAUDE_CONFIG_DIR, TMPDIR or CLAUDE_JOB_DIR (see under_temp_root below). It
+#     does derive from $HOME.
 #   CLAUDE_JOB_DIR            where --new-dir creates its dir, when it resolves
-#     under one of the prohibitions roots (otherwise stderr says so and /tmp is used)
+#     under one of the temp roots (otherwise stderr says so and /tmp is used)
 #   CODEX_REVIEW_TIMEOUT      seconds before codex is killed (default 900)
 #
 # Requires gh, jq and codex.
@@ -307,7 +302,7 @@ fail() {
   exit "$1"
 }
 usage() {
-  echo "usage: codex-review <PR-number> <perspective>[,<perspective>...] [<prohibitions-file>] [--since <sha>]" >&2
+  echo "usage: codex-review <PR-number> <perspective>[,<perspective>...] [--since <sha>]" >&2
   echo "       codex-review --new-dir" >&2
   echo "       codex-review --increment <PR-number> <sha> <dir>" >&2
   echo "  perspective: ${perspectives// / | }" >&2
@@ -335,9 +330,9 @@ under_temp_root() {
 if [ "${1:-}" = --new-dir ]; then
   [ $# -eq 1 ] || fail 1 usage "--new-dir takes no other arguments"
   # <CLAUDE_JOB_DIR>/tmp when it resolves under a temp root (then the job's
-  # deletion removes it), else /tmp. Either way a prohibitions file written into
-  # the new dir is accepted by the check below. A CLAUDE_JOB_DIR that is set but
-  # unusable is never skipped silently: the reason goes to stderr, then /tmp.
+  # deletion removes it), else /tmp. Either way the new dir is accepted as
+  # --increment's <dir>. A CLAUDE_JOB_DIR that is set but unusable is never
+  # skipped silently: the reason goes to stderr, then /tmp.
   if [ -n "${CLAUDE_JOB_DIR:-}" ]; then
     jt="$CLAUDE_JOB_DIR/tmp"
     if ! under_temp_root "$CLAUDE_JOB_DIR"; then
@@ -444,8 +439,8 @@ while [ $# -gt 0 ]; do
   esac
 done
 set -- "${posargs[@]+"${posargs[@]}"}"
-[ $# -eq 2 ] || [ $# -eq 3 ] || usage 1
-pr="$1"; plist="$2"; prohib="${3:-}"
+[ $# -eq 2 ] || usage 1
+pr="$1"; plist="$2"
 if [[ ! "$pr" =~ ^[0-9]+$ ]]; then
   fail 1 usage "PR number must be numeric (got: $pr)"
 fi
@@ -479,25 +474,6 @@ for p in "${req[@]}"; do
   case "$seen" in *" $p "*) fail 1 usage "perspective given twice: $p" ;; esac
   seen="$seen$p "
 done
-if [ -n "$prohib" ]; then
-  case "$prohib" in -*) fail 1 usage "flags are not accepted (got: $prohib)" ;; esac
-  [ -f "$prohib" ] && [ -r "$prohib" ] \
-    || fail 1 usage "cannot read prohibitions file: $prohib"
-  # The file's content is sent to codex verbatim. Since the command is
-  # allowlisted, accepting any path would let a caller ship an arbitrary local
-  # file (a token file, say) to a third party without approval. Only a file
-  # under one of two temp roots is accepted (under_temp_root): /tmp and
-  # $HOME/.claude/jobs (the default scratch location of background jobs when
-  # CLAUDE_CONFIG_DIR is unset; with it set, jobs live elsewhere and use /tmp).
-  #
-  # The file is opened once (fd 3) and both the check and the copy use that
-  # descriptor, so replacing the path with a symlink after the check cannot change
-  # what is sent. /proc/self/fd is Linux-specific; where it is missing the check
-  # fails closed.
-  exec 3<"$prohib" || fail 1 usage "cannot read prohibitions file: $prohib"
-  under_temp_root /proc/self/fd/3 \
-    || fail 1 usage "prohibitions file must be under /tmp or ~/.claude/jobs (got: $prohib)"
-fi
 command -v jq >/dev/null 2>&1 || fail 6 setup "jq is not installed"
 libdir="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib"
 # The schema check after codex runs loads this module; a missing or broken one
@@ -516,12 +492,6 @@ gh_mise_use "$root"
 
 tmp="$(mktemp -d)" || fail 6 setup "cannot create a scratch dir"
 trap 'rm -rf "$tmp"' EXIT
-# Copy the prohibitions from the descriptor that was checked (not by path), so
-# swapping the path after the check cannot change what is sent.
-if [ -n "$prohib" ]; then
-  cat <&3 >"$tmp/prohib"
-  exec 3<&-
-fi
 # The schema codex is given: the shared one with the perspective narrowed to the
 # requested ones, so a finding cannot name a perspective that was not asked for.
 schema="$tmp/schema.json"
@@ -963,11 +933,6 @@ better; do not copy those ratings into severity_label. Write a priority there
 instead, with 1 as the highest.
 
 EOF
-  if [ -n "$prohib" ]; then
-    printf '## Prohibitions\n\nThese are constraints you must keep, not information. Do not perform any operation listed here, not even to verify something.\n\n'
-    cat "$tmp/prohib"
-    printf '\n'
-  fi
   printf '## Perspectives\n\n'
   printf 'Review the PR from every perspective defined below, each as thoroughly as if it were the only one: do not let one perspective crowd out another. Set `perspective` in each finding to the name of the perspective it was found under. Report a problem once, under the perspective that fits it best. Where a definition says to look at unstaged changes or `git diff`, review the attached PR diff instead.\n\n'
   for p in "${req[@]}"; do

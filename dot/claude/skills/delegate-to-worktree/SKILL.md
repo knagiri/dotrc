@@ -45,26 +45,8 @@ allowed-tools: Bash(agent-worktree *), Bash(agent-stop-bg *), Bash(git worktree 
 - **委譲先（B）のモデルは上位 tier `--model heavy` で固定する。** `agent-worktree` が対象 agent に応じて
   具体モデル（`claude`=`opus` / `agy`=`gemini-4-neon-high`、設定上書き可）へ解決する。長時間の agentic
   実行を担う役なので、呼び出し元セッションのモデルを継承させない。
-- **破壊的・不可逆・外向きの操作でスコープ外のものがあれば、プロンプトの `## 禁止事項` 節に
-  必ず書く。** 例: 本番リソースを触らない、実データ（issue・PR・外部サービスの record 等）を
-  作らない、外部へ送信しない。該当が無ければ節ごと省略してよい。単発の委譲でも書く。
-  委譲先とその subagent は fresh context なので、委譲元の会話にしか無い制約は知り得ず、
-  破壊的な制約は書き漏れがそのまま事故になる。書いた節は `implement-and-review` が実装役・
-  レビュー役・修正役・専門レビュー agent へ転記する（同 skill 手順 2・手順 4）。制約として転記
-  されるので、破壊的・不可逆・外向きの操作に限り、他の用途（並列委譲の担当領域等）を混ぜない。
-  節名は `禁止事項` で固定する。強度を名前に埋め込むと、後から非目標（やらないこと）を書く節を
-  足したときに意味が被るため。
-  **禁止事項には、settings の deny（repo・global）・CLAUDE.md 等の doc・global の rule が既に
-  担保していない、このタスク固有の制約だけを書く。** それらは委譲先も読み込み、deny は harness
-  が強制するので、書き写しても効き目は増えない。書き写すと要約の過程で境界が広がり、repo の
-  手順が要る操作（実値を持たない git 管理下のテンプレート（`.env.ci` 等）を source する等）まで
-  塞いで、人間不在の委譲先を板挟みで止める。
-  実例: dotrc/docs/incidents/delegate-prohibition-not-propagated.md
-  実例: dotrc/docs/incidents/delegate-prohibition-broader-than-repo.md
-- **複数を並列委譲するときは、各プロンプトに他の委譲が並行していることと、その担当領域を
-  伝える。** 上の `## 禁止事項` とは別の `## 並行している委譲` 節に書く。他の委譲の担当領域は
-  編集の禁止ではなく情報で、`## 禁止事項` に書くと転記先が制約として読むため（破壊的操作は上の
-  不変条件、担当領域はここ、と分担して二重管理を避ける）。
+- **複数を並列委譲するときは、各プロンプトの `## 並行している委譲` 節に、他の委譲が並行して
+  いることとその担当領域を伝える。** 担当領域は編集の禁止ではなく情報として渡す。
   触ってよいファイルを列挙し、列挙外の編集を禁じる形は採らない。委譲元は着手前に
   触るファイルを予測しきれず、実装中に隣接ファイルの修正が必要になるのは常態なので、禁止リストは
   守れないか、守ると必要な修正が落ちる。どちらに転んでも制約として機能しない。代わりに次の 2 つで担う。
@@ -79,7 +61,7 @@ allowed-tools: Bash(agent-worktree *), Bash(agent-stop-bg *), Bash(git worktree 
   HOW に無い論点を決める材料が無く、既存の方針から導ける論点まで人間の判断待ちとして返してくる。
   ADR のように論点のほぼ全部が設計判断の doc では特に多い。
   この節は `implement-and-review` が実装役へ転記し、レビュー役へは `pr-review-loop` の `<SCOPE>` 経由で
-  届ける（`implement-and-review` 手順 2・手順 4）。破壊的操作の制約ではないので `## 禁止事項` には混ぜない。
+  届ける（`implement-and-review` 手順 2・手順 4）。
   実例: dotrc/docs/incidents/delegate-escalates-derivable-decisions.md
 - **add-only 例外**: 「worktree だけ作って」など、明示的に初期タスクを伴わない要求の
   ときに限り `--` 無しで呼ぶ。判断に迷ったら session 起動を選ぶ。
@@ -111,8 +93,7 @@ allowed-tools: Bash(agent-worktree *), Bash(agent-stop-bg *), Bash(git worktree 
 
    - `gh-issue-read view <N> --json title,body` の body をそのまま手順 2 の `## やること（WHAT）` /
      `## 設計（HOW）` として畳む。issue template の `## やること（WHAT）` / `## 設計（HOW）` は手順 2 の雛形と
-     一致させてあるので加工は要らない。issue template に `## 禁止事項` は無いので、該当する
-     破壊的操作があれば委譲元が書き足す。
+     一致させてあるので加工は要らない。
    - `<name>` と `-b <branch>` は `task-<N>-<slug>`。issue と PR の対応は branch 名だけが担う
      （merge 後は crawler が `task-<N>-*` の PR の merge を見て close する。dotrc 以外の repo が
      対象なら人が close する）。`<slug>` は issue の title をそのまま写さず、勤務先由来の具体名を
@@ -170,9 +151,6 @@ allowed-tools: Bash(agent-worktree *), Bash(agent-stop-bg *), Bash(git worktree 
 
    ## 判断の基準
    <ユーザーと合意した上位の方針と、委譲先が自分で決めてよい範囲。該当が無ければ節ごと省略（不変条件参照）>
-
-   ## 禁止事項
-   <スコープ外の破壊的・不可逆・外向きの操作。該当が無ければ節ごと省略（不変条件参照）>
 
    ## 並行している委譲
    <並列委譲のときだけ。他の委譲が並行していることと、その担当領域（情報であって禁止ではない）>

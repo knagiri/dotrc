@@ -360,7 +360,16 @@ merge 済みの委譲 worktree とブランチは、手作業の `git worktree r
   checkout・rebase（head-name と `rebase-merge/update-refs`）・bisect 中でない（`git branch -d` の
   保護のうちこの範囲を自前で持つ。worktree 一覧が読めない・worktree を admin dir に対応付けられない・状態ファイルが読めない場合は使用中として skip する。worktree を消した
   後、削除直前にも引き直す）、③紐づく worktree が今いる worktree でない、④その worktree が clean で
-  ディレクトリが残っている。裸ブランチ（worktree 無し）は①②で判定する。統合先そのものは対象にしない。
+  ディレクトリが残っている、⑤その worktree の `refs/worktree/stash`（`git-wt-stash` の entry。main
+  working tree から見た名前は `worktrees/<id>/refs/worktree/stash`）が無い。⑤は per-worktree ref が
+  worktree の git dir に置かれ、`git worktree remove` が警告無しに一緒に消すため。有無を判定できない
+  ときも②と同じく skip し、skip 時は `git-wt-stash list` で確かめるよう案内する。ディレクトリが無い
+  worktree（④で skip）の `git worktree prune` も同じ ref を消すので、skip 理由は prune の前に中身を
+  確かめるよう案内する。⑤の確認から `git worktree remove` までは `git-wt-stash` と共有する排他 lock を
+  取るので、その間に `git-wt-stash push` は入らない。lock が 5 秒取れなければ sweep をそこで止め、
+  report を出して exit 1 で終わる。素の `git stash` は lock の外である（`docs/design/git-wt-stash.md`
+  「排他 lock」）。
+  裸ブランチ（worktree 無し）は①②で判定する。統合先そのものは対象にしない。
 - **削除は安全形だけ**: `git worktree remove`（`--force` 無し）と、SHA 一致を条件にした
   `git update-ref -d`。条件を欠くもの・git が拒否したものは skip し、何が blocking か report する。
   force にはエスカレートしない。ブランチの reflog と `branch.<name>.*` 設定も `git branch -d` と同様に

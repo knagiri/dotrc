@@ -54,6 +54,19 @@ commit を伴う変更（doc の執筆を含む）は、規模を問わず、ブ
 
 実例: dotrc/docs/incidents/session-designation-read-as-location.md
 
+### 6. stash は `git-wt-stash` で扱う
+
+stash は `git-wt-stash` で扱い、生の `git stash` は permission で deny している。`git stash` の
+スタックは main を含む全 worktree で共有され、ある session の `pop` が別 worktree の entry を
+奪うためである。`git-wt-stash` は worktree 単位で分け、同じ worktree を共有する session（親と
+subagent 等）同士は区別しない。
+
+`git-reap-gone` 以外で worktree を消す前に `git-wt-stash list` で残りを見る（`git worktree remove`
+や、作業 dir を手で消した後の `git worktree prune` は entry を警告無しに消す）。詳細は
+`dotrc/docs/design/git-wt-stash.md`。
+
+実例: dotrc/docs/incidents/shared-stash-popped-by-subagent.md
+
 ### 委譲まわりで常に守ること
 
 手順は `delegate-to-worktree` / `implement-and-review` / `spin-off-session` 各 skill にある。

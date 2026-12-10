@@ -235,10 +235,19 @@ else
   nope "--increment non-ancestor (rc=$rc out=$out err=$err)"
 fi
 
+# <dir> outside /tmp and ~/.claude/jobs is a usage error and nothing is written.
+outdir="$(mktemp -d -p /var/tmp)"
+trap 'sandbox_cleanup; rm -rf "$tmp" "$incdir" "$outdir"' EXIT
+run_once -- --increment 42 "$since_sha" "$outdir"
+if [ "$rc" -eq 1 ] && [ -z "$out" ] && grep -q '^agent-review-once: failure: usage:' <<<"$err" \
+   && [ ! -e "$outdir/increment.diff" ] && [ ! -e "$outdir/increment.files" ]; then
+  pass "--increment rejects a <dir> outside the temp roots without writing"
+else
+  nope "--increment outside dir (rc=$rc out=$out err=$err)"
+fi
+
 # --- review with claude stub -------------------------------------------------
 claude_review_ok='{"type":"result","subtype":"success","is_error":false,"structured_output":{"findings":[{"perspective":"pr-test-analyzer","title":"Missing edge test","detail":"Add test for empty input","severity_label":"Critical Gap (8)","file":"pr.txt","line":2,"confidence":0.9}]},"usage":{"input_tokens":100,"output_tokens":50}}'
-prohib_file="$incdir/prohib.txt"
-printf '%s\n' 'Do not access external APIs.' >"$prohib_file"
 gh_log="$tmp/gh.log"; : >"$gh_log"
 
 run_once \
@@ -248,7 +257,7 @@ run_once \
   AGENT_STUB_ENV="$tmp/claude.env" \
   AGENT_STUB_STDIN="$tmp/claude.prompt" \
   AGENT_STUB_OUT="$claude_review_ok" \
-  -- review --model heavy --since "$since_sha" --prohibitions "$prohib_file" --perspectives pr-test-analyzer,silent-failure-hunter 42
+  -- review --model heavy --since "$since_sha" --perspectives pr-test-analyzer,silent-failure-hunter 42
 
 if [ "$rc" -eq 0 ] \
    && jq -e '.pr == 42 and .agent == "claude" and .model == "opus" and (.perspectives == ["pr-test-analyzer","silent-failure-hunter"]) and (.findings | length == 1) and .findings[0].perspective == "pr-test-analyzer" and .usage.input_tokens == 100' <<<"$out" >/dev/null \
@@ -258,7 +267,7 @@ if [ "$rc" -eq 0 ] \
    && grep -qx -- 'AGENT_QUEUE_IGNORE=1' "$tmp/claude.env" \
    && ! grep -q '^TMUX_PANE=' "$tmp/claude.env" \
    && ! grep -q '^ANTIGRAVITY_CONVERSATION_ID=' "$tmp/claude.env" \
-   && grep -q 'Do not access external APIs.' "$tmp/claude.prompt" \
+   && ! grep -q '^## Prohibitions' "$tmp/claude.prompt" \
    && grep -q '^BEGIN-DATA-[0-9a-f]\{16\}$' "$tmp/claude.prompt" \
    && ! grep -q 'body' "$gh_log"; then
   pass "review via claude: resolves opposite+heavy, read-only tools, strips env, omits PR body, emits codex-compatible JSON"
@@ -320,23 +329,13 @@ for bad_p in "code-reviewer" "code-simplifier" "pr-test-analyzer,pr-test-analyze
   fi
 done
 
-# --- prohibitions outside temp roots (and symlink escape) rejected -----------
-# Use this test file itself (in the checkout, outside /tmp and ~/.claude/jobs,
-# since sandbox.sh places $HOME under /tmp).
-outside_file="$here/agent-review-once.test.sh"
-run_once AGENT_STUB_OUT="$agy_review_ok" -- review --agent agy --prohibitions "$outside_file" 42
-if [ "$rc" -eq 1 ] && [ -z "$out" ] && grep -q '^agent-review-once: failure: usage:' <<<"$err"; then
-  pass "review rejects --prohibitions file outside /tmp and ~/.claude/jobs"
+# --- the removed --prohibitions flag is an unknown flag ----------------------
+printf 'x\n' >"$incdir/old-prohib.txt"
+run_once AGENT_STUB_OUT="$agy_review_ok" -- review --agent agy --prohibitions "$incdir/old-prohib.txt" 42
+if [ "$rc" -eq 1 ] && [ -z "$out" ] && grep -q '^agent-review-once: failure: usage: unknown flag: --prohibitions' <<<"$err"; then
+  pass "review rejects the removed --prohibitions flag as an unknown flag"
 else
-  nope "review prohibitions path check (rc=$rc out=$out err=$err)"
-fi
-
-ln -sf "$outside_file" "$incdir/evil-prohib.txt"
-run_once AGENT_STUB_OUT="$agy_review_ok" -- review --agent agy --prohibitions "$incdir/evil-prohib.txt" 42
-if [ "$rc" -eq 1 ] && [ -z "$out" ] && grep -q '^agent-review-once: failure: usage:' <<<"$err"; then
-  pass "review rejects --prohibitions symlink resolving outside temp roots"
-else
-  nope "review prohibitions symlink escape (rc=$rc out=$out err=$err)"
+  nope "review --prohibitions should be an unknown flag (rc=$rc out=$out err=$err)"
 fi
 
 # --- review --since empty increment -> exit 1 usage --------------------------
@@ -496,6 +495,9 @@ else
   nope "second-opinion via agy failed (rc=$rc out=$out err=$err)"
 fi
 
+# A readable file in the checkout, outside /tmp and ~/.claude/jobs (sandbox.sh
+# places $HOME under /tmp).
+outside_file="$here/agent-review-once.test.sh"
 # Brief outside temp roots (and symlink under /tmp pointing outside temp roots) rejected.
 run_once AGENT_STUB_OUT="$so_agy_ok" -- second-opinion --agent agy "$outside_file"
 if [ "$rc" -eq 1 ] && [ -z "$out" ] && grep -q '^agent-review-once: failure: usage:' <<<"$err"; then
