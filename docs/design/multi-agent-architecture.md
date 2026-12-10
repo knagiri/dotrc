@@ -46,6 +46,21 @@
    - `opposite`: 呼び出し元が `claude` なら `agy`、`agy` なら `claude`、判別不能なら `AGENT_DEFAULT`
 3. `AGENT_DEFAULT`（未設定時の最終フォールバックは `claude`）
 
+### モデル tier と設定規約
+
+呼び出し側のコマンドや skill は具体モデル名ではなく抽象 tier 名（`ultra` / `heavy` / `standard` / `light`）を指定し、`bin/lib/agent-role.sh` の `agent_resolve_model` が対象 agent ごとの具体モデルへ解決する。世代交代や価格改定のたびに複数ドキュメントや skill を書き換える保守負荷を避けるため、各 tier の既定モデル名の正典は `bin/lib/agent-role.sh` に一元化し、本ドキュメントには具体モデル名を書かない。マシンローカルでの上書きは `AGENT_MODEL_<AGENT>_<TIER>`（`<AGENT>` は `CLAUDE` / `AGY`、`<TIER>` は `ULTRA` / `HEAVY` / `STANDARD` / `LIGHT`）を環境変数または `${XDG_CONFIG_HOME:-$HOME/.config}/dotrc/config` に置くことで行う。
+
+| tier | 位置づけ | 推奨タスク |
+|---|---|---|
+| `ultra` | 最上位 tier | 行き詰まり診断のセカンドオピニオン（`second-opinion` のクロスレビュー）、および将来の難度最上位の設計レビュー等 |
+| `heavy` | 上位 tier | 自律委譲実装（`agent-worktree`）、PR の専門レビュー・レビュー役（`pr-review-loop`） |
+| `standard` | 標準 tier | 通常修正（PR レビューの修正役・`impl-standard`）、`agent-session handoff` の 1-shot / Reduce 要約 |
+| `light` | 軽量 tier | `agent-session handoff` の Map チャンク要約、機械的・定型的な軽量処理（`impl-light`） |
+
+`ultra` は特定 skill 専用ではなく汎用最上位 tier として設けている。同一 agent 内の subagent 定義（§1「Agent 固有の差異への対処」の 3 段階の役割名）や `invoke_subagent` のモデル指定に `ultra` 相当が無い場合は、`heavy` へフォールバックする（例: `second-opinion` の `agent-review-once` 失敗時フォールバック）。
+
+コストとパフォーマンスに関する調査・評価（トークン消費・レイテンシ・品質の比較や最適化）を行う際は、agent 種別（`claude` / `agy`）だけでなく使用したモデル tier と具体モデルも勘定に含める。tier が異なると消費枠やレイテンシ・品質の差が agent 実装の差と交絡するため、比較・最適化の記録には agent とモデルの両方を併記する。
+
 ## 命名と互換移行
 
 `bin/` 配下のエージェント操作コマンドは中立名へ統一し、旧名はリポジトリ管理下の相対 symlink として残す。すでにエージェント非依存のコマンド（`gh-*`, `git-reap-gone`, `git-wt-stash`, `ghq-tmux-session`, `codex-review*`, `db-query`）は名称を変えない。
