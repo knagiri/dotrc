@@ -60,6 +60,7 @@ fresh context の別モデル（上位 tier `heavy`）へ外部化する。価�
    `agent-review-once` が非 0 で失敗したら、失敗理由（stderr の `agent-review-once: failure: ...` 行）を記録したうえで、
    同一 agent の上位 tier fresh subagent（`heavy`: Claude=`Task(subagent_type: "general-purpose", model: "opus")` /
    agy=`invoke_subagent(TypeName: "research", Model: "pro")`）へ以下のテンプレートにブリーフを埋め込んで渡す。
+   （`agy` の `research` は read-only・no-network サンドボックスのため、再現コマンド実行が要る場合は親が実出力をブリーフへ含め、subagent はファイル読取で一次情報を検証し `send_message` で親へ返す）
 
 ```
 あなたは行き詰まった調査・修正タスクの診断医である。依頼元 agent は長いセッションで
@@ -72,10 +73,11 @@ fresh context にある。
 判断せよ:
 
 1. 一次情報(対象コード・git log/diff・テスト出力・公式 docs)を自分で読み直す。
-   必要なら再現コマンドやテストを自分で実行してよい。ただしファイル編集は禁止。
+   実行可能な環境なら再現コマンドやテストを自分で実行してよい（read-only サンドボックス環境では
+   ファイル読取とブリーフの実出力で検証する）。ファイル編集は禁止。
 2. 「事実」と「推測」を突き合わせ、推測が一次情報と乖離していないか検証する。
 
-最終出力として以下の 3 点を報告せよ:
+以下の 3 点を最終出力（`agy` の `research` subagent は `send_message`）として報告せよ:
 
 1. 根本原因の仮説と根拠 — 一次情報の引用(ファイルパス:行、実出力)付きで。
 2. 次のアプローチの提言 — 何をどの順で確認・修正すべきか具体的に。
@@ -93,8 +95,8 @@ fresh context にある。
 （要約で潰さない — 要約力自体が劣化している可能性があるため）。フォールバックしたときは
 `agent-review-once` の失敗理由も 1 行添える。
 
-- **継続可**（JSON の `session_health.verdict == "continue"`） → 提言されたアプローチで作業を再開する。
-- **仕切り直し推奨**（JSON の `session_health.verdict == "restart"`） → 手順 4 へ。
+- **継続可**（JSON の `session_health.verdict == "continue"`、またはフォールバック report の「このまま継続可」） → 提言されたアプローチで作業を再開する。
+- **仕切り直し推奨**（JSON の `session_health.verdict == "restart"`、またはフォールバック report の「仕切り直し推奨」） → 手順 4 へ。
 
 ### 4. 仕切り直し（ハンドオフ）
 
