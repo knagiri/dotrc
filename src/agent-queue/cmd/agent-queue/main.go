@@ -8,6 +8,7 @@ import (
 	"github.com/knagiri/dotrc/src/agent-queue/internal/daemonrunning"
 	"github.com/knagiri/dotrc/src/agent-queue/internal/done"
 	"github.com/knagiri/dotrc/src/agent-queue/internal/hook"
+	"github.com/knagiri/dotrc/src/agent-queue/internal/inbox"
 	"github.com/knagiri/dotrc/src/agent-queue/internal/link"
 	"github.com/knagiri/dotrc/src/agent-queue/internal/mark"
 	"github.com/knagiri/dotrc/src/agent-queue/internal/picker"
@@ -34,6 +35,9 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "       agent-queue follow [--session <id>] [--note <text>] --pr <owner/repo#N | PR URL>")
 	fmt.Fprintln(os.Stderr, "       agent-queue unfollow [--session <id>] [--pr <owner/repo#N | PR URL>]")
 	fmt.Fprintln(os.Stderr, "       agent-queue nav {back|forward} [--client <name>] [--pane <id>]")
+	fmt.Fprintln(os.Stderr, "       agent-queue send --to <session-id-or-prefix> [--from <id>] [--kind report|question|blocked|note] [--report <path>] [--] <summary>")
+	fmt.Fprintln(os.Stderr, "       agent-queue inbox [--session <id>] [--mark-read] [--json]")
+	fmt.Fprintln(os.Stderr, "       agent-queue wait [--session <id>] [--from <id-or-prefix>] [--timeout <duration>] [--mark-read] [--json]  (exit 124 on timeout)")
 	fmt.Fprintln(os.Stderr, "       agent-queue --version")
 }
 
@@ -77,6 +81,8 @@ func main() {
 		picker.RunNav(os.Args[2:])
 	case "memo", "pin", "unpin", "follow", "unfollow":
 		annotate.Run(os.Args[1], os.Args[2:])
+	case "send", "inbox", "wait":
+		inbox.Run(os.Args[1], os.Args[2:])
 	default:
 		fmt.Fprintf(os.Stderr, "unknown subcommand: %s\n", os.Args[1])
 		usage()
