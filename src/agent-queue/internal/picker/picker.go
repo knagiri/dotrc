@@ -1256,7 +1256,7 @@ func handoffBind(self string, f pickerFlags) string {
 
 // handoffScript is the bash script behind ctrl-s, run with the session id as
 // $1 and the title column (carrying the "[C]" / "[G]" agent tag) as $2.
-// Anything but y leaves the session alone. Runs without --mark-done so the
+// Anything but y/Y leaves the session alone. Runs without --mark-done so the
 // source session stays open until the user verifies the handoff and marks it
 // done with ctrl-x.
 func handoffScript(self string) string {
@@ -1265,8 +1265,14 @@ func handoffScript(self string) string {
 		sibling := shellQuote(filepath.Join(filepath.Dir(self), "agent-session"))
 		cmdInit = `cmd=agent-session; [ -x ` + sibling + ` ] && cmd=` + sibling + `; `
 	}
-	return `t="${2#"${2%%[! 	├└─│]*}"}"; ` +
-		`case "$t" in "[G] "*) dir="agy -> claude" ;; *) dir="claude -> agy" ;; esac; ` +
+	return `t="$2"; t="${t#'▶ '}"; t="${t#'> '}"; ` +
+		`while :; do case "$t" in ` +
+		`'│  '*) t="${t#'│  '}" ;; '   '*) t="${t#'   '}" ;; '|  '*) t="${t#'|  '}" ;; ` +
+		`'├─ '*) t="${t#'├─ '}" ;; '└─ '*) t="${t#'└─ '}" ;; '|- '*) t="${t#'|- '}" ;; ` +
+		"'`- '*) t=${t#'`- '} ;; " +
+		`'↑ '*) t="${t#'↑ '}" ;; '✂ '*) t="${t#'✂ '}" ;; '^ '*) t="${t#'^ '}" ;; 'x '*) t="${t#'x '}" ;; ` +
+		`*) break ;; esac; done; ` +
+		`case "$t" in '[G] '*) dir="agy -> claude" ;; *) dir="claude -> agy" ;; esac; ` +
 		`printf '%s' "handoff ${1:0:8} ($dir)? [y/N] "; IFS= read -r -n 1 ans || exit 0; echo; ` +
 		`case $ans in y|Y) ;; *) exit 0 ;; esac; ` +
 		cmdInit + failOut(`"$cmd" handoff --launch "$1"`)

@@ -5,14 +5,19 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+
+	"github.com/knagiri/dotrc/src/agent-queue/internal/db"
 )
 
 // TestHandoffBind_ConfirmAndCancel verifies that ctrl-s asks before handing
-// off, shows the expected direction derived from the row's agent tag, calls
-// the sibling `agent-session handoff --launch <id>` (without --mark-done) on
-// 'y', and does nothing on 'n' or EOF.
+// off, shows the expected direction derived from the row's agent tag across
+// all current-row and tree prefixes (Unicode and ASCII), calls the sibling
+// `agent-session handoff --launch <id>` (without --mark-done) on y/Y, reloads
+// the listing, propagates failures through failOut, and does nothing on 'n' or EOF.
 func TestHandoffBind_ConfirmAndCancel(t *testing.T) {
 	f := pickerFlags{ShowWorking: true}
 	self, _ := stubSelf(t, 0, "")
@@ -24,18 +29,35 @@ func TestHandoffBind_ConfirmAndCancel(t *testing.T) {
 	}
 
 	bind := handoffBind(self, f)
-	if !strings.HasPrefix(bind, "ctrl-s:") {
-		t.Fatalf("handoffBind = %q, want ctrl-s:...", bind)
+	if !strings.HasPrefix(bind, "ctrl-s:execute") || !strings.Contains(bind, "+reload(") {
+		t.Fatalf("handoffBind = %q, want ctrl-s:execute...+reload(...)", bind)
 	}
 	if !slices.Contains(fzfArgs(bind), bind) {
 		t.Errorf("fzfArgs does not carry the ctrl-s bind")
 	}
 
+	// Verify placeholders align with FormatLine's actual colSessionID and colTitle columns.
+	sidPH := "{" + strconv.Itoa(colSessionID+1) + "}"
+	titlePH := "{" + strconv.Itoa(colTitle+1) + "}"
+	row := db.Row{SessionID: "sid-123", EffectiveState: "idle_done", CreatedAt: nowMinus(60)}
+	fields := strings.Split(FormatLine(row, "[G] demo", "w", "", false, nowUnix(), false), "\t")
+	if fields[colSessionID] != "sid-123" || !strings.Contains(fields[colTitle], "[G] demo") {
+		t.Fatalf("column constants drifted: colSessionID=%q colTitle=%q", fields[colSessionID], fields[colTitle])
+	}
+
 	execCmd := actionArg(t, bind, "execute")
+	if !strings.Contains(execCmd, " "+sidPH+" "+titlePH) {
+		t.Fatalf("execute cmd %q does not pass %s %s", execCmd, sidPH, titlePH)
+	}
+	reload := actionArg(t, bind, "reload")
+	if !strings.Contains(reload, "--list") {
+		t.Errorf("reload cmd = %q, want --list", reload)
+	}
+
 	runBind := func(sid, title, stdin string) string {
 		t.Helper()
-		cmd := strings.ReplaceAll(execCmd, "{6}", shellQuote(sid))
-		cmd = strings.ReplaceAll(cmd, "{2}", shellQuote(title))
+		cmd := strings.ReplaceAll(execCmd, sidPH, shellQuote(sid))
+		cmd = strings.ReplaceAll(cmd, titlePH, shellQuote(title))
 		c := exec.Command("sh", "-c", cmd)
 		c.Stdin = strings.NewReader(stdin)
 		c.Env = append(os.Environ(), "PATH="+filepath.Dir(self)+":/usr/bin:/bin")
@@ -46,30 +68,41 @@ func TestHandoffBind_ConfirmAndCancel(t *testing.T) {
 		return string(out)
 	}
 
-	// Confirming on a Claude row prints claude -> agy and invokes handoff --launch.
-	out := runBind("11111111-2222-3333-4444-555555555555", "[C] work on feature", "y")
-	if !strings.Contains(out, "handoff 11111111 (claude -> agy)? [y/N]") {
-		t.Errorf("prompt = %q, want claude -> agy confirmation", out)
+	// Direction detection across all current-row and tree prefixes (Unicode & ASCII).
+	cases := []struct {
+		name    string
+		sid     string
+		title   string
+		ans     string
+		wantDir string
+	}{
+		{"claude plain", "11111111-2222-3333-4444-555555555555", "[C] work on feature", "y", "claude -> agy"},
+		{"claude with [G] in body", "11111111-2222-3333-4444-555555555555", "[C] Fix [G] tag display", "y", "claude -> agy"},
+		{"claude current with x [G] in body", "11111111-2222-3333-4444-555555555555", "▶ [C] x [G] tag", "y", "claude -> agy"},
+		{"agy plain", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0001", "[G] design task", "Y", "agy -> claude"},
+		{"agy current unicode", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0001", "▶ [G] active agy session", "y", "agy -> claude"},
+		{"agy current ascii", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0001", "> [G] active ascii", "y", "agy -> claude"},
+		{"agy child last unicode", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0001", "└─ [G] design task", "Y", "agy -> claude"},
+		{"agy current nested branch", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0001", "▶ │  ├─ [G] nested", "y", "agy -> claude"},
+		{"agy nested ascii with backtick", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0001", "> |  `- [G] ascii nested", "y", "agy -> claude"},
+		{"agy detached unicode", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0001", "↑ [G] detached agy", "y", "agy -> claude"},
+		{"agy orphan unicode", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0001", "✂ [G] orphan agy", "y", "agy -> claude"},
+		{"agy detached ascii", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0001", "^ [G] detached ascii", "y", "agy -> claude"},
+		{"agy orphan ascii", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0001", "x [G] orphan ascii", "y", "agy -> claude"},
 	}
-	if got := calls(t, handoffLog); got != "handoff --launch 11111111-2222-3333-4444-555555555555\n" {
-		t.Errorf("agent-session calls = %q, want handoff --launch without --mark-done", got)
-	}
-
-	// Confirming on an agy row (including tree-indented child rows) prints agy -> claude.
-	os.Remove(handoffLog)
-	out = runBind("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0001", "└─ [G] design task", "Y")
-	if !strings.Contains(out, "handoff aaaaaaaa (agy -> claude)? [y/N]") {
-		t.Errorf("prompt = %q, want agy -> claude confirmation", out)
-	}
-	if got := calls(t, handoffLog); got != "handoff --launch aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0001\n" {
-		t.Errorf("agent-session calls = %q, want handoff --launch for agy row", got)
-	}
-
-	// A Claude row whose title body happens to contain "[G]" must still show claude -> agy.
-	os.Remove(handoffLog)
-	out = runBind("11111111-2222-3333-4444-555555555555", "[C] Fix [G] tag display", "y")
-	if !strings.Contains(out, "handoff 11111111 (claude -> agy)? [y/N]") {
-		t.Errorf("prompt = %q, want claude -> agy despite [G] in title body", out)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			os.Remove(handoffLog)
+			out := runBind(tc.sid, tc.title, tc.ans)
+			wantPrompt := "handoff " + tc.sid[:8] + " (" + tc.wantDir + ")? [y/N]"
+			if !strings.Contains(out, wantPrompt) {
+				t.Errorf("prompt = %q, want %q", out, wantPrompt)
+			}
+			wantCall := "handoff --launch " + tc.sid + "\n"
+			if got := calls(t, handoffLog); got != wantCall {
+				t.Errorf("agent-session calls = %q, want %q", got, wantCall)
+			}
+		})
 	}
 
 	// Declining ('n') or EOF leaves agent-session uncalled.
@@ -79,6 +112,22 @@ func TestHandoffBind_ConfirmAndCancel(t *testing.T) {
 		if got := calls(t, handoffLog); got != "" {
 			t.Errorf("ans=%q: agent-session called unexpectedly: %q", ans, got)
 		}
+	}
+
+	// Failure propagation: non-zero exit from agent-session surfaces stderr via failOut.
+	failStub := "#!/bin/sh\necho 'handoff boom: missing cwd' >&2\nexit 1\n"
+	if err := os.WriteFile(agentSession, []byte(failStub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	failCmd := strings.ReplaceAll(execCmd, sidPH, shellQuote("11111111-2222-3333-4444-555555555555"))
+	failCmd = strings.ReplaceAll(failCmd, titlePH, shellQuote("[C] failing handoff"))
+	fc := exec.Command("sh", "-c", failCmd)
+	fc.Stdin = strings.NewReader("y")
+	fc.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	fc.Env = append(os.Environ(), "PATH="+filepath.Dir(self)+":/usr/bin:/bin")
+	failOutBytes, _ := fc.CombinedOutput()
+	if !strings.Contains(string(failOutBytes), "handoff boom: missing cwd") {
+		t.Errorf("failure stderr not surfaced: %q", string(failOutBytes))
 	}
 
 	// Headers list ctrl-s (open) and note it is disabled (done).
@@ -97,8 +146,8 @@ func TestHandoffBind_ConfirmAndCancel(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(pathDir, "agent-session"), []byte(pathStub), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	cmd := strings.ReplaceAll(execCmd, "{6}", shellQuote("11111111-2222-3333-4444-555555555555"))
-	cmd = strings.ReplaceAll(cmd, "{2}", shellQuote("[C] path fallback"))
+	cmd := strings.ReplaceAll(execCmd, sidPH, shellQuote("11111111-2222-3333-4444-555555555555"))
+	cmd = strings.ReplaceAll(cmd, titlePH, shellQuote("[C] path fallback"))
 	c := exec.Command("sh", "-c", cmd)
 	c.Stdin = strings.NewReader("y")
 	c.Env = append(os.Environ(), "PATH="+pathDir+":/usr/bin:/bin")

@@ -147,7 +147,7 @@ pin は「何かを待っていて session を進められない」印で、明�
 | `tab` | pin の付け外し。外すとコメントも消える |
 | `ctrl-t` | pin のコメントを 1 行編集する。保存すると pin も立つ |
 | `ctrl-e` | メモを 1 行編集する。空にして保存すると消える |
-| `ctrl-s` | 反対側の agent へ構造化サマリを引き継いで新 window を起動する（`agent-session handoff --launch`）。`y` 以外を押すと何もしない（元 session は open のまま残る） |
+| `ctrl-s` | 反対側の agent へ構造化サマリを引き継いで新 window を起動する（`agent-session handoff --launch`）。`y`/`Y` 以外を押すと何もしない（元 session は open のまま残る） |
 | `ctrl-x` | done にする。`y` 以外を押すと何もしない。失敗したら理由を出し、キー入力を待つ |
 | `ctrl-r` | done 一覧に切り替える（後述の「done の取り消し」） |
 
