@@ -1592,12 +1592,40 @@ fi
 
 # agy -> agy with a delegator session id: the prompt also tells the child to
 # notify the parent's inbox with `agent-queue send --to <delegator_sid>`.
-if grep -Fq 'agent-queue send --to aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001 --kind report --report .delegate/report.md' "$agy_tmux_log" \
-   && grep -Fq -- '--kind question' "$agy_tmux_log" \
-   && grep -Fq -- '--kind blocked' "$agy_tmux_log"; then
+if grep -Fq 'あわせて agent-queue send --to aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001 --kind report --report .delegate/report.md -- "<1行要約>" で委譲元へ通知すること（不足・質問は --kind question、中断は --kind blocked で同様に送る）。' "$agy_tmux_log"; then
   echo "ok: agy delegation injects agent-queue send to the delegator session"
 else
   echo "FAIL: agy delegation lacks agent-queue send"; sed 's/^/  argv| /' "$agy_tmux_log" 2>/dev/null; fail=1
+fi
+
+# Delegator name without a session id (roster entry lacks sessionId, no
+# CLAUDE_CODE_SESSION_ID): the name is injected but no send instruction is, so the
+# child is never told to send to an empty `--to`.
+sidless_roster="$tmp/roster-sidless.json"
+cat >"$sidless_roster" <<EOF
+[{"pid":$$,"cwd":"$cwdrepo","kind":"interactive","name":"sidless-parent","status":"busy"}]
+EOF
+sidless_log="$tmp/agy-sidless.log"
+out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE CLAUDE_CODE_SESSION_ID ANTIGRAVITY_CONVERSATION_ID
+  export PATH="$stubbin:$PATH" TMUX_STUB_LOG="$sidless_log" CLAUDE_STUB_ROSTER="$sidless_roster"
+  "$wt" --agent agy agysidless -- "sidless task"; } 2>&1)"; rc=$?
+if [ "$rc" -eq 0 ] && grep -Fq '報告先 name: sidless-parent' "$sidless_log" \
+   && ! grep -Fq 'agent-queue send' "$sidless_log" && ! grep -Fq 'delegator session:' "$sidless_log"; then
+  echo "ok: delegator name without a session id injects no agent-queue send"
+else
+  echo "FAIL: sidless delegator rc=$rc out=$out"; sed 's/^/  argv| /' "$sidless_log" 2>/dev/null; fail=1
+fi
+
+# Explicit --delegator <name>:<sid> with --agent agy: the sid is the send target.
+explicit_agy_log="$tmp/agy-explicit.log"
+out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
+  export PATH="$stubbin:$PATH" TMUX_STUB_LOG="$explicit_agy_log" CLAUDE_STUB_ROSTER="$emptyroster"
+  "$wt" --agent agy --delegator parent-x:aaaaaaaa-1111-2222-3333-444444444444 agyexplicit -- "explicit task"; } 2>&1)"; rc=$?
+if [ "$rc" -eq 0 ] \
+   && grep -Fq 'agent-queue send --to aaaaaaaa-1111-2222-3333-444444444444 --kind report' "$explicit_agy_log"; then
+  echo "ok: --delegator with --agent agy uses its sid as the agent-queue send target"
+else
+  echo "FAIL: explicit --delegator agy rc=$rc out=$out"; sed 's/^/  argv| /' "$explicit_agy_log" 2>/dev/null; fail=1
 fi
 
 if ! grep -qE '^(ANTIGRAVITY_CONVERSATION_ID|ANTIGRAVITY_TRAJECTORY_ID|AGENT_DELEGATOR_SESSION_ID)=' "$agy_tmux_env" \
@@ -1663,23 +1691,27 @@ fi
 cross_env_bin="$tmp/cross-env-bin"
 mkdir -p "$cross_env_bin"
 cross_env_log="$tmp/cross-claude.env"
+cross_argv_log="$tmp/cross-claude.argv"
 cat >"$cross_env_bin/claude" <<'EOF'
 #!/usr/bin/env bash
 if [ "$1" = agents ]; then printf '[]\n'; exit 0; fi
 env >"$CROSS_CLAUDE_ENV"
+printf '%s\n' "$@" >"$CROSS_CLAUDE_ARGV"
 printf 'backgrounded · beef1234\n'
 EOF
 chmod +x "$cross_env_bin/claude"
 out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
-  export PATH="$cross_env_bin:$stubbin:$PATH" CROSS_CLAUDE_ENV="$cross_env_log" \
+  export PATH="$cross_env_bin:$stubbin:$PATH" CROSS_CLAUDE_ENV="$cross_env_log" CROSS_CLAUDE_ARGV="$cross_argv_log" \
     ANTIGRAVITY_CONVERSATION_ID="aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001" \
     ANTIGRAVITY_AGENT=1 \
     ANTIGRAVITY_APP_DATA_DIR="$tmp/custom-app"
   "$wt" --agent claude crossbg -- "cross task"; } 2>&1)"; rc=$?
 if [ "$rc" -eq 0 ] \
    && ! grep -qE '^(ANTIGRAVITY_CONVERSATION_ID|ANTIGRAVITY_AGENT|AGENT_DELEGATOR_SESSION_ID)=' "$cross_env_log" \
-   && grep -qxF "ANTIGRAVITY_APP_DATA_DIR=$tmp/custom-app" "$cross_env_log"; then
-  echo "ok: agy -> claude --bg strips ANTIGRAVITY_* session markers while preserving ANTIGRAVITY_APP_DATA_DIR"
+   && grep -qxF "ANTIGRAVITY_APP_DATA_DIR=$tmp/custom-app" "$cross_env_log" \
+   && grep -Fxq 'delegator session: aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001' "$cross_argv_log" \
+   && grep -Fq 'agent-queue send --to aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001 --kind report --report .delegate/report.md' "$cross_argv_log"; then
+  echo "ok: agy -> claude --bg strips ANTIGRAVITY_* session markers while preserving ANTIGRAVITY_APP_DATA_DIR, and injects agent-queue send"
 else
   echo "FAIL: agy -> claude --bg env leak rc=$rc out=$out"; grep -E '^(ANTIGRAVITY|AGENT_DELEGAT)' "$cross_env_log" 2>/dev/null; fail=1
 fi

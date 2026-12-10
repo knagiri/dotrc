@@ -199,8 +199,9 @@ allowed-tools: Bash(claude-worktree *), Bash(claude-stop-bg *), Bash(git worktre
 
 6. **報告を受け取ったら**: 委譲先は完了・不足・中断を SendMessage で送ってくる。
    - **異種委譲・`agy` 委譲**: SendMessage ではなく `agent-queue send` で受信トレイに届く。
-     即時に受けたいなら委譲直後に `agent-queue wait --from <short-id> --mark-read` を
-     バックグラウンドで起動しておく。休眠・非表示から `agent-queue watch` の受信通知で起こされたら
+     即時に受けたいなら委譲直後に `agent-queue wait --mark-read`（自分宛ての未読すべてで起床）を
+     バックグラウンドで起動しておく。`--from` は子の session ID が分かるときだけ使う（`agy` 委譲の
+     起動出力に出るのは tmux session 名で、子の送信元 ID ではなく前方一致しないため）。休眠・非表示から `agent-queue watch` の受信通知で起こされたら
      `agent-queue inbox --mark-read` で未読を読み、`.delegate/report.md` を参照する。以降の扱いは
      下の完了・中断・不足と同じ。配送の仕組みは `docs/design/agent-queue-inbox.md`。
    - **完了 / 中断**: 内容をユーザーに伝えたうえで、**質問に返信したかに関わらず**
