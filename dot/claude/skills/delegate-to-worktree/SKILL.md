@@ -34,7 +34,7 @@ allowed-tools: Bash(agent-worktree *), Bash(agent-stop-bg *), Bash(git worktree 
   `AGENT_ROLE_DELEGATE`（`--agent` で上書き可）に従い、`claude` なら `claude --bg`（auto mode）、
   `agy` なら detached tmux session 内で `agy --mode auto` を起こす。委譲先は完遂しても session を
   終えず `idle` で残るので、手順 6 のとおり委譲元が `agent-stop-bg` で閉じる（**worktree も残る**。
-  後片付けは `git-reap-gone`。`session-scope.md`「委譲まわりで常に守ること」）。
+  閉じた後に `git-reap-gone` で片付ける。`session-scope.md`「委譲まわりで常に守ること」）。
 - **`--tmux` は人間が同席する委譲にだけ使う**。HOW をその場で詰める、設計対話が要る等、
   interactivity を前提とする委譲は今後も一級のユースケースであり、退避路ではない。
   fire-and-forget の委譲に付けてはいけない。`--tmux` は `acceptEdits` / `accept-edits` の
@@ -209,6 +209,15 @@ allowed-tools: Bash(agent-worktree *), Bash(agent-stop-bg *), Bash(git worktree 
      まま `agent-queue` の一覧に残る。閉じ忘れた委譲先は、最後のターンが完了報告の SendMessage なので
      委譲元が done になるまで休眠もしない。閉じるのは委譲元の `agent-stop-bg` か、委譲元の done による
      cascade だけ。
+   - **閉じたら後片付けする**: `agent-stop-bg` の後、ユーザーに確認せず `git-reap-gone <委譲ブランチ>`
+     を実行してよい。委譲先を止めてから実行するのは、merge 後も自己内省を続けている委譲先の
+     worktree を消さないため。PR が未 merge ならブランチは `[gone]` でなく skip されるだけなので、
+     完了報告を受けた時点で一度実行し、PR 監視で merge を受けて起こされたときも同じく実行する。
+     未統合・dirty・使用中のものは消さないので、残ったら報告に添える。cwd がそのブランチの repo で
+     ない場合（`--global` 委譲等）は実行せず、対象 repo での実行をユーザーに案内する。worktree 内の
+     ignored ファイル（`.delegate/` 等）は remove で一緒に消えるので、委譲 worktree は使い捨てとして
+     扱い、残したい成果物は報告を受けた時点で読む。挙動の詳細は
+     `dotrc/docs/design/claude-tmux-worktree.md`「委譲 worktree の後片付け」。
    - **報告に判断待ちが含まれていたら、ユーザーに伝える前に仕分ける**（完了・中断・不足のどれで
      届いても同じ）。各項目について、判断の基準（委譲時の `## 判断の基準` と会話で合意した方針）と
      doc・repo の既存の記述から答えが一意に導けるかを見る。線引きは `pr-review-loop` の

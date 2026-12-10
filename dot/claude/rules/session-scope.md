@@ -30,7 +30,7 @@ git rev-parse --git-path <name>
 | 行為 | 方針 |
 |---|---|
 | この worktree 内での編集・commit・ブランチ切替/作成・作業ブランチ push | **可** |
-| 他 worktree 配下の操作、他 worktree が checkout 中のブランチへの `switch` | **不可** |
+| 他 worktree 配下の操作、他 worktree が checkout 中のブランチへの `switch` | **不可**（委譲元が自分の委譲ブランチを `git-reap-gone <委譲ブランチ>` で後片付けするのは例外。下記「委譲まわり」） |
 | 新規 worktree 作成（`git worktree add`）、main 直 push、無関係ブランチへの merge/rebase | **明示指示なしに不可** |
 
 ### 3. read-only 参照は可
@@ -59,4 +59,4 @@ commit を伴う変更（doc の執筆を含む）は、規模を問わず、ブ
 手順は `delegate-to-worktree` / `implement-and-review` / `spin-off-session` 各 skill にある。
 
 - **秘密ファイルを直接 source して token 不足を回避しない**（`~/.config/gh/personal.env` 等）。個人 PAT を `gh-*` wrapper 実行時のみ読む設計のため、env に載せると全委譲先へ漏れる。wrapper 経由でも失敗するなら回避せず報告する（`dotrc/docs/design/claude-tmux-worktree.md`「委譲先の env と token」）。
-- **merge 済み worktree / branch の後片付けは手作業の `worktree remove` / `branch -d` ではなく `git-reap-gone` を統合先（通常 `main`）の main working tree で実行する**（未統合・dirty を保守的に判定。linked worktree からは統合先を checkout できないので `/cd` を頼む。詳細: 同 doc「委譲 worktree の後片付け」）。
+- **merge 済み worktree / branch の後片付けは手作業の `worktree remove` / `branch -d` ではなく `git-reap-gone` で行う**（`origin/HEAD` を基準に未統合・dirty・他 worktree で使用中を保守的に判定するので、その repo のどの worktree から・どの HEAD でも実行でき、委譲元は、自分の委譲ブランチを引数に指定した `git-reap-gone <委譲ブランチ>` に限り確認なしに実行してよい。これは冒頭の「別 worktree へ波及させない」と §2 の「他 worktree 配下の操作は不可」の例外である（引数なしは他 session の `[gone]` ブランチまで sweep するため確認する）。手順は `delegate-to-worktree` 手順 6、詳細: 同 doc「委譲 worktree の後片付け」）。
