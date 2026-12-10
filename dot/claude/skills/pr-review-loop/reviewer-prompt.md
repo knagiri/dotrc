@@ -88,9 +88,9 @@ bot の指摘で `issue-workflow.md` §5 の粒度を満たすなら `defer` で
 
 - **一時ファイル**（diff のコピー・変異前の退避コピー等）は `/tmp` ではなく `$CLAUDE_JOB_DIR/tmp`
   の下に作る。`/tmp` は並行する job と共有され、後始末の `rm` が通らず残骸になりうるため。
-  `$CLAUDE_JOB_DIR` が未定義（interactive session 等）なら、`$CLAUDE_JOB_DIR/tmp` は空展開で
-  `/tmp` 直下になるので、代わりに `mktemp -d` で専用のディレクトリを作って使う（並行する job と
-  名前が衝突しない）。`tmp/` が無ければ `mkdir -p` する。
+  `$CLAUDE_JOB_DIR` が未定義（interactive session や `agy` 等）なら、`$CLAUDE_JOB_DIR/tmp` は空展開で
+  `/tmp` 直下になるので、代わりに `agent-review-once --new-dir`（`agy` 等）または `mktemp -d`（Claude 等）で
+  専用のディレクトリを作って使う（並行する job と名前が衝突しない）。`tmp/` が無ければ `mkdir -p` する。
 - **専門レビューの findings（`<SPECIALIST_FINDINGS>`）**: orchestrator が 1 巡目にだけ
   `agent-review-once`（クロスレビュー）またはフォールバックの専門レビュー subagent（`pr-review-toolkit` 等）を
   走らせて集めたもの（観点・出所ごとの見出し付き。2 巡目以降や該当なし時は「なし（...）」）。

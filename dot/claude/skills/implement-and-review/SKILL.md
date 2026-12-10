@@ -13,7 +13,7 @@ description: worktree に委譲されたタスクを実装→merge で完遂す�
 
 ## 手順
 
-1. **設計確認と base 追随**: 渡された HOW（本文 or seed 済みファイル）を読みそのまま実行に入る。**brainstorm しない。** 仕様に本質的な欠落・矛盾があり進めないときに限り委譲元へ質問する: Claude 同士（`報告先 name:` のみ）は SendMessage、`agy`・異種（`delegator session:` 付き）は `.delegate/report.md` に書き `agent-queue send --to <delegator_sid> --kind question --report .delegate/report.md "<要約>"` 後に `agent-queue wait --from <delegator_sid> --mark-read` で `note` 返信待ち（不達なら `--kind blocked` 停止）。`## 委譲元` が無い場合、`gts`/`tmux attach` 可なら REPL 待機可、以外は前提明示で進める（解釈幅が小さければ前提明示）。
+1. **設計確認と base 追随**: 渡された HOW（本文 or seed 済みファイル）を読みそのまま実行に入る。**brainstorm しない。** 仕様に本質的な欠落・矛盾があり進めないときに限り委譲元へ質問する: Claude 同士（`報告先 name:` のみ）は SendMessage、`agy`・異種（`delegator session:` 付き）は `.delegate/report.md` に書き `agent-queue send --to <delegator_sid> --kind question --report .delegate/report.md "<要約>"`（親 done 等で非 0 なら `wait` せず `.delegate/report.md` と `agent-queue memo` を残し停止）後に `agent-queue wait --from <delegator_sid> --timeout 10m --mark-read` で `note` 返信待ち（exit 124 等の不達なら `--kind blocked` 送信し停止）。`## 委譲元` が無い場合、`gts`/`tmux attach` 可なら REPL 待機可、以外は前提明示で進める（解釈幅が小さければ前提明示）。
 
    **参照実装を読む前に base を追随させる**: プロンプトが repo 内の参照実装を名指ししているなら、読む前に `git fetch origin` して base（`origin/HEAD` → `origin/main` の ladder。`origin/HEAD` 未設定や literal 返却を避けるため分岐する）を `git merge --no-edit` で取り込む（fast-forward できるなら自動で ff、分岐済みでも `--no-edit` でエディタを開かない。既存ブランチ再利用時の古い参照実装や生成物の巻き戻しを防ぐため、手順 3 とは別にここでも行う）。conflict したらここで解消してから進む。
 
