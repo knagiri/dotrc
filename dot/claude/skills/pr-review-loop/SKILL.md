@@ -157,19 +157,18 @@ thread の resolve は reply コメントの投稿とは別物で、`gh-commands
          ```
          agent-review-once review --model heavy [--since <SINCE>] --perspectives <p1>[,<p2>...] <PR>
          ```
-      2. exit 0 なら、返却 JSON（`agent` / `perspectives` / `findings`）を観点別の見出し付きテキストへ整形し `<SPECIALIST_FINDINGS>` とする（各 finding の `perspective`・`severity_label`・`file`・`line`・`title`・`detail`・`confidence` を保持し、出所は `agent-review-once(<agent>):<perspective>` と明記する。`findings` が空配列なら「なし（`agent-review-once(<agent>)`: 該当観点の指摘 0 件）」とする。orchestrator は取捨選択をしない）。
+      2. exit 0 なら、返却 JSON（`agent` / `perspectives` / `findings` / `definition_source`）を観点別の見出し付きテキストへ整形し `<SPECIALIST_FINDINGS>` とする（各 finding の `perspective`・`severity_label`・`file`・`line`・`title`・`detail`・`confidence` を保持し、出所は `agent-review-once(<agent>):<perspective>` と明記する。`findings` が空配列なら「なし（`agent-review-once(<agent>)`: 該当観点の指摘 0 件）」とする。`definition_source` が `plugin` 以外（`plugin_cache` / `builtin`）ならその旨を記録し手順 3.b / 4 の最終サマリへ転記する。orchestrator は取捨選択をしない）。
 
       **フォールバック（`agent-review-once` 失敗時のみ・同一 agent subagent）**:
       `agent-review-once review` が非 0 で失敗したら、stderr の `agent-review-once: failure: ...` 行を記録したうえで、
       同一 agent の専門 subagent へフォールバックする（不変条件「author とは独立」を維持し `fork` は使わない）。
       Claude Code では該当する `pr-review-toolkit:<perspective>` を名前付き `subagent_type` で並列 dispatch し、
-      `agy` では該当観点を `invoke_subagent(TypeName: "research", Model: "pro")` で実行する。prompt には次だけを書く:
-      - PR 番号（`<owner>/<repo>` の PR #`<PR>`）と、見てほしい観点
-      - レビュー範囲: 全体なら「`gh pr diff <PR>` の差分を対象にする。ローカルの `git diff` ではない」
-        （toolkit agent は既定で未 commit 差分を見る前提のため必ず書く）。増分なら `<INCREMENT_DIR>/increment.diff` を Read する指示
-      - 「コードを変更しない・commit / push しない・PR にコメントを投稿しない。findings を最終メッセージとして返すだけ」
+      `agy` では該当観点を `invoke_subagent(TypeName: "research", Model: "pro")` で実行する（`agy` の `research` は no-network サンドボックスかつ `pr-review-toolkit` 定義を内蔵しないため、全体レビュー時も orchestrator が `agent-review-once --new-dir` の一時ディレクトリへ `gh pr diff <PR>` を書き出して Read させ、観点定義は plugin 定義ファイルパスまたは各観点の検査基準を prompt へ明示する）。prompt には次だけを書く:
+      - PR 番号（`<owner>/<repo>` の PR #`<PR>`）と、見てほしい観点（`agy` では各観点の定義パスまたは基準を含む）
+      - レビュー範囲: Claude 全体なら「`gh pr diff <PR>` の差分を対象にする。ローカルの `git diff` ではない」（toolkit agent は既定で未 commit 差分を見る前提のため必ず書く）。増分または `agy` 全体なら、書き出した diff ファイル（`<INCREMENT_DIR>/increment.diff` 等）を Read する指示
+      - 「コードを変更しない・commit / push しない・PR にコメントを投稿しない。findings だけを返す（`agy` の `research` subagent は完了時に `send_message` で親へ返す）」
       - 「各指摘に、その観点自身の段階で重大度ラベルを付けて返す」（例: `CRITICAL` / `HIGH`、`Critical Gap (8)`）。段階を持たない `type-design-analyzer`（1-10 評点のみ）には優先度（1 が最上位）を付けさせる。返す件数の閾値は agent の既定のままにする
-      - 一時ファイルの置き場所（`reviewer-prompt.md` の「一時ファイル」の項目と同じルール: `$CLAUDE_JOB_DIR/tmp`、未定義なら `mktemp -d`）
+      - 一時ファイルの置き場所（`reviewer-prompt.md` の「一時ファイル」の項目と同じルール: `$CLAUDE_JOB_DIR/tmp`、未定義なら `agent-review-once --new-dir` または `mktemp -d`）
 
       返ってきた各 subagent の最終メッセージを、agent 名を見出しにして連結し `<SPECIALIST_FINDINGS>` とする（取捨選択しない）。
 

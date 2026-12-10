@@ -13,7 +13,7 @@ description: worktree に委譲されたタスクを実装→merge で完遂す�
 
 ## 手順
 
-1. **設計確認と base 追随**: 渡された HOW（本文 or seed 済みファイル）を読みそのまま実行に入る。**brainstorm しない。** 仕様に本質的な欠落・矛盾がありどう解釈しても進めないときに限り、`## 委譲元` の name 宛に SendMessage で質問して待機する（`## 委譲元` が無い場合、人間が `gts`/`tmux attach` できる tmux session なら REPL 待機可、そうでなければ前提を明示して進める。解釈幅が結果を大きく変えない場合も前提明示で進める）。
+1. **設計確認と base 追随**: 渡された HOW（本文 or seed 済みファイル）を読みそのまま実行に入る。**brainstorm しない。** 仕様に本質的な欠落・矛盾があり進めないときに限り委譲元へ質問する: Claude 同士（`報告先 name:` のみ）は SendMessage、`agy`・異種（`delegator session:` 付き）は `.delegate/report.md` に書き `agent-queue send --to <delegator_sid> --kind question --report .delegate/report.md "<要約>"` 後に `agent-queue wait --from <delegator_sid> --mark-read` で `note` 返信待ち（不達なら `--kind blocked` 停止）。`## 委譲元` が無い場合、`gts`/`tmux attach` 可なら REPL 待機可、以外は前提明示で進める（解釈幅が小さければ前提明示）。
 
    **参照実装を読む前に base を追随させる**: プロンプトが repo 内の参照実装を名指ししているなら、読む前に `git fetch origin` して base（`origin/HEAD` → `origin/main` の ladder。`origin/HEAD` 未設定や literal 返却を避けるため分岐する）を `git merge --no-edit` で取り込む（fast-forward できるなら自動で ff、分岐済みでも `--no-edit` でエディタを開かない。既存ブランチ再利用時の古い参照実装や生成物の巻き戻しを防ぐため、手順 3 とは別にここでも行う）。conflict したらここで解消してから進む。
 
@@ -68,7 +68,7 @@ description: worktree に委譲されたタスクを実装→merge で完遂す�
 
 5. **自己内省（末尾ハーネス）**: 手順 4 から戻ったら（未収束・merge 見送り・`pr-automerge` 停止など停止理由を問わず）、委譲プロンプトにスキップ明示が無い限り `harness-from-retrospective` を呼ぶ（**観測の起票まで・無ければ no-op、実装はしない**。消化は `docs/design/agent-issue-workflow.md`「流れ」の経路）。
 
-6. **委譲元への報告**: `## 委譲元` があれば報告する。Claude 同士（`報告先 name:` のみ）は SendMessage（送信失敗は無視して終了処理続行）、`agy` または異種委譲（`delegator session:` 付き）は `.delegate/report.md` に構造化報告を書き `agent-queue memo` で要約と PR URL を記録する。
+6. **委譲元への報告**: `## 委譲元` があれば報告する。Claude 同士（`報告先 name:` のみ）は SendMessage（失敗無視で続行）、`agy`・異種（`delegator session:` 付き）は `.delegate/report.md` と `agent-queue memo`（要約・PR URL）に加え `agent-queue send --to <delegator_sid> --kind <report|blocked> --report .delegate/report.md "<要約>"` で通知（`<要約>` に第三者生テキスト不可、送信元 ID は自動記録）。
    - **完了**: PR URL・review 収束と auto-merge 成否（見送り理由）を 1〜3 行、起票した観測 URL、「判断した点」、`pr-review-loop` の `follow-up:` 候補（正しい値つき）を短く添える。
    - **不足**: 手順 1 のとおり質問を送って待機。
    - **中断**: `pr-review-loop` / `pr-automerge` の停止理由をそのまま載せる。
