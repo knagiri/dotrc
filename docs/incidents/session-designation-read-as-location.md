@@ -48,11 +48,20 @@ $ rg -n 'seed_top|outside' bin/claude-worktree   # 抜粋
 ## 直し方
 
 `session-scope.md` §5 を次のように改めた。対象を doc を含む commit を伴う変更全般へ広げ、
-ブランチを切る前・編集を始める前に §1 で判定させる。担い手と場所を区別し、場所の例外は main
-checkout での作業を明示した指示だけとする。worktree への移り方は、WHAT/HOW が確定していれば
-`delegate-to-worktree`（main に差分が載った後も patch を `--seed` で渡す）、対話で詰める段に
+ブランチを切る前・編集を始める前に §1 で判定させる。担い手と場所を区別する。worktree への
+移り方は、WHAT/HOW が確定していて担い手の指定が無ければ `delegate-to-worktree`（main に差分が
+載った後も patch を `--seed` で渡す）、対話で詰める段と担い手にこの session が指定された作業に
 限り add-only + `/cd` とし、詰め終わったら委譲へ切り替える。
+
+場所の例外は、当初「この場でやって」のように main checkout での作業を明示した指示としていたが、
+ユーザーの判断で「main でやって」のように main checkout を名指しした指示だけに絞った。「この場で」も
+「この session で」と同じく担い手の指定として読まれ、場所の許可と言い回しで区別できないため、
+例外の境目を言い回しの解釈に置くと同じ読み替えが再発する。あわせて「一手で終わる修正」の例外も、
+commit を伴う変更については外した（規模で例外を残すと、どこからが一手かの判断がまた読み替えの
+余地になるため）。
 
 ## 反映先
 
 - `dot/claude/rules/session-scope.md` §5「main working tree での変更は既定で委譲する」
+- `dot/claude/rules/issue-workflow.md` §6 の消化経路の表（「#N をこの場でやって」の行）
+- `githooks/pre-commit` の停止メッセージ（「この場で」を「main で名指し」に揃えた）
