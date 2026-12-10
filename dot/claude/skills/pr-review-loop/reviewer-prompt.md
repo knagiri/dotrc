@@ -88,9 +88,9 @@ bot の指摘で `issue-workflow.md` §5 の粒度を満たすなら `defer` で
 
 - **一時ファイル**（diff のコピー・変異前の退避コピー等）は `/tmp` ではなく `$CLAUDE_JOB_DIR/tmp`
   の下に作る。`/tmp` は並行する job と共有され、後始末の `rm` が通らず残骸になりうるため。
-  `$CLAUDE_JOB_DIR` が未定義（interactive session 等）なら、`$CLAUDE_JOB_DIR/tmp` は空展開で
-  `/tmp` 直下になるので、代わりに `mktemp -d` で専用のディレクトリを作って使う（並行する job と
-  名前が衝突しない）。`tmp/` が無ければ `mkdir -p` する。
+  `$CLAUDE_JOB_DIR` が未定義（interactive session や `agy` 等）なら、`$CLAUDE_JOB_DIR/tmp` は空展開で
+  `/tmp` 直下になるので、代わりに `agent-review-once --new-dir`（`agy` 等）または `mktemp -d`（Claude 等）で
+  専用のディレクトリを作って使う（並行する job と名前が衝突しない）。`tmp/` が無ければ `mkdir -p` する。
 - **専門レビューの findings（`<SPECIALIST_FINDINGS>`）**: orchestrator が 1 巡目にだけ
   `agent-review-once`（クロスレビュー）またはフォールバックの専門レビュー subagent（`pr-review-toolkit` 等）を
   走らせて集めたもの（観点・出所ごとの見出し付き。2 巡目以降や該当なし時は「なし（...）」）。
@@ -105,7 +105,7 @@ bot の指摘で `issue-workflow.md` §5 の粒度を満たすなら `defer` で
 
 ## 手順
 
-1. **repo 規約の把握**: リポジトリ root とサブディレクトリの `CLAUDE.md`、`.claude/rules/` 等を
+1. **repo 規約の把握**: リポジトリ root とサブディレクトリの `AGENTS.md` / `CLAUDE.md`、`.claude/rules/` 等を
    読み、この repo の規約・禁止事項を把握する。
 2. **AI review の読解**: `gh-pr-comments <PR>` を実行し、`reviews[].body`（Copilot の review サマリ等）と
    `comments[]`（CodeRabbit の walkthrough、claude の standalone コメント等）を**すべて読む**。これらは
@@ -115,7 +115,7 @@ bot の指摘で `issue-workflow.md` §5 の粒度を満たすなら `defer` で
    あわせて `gh pr view <PR> --json body --jq .body` で PR 本文を読み、「レビュー指摘への対応」節が
    あればその内容を把握する（手順 5.5 で処置済みの判定に使う）。
 3. **diff レビュー（汎用レビュー＋repo 固有チェック）**: `gh pr diff <PR>` の全体を読み、次の観点でレビューする。
-   - **規約準拠**: 手順 1 で読んだ `CLAUDE.md`・`.claude/rules/`、import・命名・ロギング・エラー処理・テスト慣習・プラットフォーム互換性。
+   - **規約準拠**: 手順 1 で読んだ `AGENTS.md` / `CLAUDE.md`・`.claude/rules/`、import・命名・ロギング・エラー処理・テスト慣習・プラットフォーム互換性。
    - **バグ検出**: ロジックエラー、null / undefined / 境界値処理、競合状態、リソース / メモリリーク、セキュリティ脆弱性、パフォーマンス問題。
    - **コード品質**: 重複、重要なエラー処理の欠落、可読性、テスト網羅の不足。
    - **簡素化**: 不要な抽象化・間接層、深いネスト、冗長な分岐、使われていないコードや引数など、振る舞いを変えずに単純化できる箇所（3 巡目以降は手順 5 の絞り込みに従う）。
@@ -136,7 +136,7 @@ bot の指摘で `issue-workflow.md` §5 の粒度を満たすなら `defer` で
      （issue repo）の名前や issue の URL を public に出さないと定めていれば、PR 本文・title・commit
      message・差分にそれが入っていないかも確認する（dotrc なら `gh-issue-file --repo` で名前を引いて
      照合できる）。見つけたものは同じく `findings_to_fix` に載せる。
-   - **構造的解決**: `~/.claude/rules/structural-fix.md`（dotrc では `dot/claude/rules/structural-fix.md`）
+   - **構造的解決**: `~/.claude/rules/structural-fix.md`（`agy` では `~/.gemini/config/rules/structural-fix.md`、dotrc では `dot/claude/rules/structural-fix.md`）
      の観点でも見る。設計のズレの指摘も手順 5 の仕分けに従う（担当内で直せるなら
      `findings_to_fix`、作り直しがこの PR の担当を超えるなら手順 5 の担当外の扱い）。
      3 巡目以降の絞り込みもそのまま掛かる。
