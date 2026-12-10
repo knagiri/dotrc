@@ -1,0 +1,49 @@
+{
+  "type": "object",
+  "properties": {
+    "root_cause": {
+      "type": "object",
+      "properties": {
+        "hypothesis": {
+          "type": "string",
+          "description": "Primary root cause hypothesis verified against primary sources."
+        },
+        "evidence": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Primary-source citations (file:line and observed outputs) supporting the hypothesis."
+        }
+      },
+      "required": ["hypothesis", "evidence"],
+      "additionalProperties": false
+    },
+    "next_steps": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Concrete ordered steps to verify and resolve the problem."
+    },
+    "session_health": {
+      "type": "object",
+      "properties": {
+        "verdict": {
+          "type": "string",
+          "enum": ["continue", "restart"],
+          "description": "continue if the caller session can proceed safely; restart if a fresh session handoff is recommended."
+        },
+        "reason": {
+          "type": "string",
+          "description": "Why continue or restart was chosen."
+        },
+        "signals": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Observed degradation signals (hypothesis vs primary-source divergence, hallucinations, context rot/poisoning/confusion); empty array if none."
+        }
+      },
+      "required": ["verdict", "reason", "signals"],
+      "additionalProperties": false
+    }
+  },
+  "required": ["root_cause", "next_steps", "session_health"],
+  "additionalProperties": false
+}

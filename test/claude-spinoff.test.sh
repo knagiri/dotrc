@@ -327,5 +327,29 @@ else
   echo "ok: spinoff rejects invalid --agent"
 fi
 
+# Model tier resolution: --model heavy resolves per target agent.
+reset_logs
+rm -f "$CLAUDE_STUB_ARGV"
+out="$(cd "$cwdrepo" && env -u AGENT_MODEL_CLAUDE_HEAVY TMUX_STUB_HAS=0 \
+  "$so" --agent claude --model heavy -- "$prompt" 2>&1)"; rc=$?
+if [ "$rc" -eq 0 ] && [ "$(sed -n 3,4p "$CLAUDE_STUB_ARGV" | paste -sd' ')" = "--model opus" ] \
+   && grep -q '^model    : opus$' <<<"$out"; then
+  echo "ok: spinoff --agent claude --model heavy resolves to opus"
+else
+  echo "FAIL: spinoff claude tier rc=$rc out=$out"; fail=1
+fi
+
+reset_logs
+rm -f "$AGY_STUB_ARGV"
+out="$(cd "$cwdrepo" && env -u AGENT_MODEL_AGY_HEAVY TMUX_STUB_HAS=0 \
+  "$so" --agent agy --model heavy -- "$prompt" 2>&1)"; rc=$?
+if [ "$rc" -eq 0 ] \
+   && [ "$(paste -sd'|' <"$AGY_STUB_ARGV")" = "--mode|auto|--model|gemini-4-neon-high|-i|$prompt" ] \
+   && grep -q '^model    : gemini-4-neon-high$' <<<"$out"; then
+  echo "ok: spinoff --agent agy --model heavy resolves to gemini-4-neon-high"
+else
+  echo "FAIL: spinoff agy tier rc=$rc out=$out"; fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "ALL OK" || echo "SOME FAILED"
 exit "$fail"
