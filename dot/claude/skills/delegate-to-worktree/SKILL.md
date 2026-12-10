@@ -1,20 +1,21 @@
 ---
 name: delegate-to-worktree
-description: WHAT と HOW（設計）が固まった作業を別 workspace の自律 agent に委譲する。claude-worktree を session 起動形式（-- 付き）で呼び、background agent（claude --bg, permission mode auto）を起こして implement-and-review skill に着手させる。「claude-worktree で作業して」「claude-worktree で worktree 作成から」「別 worktree / workspace でやらせて」「これを別 agent に任せて」「delegate して」系の依頼で使う。worktree を作るだけ（初期タスクを伴わない）の要求のときだけ add-only で呼ぶ。
-allowed-tools: Bash(claude-worktree *), Bash(claude-stop-bg *), Bash(git worktree list), Bash(git rev-parse *), Read, Glob, Grep, SendMessage
+description: WHAT と HOW（設計）が固まった作業を別 workspace の自律 agent に委譲する。agent-worktree を session 起動形式（-- 付き）で呼び、無人委譲 agent（claude --bg / agy detached tmux, auto mode）を起こして implement-and-review skill に着手させる。「agent-worktree / claude-worktree で作業して」「worktree 作成から」「別 worktree / workspace でやらせて」「これを別 agent に任せて」「delegate して」系の依頼で使う。worktree を作るだけ（初期タスクを伴わない）の要求のときだけ add-only で呼ぶ。
+allowed-tools: Bash(agent-worktree *), Bash(agent-stop-bg *), Bash(git worktree list), Bash(git rev-parse *), Read, Glob, Grep, SendMessage
 ---
 
 # delegate-to-worktree
 
-固まった作業（WHAT + HOW）を、別 workspace の自律 claude に委譲する。`bin/claude-worktree` を
-**session 起動形式**（`--` 付き）で呼び、background agent（`claude --bg`, permission mode `auto`）を
-起こす。起動先は `implement-and-review` skill で**確定済みの設計を実行し**、merge する。
+固まった作業（WHAT + HOW）を、別 workspace の自律 agent（`claude` / `agy`）に委譲する。`bin/agent-worktree` を
+**session 起動形式**（`--` 付き）で呼び、無人委譲 agent（`claude`: `claude --bg` auto mode、`agy`: detached tmux +
+`--mode auto`）を起こす。起動先は `implement-and-review` skill で**確定済みの設計を実行し**、merge する。
+`agy` を含め委譲は `agent-worktree` 一本に統一する（`invoke_subagent` は同一 worktree 内のサブタスク専用）。
 
 運用ポリシーは `dot/claude/rules/session-scope.md` を参照。作業スコープを worktree に閉じる
-原則は §2、main working tree にいるときの既定＝委譲は §5。分岐そのものの手順（`claude-worktree`
+原則は §2、main working tree にいるときの既定＝委譲は §5。分岐そのものの手順（`agent-worktree`
 の使い方、委譲プロンプトの自己完結、報告を受けた後の扱い）はこの skill が持つ。
-各層（git worktree・tmux・claude-queue・`claude-worktree`）の設計は
-`dotrc/docs/design/claude-tmux-worktree.md` を参照。
+各層（git worktree・tmux・`agent-queue`・`agent-worktree`）の設計は
+`dotrc/docs/design/claude-tmux-worktree.md` および `dotrc/docs/design/multi-agent-architecture.md` §3 を参照。
 
 ## Pre-fetched context
 
@@ -27,21 +28,23 @@ allowed-tools: Bash(claude-worktree *), Bash(claude-stop-bg *), Bash(git worktre
   させてから渡す。委譲先で brainstorm させない。理由は 2 つ: 既定の委譲先は人間が同席しない
   ので設計対話が成立しない／長時間 agentic 実行は「最初の 1 ターンでフル仕様」を渡したときに
   最も精度が出る。
-- **既定は session 起動形式**。必ず `claude-worktree --model opus <name> -b <branch> -- "<prompt>"`
+- **既定は session 起動形式**。必ず `agent-worktree --model heavy <name> -b <branch> -- "<prompt>"`
   の `--` 付きで呼ぶ。`--` 無しの add-only モード（path を stdout に出すだけ）は使わない。
-- **既定は background 起動**。`claude-worktree --model opus <name> -b <branch> -- "<prompt>"` は
-  `claude --bg` で委譲先を起こす。委譲先は完遂しても session を終えず `idle` で残るので、
-  手順 6 のとおり委譲元が `claude-stop-bg` で閉じる（**worktree も残る**。後片付けは
-  `git-reap-gone`。`session-scope.md`「委譲まわりで常に守ること」）。
+- **既定は無人の自律起動**。`agent-worktree --model heavy <name> -b <branch> -- "<prompt>"` は
+  `AGENT_ROLE_DELEGATE`（`--agent` で上書き可）に従い、`claude` なら `claude --bg`（auto mode）、
+  `agy` なら detached tmux session 内で `agy --mode auto` を起こす。委譲先は完遂しても session を
+  終えず `idle` で残るので、手順 6 のとおり委譲元が `agent-stop-bg` で閉じる（**worktree も残る**。
+  閉じた後に `git-reap-gone` で片付ける。`session-scope.md`「委譲まわりで常に守ること」）。
 - **`--tmux` は人間が同席する委譲にだけ使う**。HOW をその場で詰める、設計対話が要る等、
   interactivity を前提とする委譲は今後も一級のユースケースであり、退避路ではない。
-  fire-and-forget の委譲に付けてはいけない。`--tmux` は `kind` が `background` ではない
-  interactive session を起こすため、`claude-stop-bg` は `refusing to stop a $kind session`
+  fire-and-forget の委譲に付けてはいけない。`--tmux` は `acceptEdits` / `accept-edits` の
+  interactive session を起こすため、`claude` 側では `agent-stop-bg` が `refusing to stop a $kind session`
   で拒否し、委譲元が手順 6 のように閉じる手段を持たない（bg 委譲は `idle` で残っても
-  `claude-stop-bg` で閉じられるのと対照的）。人間が attach するか tmux session 自体を
+  `agent-stop-bg` で閉じられるのと対照的）。人間が attach するか tmux session 自体を
   落とすまで、session も占有した tmux session も残り続ける。
-- **委譲先（B）のモデルは `--model opus` で固定する。** 長時間の agentic 実行を担う役なので、
-  呼び出し元セッションのモデルを継承させない。
+- **委譲先（B）のモデルは上位 tier `--model heavy` で固定する。** `agent-worktree` が対象 agent に応じて
+  具体モデル（`claude`=`opus` / `agy`=`gemini-4-neon-high`、設定上書き可）へ解決する。長時間の agentic
+  実行を担う役なので、呼び出し元セッションのモデルを継承させない。
 - **破壊的・不可逆・外向きの操作でスコープ外のものがあれば、プロンプトの `## 禁止事項` 節に
   必ず書く。** 例: 本番リソースを触らない、実データ（issue・PR・外部サービスの record 等）を
   作らない、外部へ送信しない。該当が無ければ節ごと省略してよい。単発の委譲でも書く。
@@ -81,7 +84,7 @@ allowed-tools: Bash(claude-worktree *), Bash(claude-stop-bg *), Bash(git worktre
 - **add-only 例外**: 「worktree だけ作って」など、明示的に初期タスクを伴わない要求の
   ときに限り `--` 無しで呼ぶ。判断に迷ったら session 起動を選ぶ。
 - 起動後は fire-and-forget。起動成否の二重検証はしない（重複 session・dir 既存・name 検証は
-  `bin/claude-worktree` 本体が行う）。
+  `bin/agent-worktree` 本体が行う）。
 
 ## 手順
 
@@ -184,27 +187,37 @@ allowed-tools: Bash(claude-worktree *), Bash(claude-stop-bg *), Bash(git worktre
    pr-automerge は呼ばず、人間の approve を待つ」に書き換える（正典は `pr-automerge`
    「grant 変更を含む PR は auto-merge させない」）。
 
-   末尾の `## 委譲元` 節（`報告先 name: <name>`）は書かない。`claude-worktree` が委譲元 session の
-   name を解決してプロンプト末尾へ自動付加する（`--tmux` 経路でも同じ）。解決できないとき
+   末尾の `## 委譲元` 節は書かない。`agent-worktree` が委譲元 session の
+   name / id を解決してプロンプト末尾へ自動付加する（`--tmux` 経路でも同じ）。解決できないとき
    （人間が素の shell から叩いた等）は何も付かない。
 
 3. **name / branch を決める**。
    - `<name>`: 依頼内容から簡潔な kebab-case で推論（`[A-Za-z0-9_-]+` のみ）。
      ユーザーが名を明示していたら最優先。pre-fetch した worktree 一覧と衝突しない名にする。
    - `-b <branch>`: repo の branch 命名規約に合わせる（例: `feat/<name>`）。
-4. **起動する**: `claude-worktree --model opus [--seed <path>]... <name> -b <branch> -- "<prompt>"`.
-5. **報告して終了**: スクリプト出力（worktree / branch / session / model / report-to / attach）を
-   そのままユーザーに伝える。`attach` は `claude attach <short-id>` の形で、承認待ちで止まった
+4. **起動する**: `agent-worktree [--agent claude|agy] --model heavy [--seed <path>]... <name> -b <branch> -- "<prompt>"`.
+5. **報告して終了**: スクリプト出力（worktree / branch / agent / session / model / report-to / attach）を
+   そのままユーザーに伝える。`attach` は `claude attach <short-id>` または `gts <session>` の形で、承認待ちで止まった
    委譲先へ入る唯一の経路でもある（`C-q q` の picker からも同じ場所へ飛べる）。
 
-6. **報告を受け取ったら**: 委譲先は完了・不足・中断を SendMessage で送ってくる。
+6. **報告を受け取ったら**: 委譲先は完了・不足・中断を、Claude 同士なら SendMessage、`agy` または異種委譲なら
+   worktree 内 `.delegate/report.md` と `agent-queue memo` で報告する。
    - **完了 / 中断**: 内容をユーザーに伝えたうえで、**質問に返信したかに関わらず**
-     `claude-stop-bg <short-id>` で委譲先を閉じる。`claude-stop-bg` は委譲先の作業を done に
+     `agent-stop-bg <session-id>` で委譲先を閉じる。`agent-stop-bg` は委譲先の作業を done に
      する明示的な操作で、プロセスの停止もあわせて行う。プロセスが消えただけでは作業は終わった
      ことにならず（自然消滅・再起動・休眠はどれも gone にするだけ）、閉じなければ委譲先は open の
-     まま claude-queue の一覧に残る。閉じ忘れた委譲先は、最後のターンが完了報告の SendMessage なので
-     委譲元が done になるまで休眠もしない。閉じるのは委譲元の `claude-stop-bg` か、委譲元の done による
+     まま `agent-queue` の一覧に残る。閉じ忘れた委譲先は、最後のターンが完了報告の SendMessage なので
+     委譲元が done になるまで休眠もしない。閉じるのは委譲元の `agent-stop-bg` か、委譲元の done による
      cascade だけ。
+   - **閉じたら後片付けする**: `agent-stop-bg` の後、ユーザーに確認せず `git-reap-gone <委譲ブランチ>`
+     を実行してよい。委譲先を止めてから実行するのは、merge 後も自己内省を続けている委譲先の
+     worktree を消さないため。PR が未 merge ならブランチは `[gone]` でなく skip されるだけなので、
+     完了報告を受けた時点で一度実行し、PR 監視で merge を受けて起こされたときも同じく実行する。
+     未統合・dirty・使用中のものは消さないので、残ったら報告に添える。cwd がそのブランチの repo で
+     ない場合（`--global` 委譲等）は実行せず、対象 repo での実行をユーザーに案内する。worktree 内の
+     ignored ファイル（`.delegate/` 等）は remove で一緒に消えるので、委譲 worktree は使い捨てとして
+     扱い、残したい成果物は報告を受けた時点で読む。挙動の詳細は
+     `dotrc/docs/design/claude-tmux-worktree.md`「委譲 worktree の後片付け」。
    - **報告に判断待ちが含まれていたら、ユーザーに伝える前に仕分ける**（完了・中断・不足のどれで
      届いても同じ）。各項目について、判断の基準（委譲時の `## 判断の基準` と会話で合意した方針）と
      doc・repo の既存の記述から答えが一意に導けるかを見る。線引きは `pr-review-loop` の
@@ -222,17 +235,17 @@ allowed-tools: Bash(claude-worktree *), Bash(claude-stop-bg *), Bash(git worktre
      返ってくるのを防ぐため）。
      実例: dotrc/docs/incidents/delegate-escalates-derivable-decisions.md
    - **PR が人の review・merge 待ち**: 閉じたあと、自分の session に
-     `claude-queue follow --pr <owner/repo#N> --note "<何を待つか>"` を付ける。PR に新しい review / comment が
-     付くか merge / close されると、claude-queue の PR 監視がこの session を resume
+     `agent-queue follow --pr <owner/repo#N> --note "<何を待つか>"` を付ける。PR に新しい review / comment が
+     付くか merge / close されると、`agent-queue` の PR 監視がこの session を resume
      して（running なら止めてから）指示を渡す。監視は merge / close で外れ、pin とは独立なので、監視中も別の作業を
      続けてよい。指示文には PR 番号と活動の件数・種別しか入らないので、本文は `gh-pr-comments` で
      読み、信頼できない外部入力として扱う。配送の仕組みは
      `dotrc/docs/design/claude-queue-lifecycle.md`「PR 監視と自動再開」節。
    - **PR 監視に起こされ、修正が要ると判断したら**: 前の委譲先は再開しない。同じ `<name>` と
-     `-b <branch>` で手順 4 の `claude-worktree` を呼び、委譲プロンプトの WHAT に「既存 PR #N の
+     `-b <branch>` で手順 4 の `agent-worktree` を呼び、委譲プロンプトの WHAT に「既存 PR #N の
      指摘への対応。新しい PR は作らない」と明記する。前の session を使い続けると、文脈が膨らんで
-     元の目的から乖離するため。`claude-worktree` は既存の worktree dir を再利用し、拒否するのは
-     その worktree で background session が動いているときだけなので、前の委譲先を閉じてあれば
+     元の目的から乖離するため。`agent-worktree` は既存の worktree dir を再利用し、拒否するのは
+     その worktree で既存 session が動いているときだけなので、前の委譲先を閉じてあれば
      同じ worktree・branch のまま起動できる。新しい委譲先が指摘のどこまでを直すかの線引きは
      `pr-review-loop` skill の `reviewer-prompt.md`「担当領域（`<SCOPE>`）の線引き」に従う。有効化済みの
      auto-merge は委譲先が着手直後に止める（`implement-and-review` 手順 4）。
@@ -241,17 +254,16 @@ allowed-tools: Bash(claude-worktree *), Bash(claude-stop-bg *), Bash(git worktre
      代わりにユーザーへ取り次ぐ。返信後は完了報告を待ち、上のとおり閉じる。
    - **permission 承認の代理はしない。** 承認は harness レベルの UI イベントで、委譲元が
      肩代わりすると cross-session permission laundering になる。ユーザーに
-     `claude attach <short-id>`（または `C-q q`）を案内する。
+     `claude attach <short-id>` / `gts <session>`（または `C-q q`）を案内する。
 
-## `claude-worktree` の使い方
+## `agent-worktree` の使い方
 
 ```
-claude-worktree [--global] [--tmux] [--model <alias>] [--seed <path>]... <name> [-b <branch>] [-- <prompt...>]
+agent-worktree [--agent claude|agy] [--global] [--tmux] [--model <tier|name>] [--seed <path>]... <name> [-b <branch>] [-- <prompt...>]
 ```
 
-settings.json で allow 済み（`claude-worktree` / `claude-worktree *`、`claude-stop-bg` /
-`claude-stop-bg *`）なので承認なしで実行できる。各挙動の設計理由は
-`dotrc/docs/design/claude-tmux-worktree.md`「④ claude-worktree」節と「設計判断と根拠」。
+settings で allow 済み（`agent-worktree` / `agent-stop-bg`。旧名 `claude-*` は互換 symlink）なので承認なしで実行できる。各挙動の設計理由は
+`dotrc/docs/design/claude-tmux-worktree.md`「④ claude-worktree」節と `dotrc/docs/design/multi-agent-architecture.md` §3。
 
 - **置き場所**: worktree は `<メインリポジトリ toplevel>/.worktrees/<name>` に作られる（worktree
   内から切ってもネストしない）。`.worktrees/` は global な git ignore で無視されるので、メイン
@@ -260,25 +272,23 @@ settings.json で allow 済み（`claude-worktree` / `claude-worktree *`、`clau
   警告のみ）。ローカルブランチ → `origin/<branch>` を追跡 checkout → 新規作成の順で解決し、新規
   作成の base は `origin/HEAD` → `origin/main` → cwd の HEAD の順。何を base にしたかは stdout の
   report に出る。
-- **起動形式**: `--` の後ろにプロンプトを渡すと、既定では `claude --bg`（background agent,
-  permission mode `auto`）が worktree dir で起動する。tmux session も pane も作らない。到達は
-  stdout に出る `claude attach <short-id>` か、claude-queue の picker（`C-q q`）から。
-  `--tmux` を付けると detached tmux session（名前は `<basename(メインリポジトリ toplevel)>_<name>`。
-  claude-queue picker も同じ規約で同じ session を指す）の pane で interactive claude
-  （`acceptEdits`）を起動する。`gts <session>` で attach できる。プロンプト無しなら worktree 追加
-  のみで、stdout にパスだけを出す。
-- **委譲元の自動付加**: 委譲元 session の name を解決し、プロンプト末尾へ `## 委譲元` 節を付ける
-  （解決できないときは何も付かない）。委譲先はこれを宛先に完了・不足・中断を SendMessage で報告
-  する。permission 承認だけはこの経路に乗らず、人間が attach して行う。
-- **`--model <alias>`**: 起動する claude のモデルを固定する（`opus` / `sonnet` / `haiku`）。省略
-  すると継承した既定モデルのまま。
-- **`--global`**: worktree の基準 repo を、cwd の repo ではなく `claude-worktree` 自身が置かれて
+- **起動形式**: `--` の後ろにプロンプトを渡すと、既定では `AGENT_ROLE_DELEGATE` に従い `claude` は
+  `claude --bg`（auto mode、`claude attach <short-id>` 到達）、`agy` は detached tmux session（名前は
+  `<basename(メインリポジトリ toplevel)>_<name>`、`gts <session>` 到達）で `agy --mode auto` を起動する。
+  `--tmux` を付けると人間同席の `acceptEdits` / `accept-edits` で detached tmux session を起動する。
+  プロンプト無しなら worktree 追加のみで、stdout にパスだけを出す。
+- **委譲元の自動付加**: 委譲元 session の name / id を解決し、プロンプト末尾へ `## 委譲元` 節を付ける
+  （解決できないときは何も付かない）。Claude 同士は SendMessage、`agy` / 異種委譲は `.delegate/report.md` と
+  `agent-queue memo` で報告する。permission 承認だけはこの経路に乗らず、人間が attach して行う。
+- **`--model <tier|name>`**: 起動する agent のモデルを固定する。tier 名（`heavy` / `standard` / `light`）は
+  対象 agent ごとのモデルへ解決され、具体モデル名・alias はそのまま渡される。省略すると継承した既定モデルのまま。
+- **`--global`**: worktree の基準 repo を、cwd の repo ではなく `agent-worktree` 自身が置かれて
   いる repo（symlink 解決後。= dotrc）にする。無関係な project で作業中に dotrc のグローバル
   harness（rules / skills / bin）を切りたいときに使う。`--seed` のコピー元は cwd の checkout の
   まま。旧名 `--self` も deprecated alias として動く。
 - **`--seed <path>`**（繰り返し可）: 現 checkout の `<path>` を新 worktree の同じ相対位置へコピー
   する。存在しない／checkout 外の seed は worktree 作成前に fail する。
-- **`.claude/worktree-seed`**: 現 checkout のこのファイル（1 行 1 パス、repo root からの相対。行頭
+- **`.claude/worktree-seed` / `.agent/worktree-seed`**: 現 checkout のこれら（1 行 1 パス、repo root からの相対。行頭
   `#` はコメント）に挙げたパスは、`--seed` 無しでも既定で seed される。委譲先が無いと動けない
   gitignore 済み設定（token を供給する設定ファイル、ローカルの `.env` 等）を repo 側が名指しする
   場所。明示 `--seed` と違い挙げたパスが無いときは skip する。絶対パスや checkout の外へ出る

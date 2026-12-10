@@ -221,7 +221,8 @@ done になるまで休眠しない。閉じるのは委譲元の `claude-stop-b
 休眠しない。休眠は作業を終わらせないので、判定が外れても失うのはプロセスだけで、resume すれば戻る。
 
 worktree の滞留も同様に残る — ①はどちらの経路でも走り、誰も消さないので、後片付けは
-後述の「委譲 worktree の後片付け」の `git-reap-gone`（manual 運用）が担う。tmux session を作る経路は
+後述の「委譲 worktree の後片付け」の `git-reap-gone` が担う（委譲元が閉じ損ねた
+経路では委譲元による自動実行も走らないので、人が実行する）。tmux session を作る経路は
 `--tmux` として残してある — 人間が同席して設計を詰めるような、interactivity を要求する
 委譲のためで、退避路ではない。
 
@@ -344,33 +345,37 @@ merge 済みの委譲 worktree とブランチは、手作業の `git worktree r
 - **トリガーは推論せず `[gone]` 状態**。リモートが merge 時にブランチを削除 → `git fetch --prune`
   （スクリプト冒頭で自動実行）で local が `[gone]` 化する、という権威ある外部イベントだけを完了の
   合図にする。`--no-fetch` で冒頭 fetch を抑制できる（呼び出し側／cron が fetch を制御する場合）。
-- **統合先のローカルブランチ（通常 `main`）を checkout した状態で実行する**。そうでなければブランチ・
-  worktree・working tree のいずれも触らず exit 1 し（冒頭の fetch は既に走っている）、どのブランチへ
-  switch すればよいかを案内する（既に別 worktree で checkout 済みならそちらの path を案内する）。
-  `git branch -d` は「upstream があればそれ、無ければ HEAD」の 2 択でしか判定できず base を渡せない。
-  `[gone]` は upstream が消えた状態なので必ず HEAD 基準に落ち、HEAD が統合先でないと下の gate と別の
-  起点を測ることになるため。続けて `origin/HEAD` への `git merge --ff-only` を試み、古いローカル統合先を
-  追随させる（失敗しても abort せず警告して続行する。gate の安全性は ff に依存せず、失敗の帰結は skip が
-  増えるだけで誤削除方向には倒れない）。linked worktree からは統合先を switch できない（main working
-  tree が checkout 済みで、git が二重 checkout を拒否する）ので、main working tree 側で実行する。
-- **reap してよい条件（全通過のみ削除）**: ①統合先（`origin/HEAD` = 通常 `origin/main`）に対し未統合
-  コミットが無い、②HEAD から到達可能（`git branch -d` が実際に使う判定の先取り。worktree を消す前に
-  確認するので「worktree だけ消えてブランチが残る」中途半端な状態が構造的に生じない）、③worktree が
-  紐づくならそれが clean、④その worktree が今いる worktree でない、⑤その worktree の
-  `refs/worktree/stash`（`git-wt-stash` の entry。main working tree から見た名前は
-  `worktrees/<id>/refs/worktree/stash`）が無い。⑤は per-worktree ref が worktree の git dir に置かれ、
-  `git worktree remove` が警告無しに一緒に消すため。skip 時は `git-wt-stash list` で確かめるよう案内する。
-  ⑤は確認した時点の状態で、確認と `git worktree remove` の間に完了した push は守らない。後片付けと
-  stash 操作を並行させない前提である（`docs/design/git-wt-stash.md`）。
-  裸ブランチ（worktree 無し）は①②のみで判定する。
-- **削除は安全形だけ**: `git worktree remove`（`--force` 無し）＋ `git branch -d`（`-D` ではない）。条件を
-  欠くもの・git が拒否したものは skip し、何が blocking か report する。force にはエスカレートしない。
-  これにより dirty／別ブランチへ切替済み（→ `[gone]` ブランチに worktree が紐づかない）等で使用中の
-  worktree は自動的に対象外になる。`.delegate/` は exclude 済みなので③を塞がない。
+- **HEAD にもローカル統合先にも依存しない**。統合の判定は `origin/HEAD`（未設定なら `origin/main`）を
+  基準にするので、その repo のどの worktree から・どのブランチを checkout した状態でも実行できる
+  （今いる worktree とそのブランチだけは消さない）。どちらも無い repo で、ローカルの `main` があるときに限り
+  それを基準にする（使った基準は stderr に出し、ローカルへ落ちたときは警告する）。`git branch -d` は「upstream があればそれ、無ければ
+  HEAD」でしか判定できず、`[gone]` ブランチは必ず HEAD 基準に落ちる。これを使うと HEAD を統合先に固定し、ローカル統合先を
+  fast-forward させる必要が出て、linked worktree から実行できず、main checkout が dirty で ff できない
+  ときは merge 済みブランチが全部 skip される。そこで削除は gate を通した後の
+  `git update-ref -d refs/heads/<branch> <gate で判定した SHA>` で行う。gate 後にブランチが動いて
+  いれば git が拒否する（compare-and-swap）。HEAD がローカル統合先のときだけ `git merge --ff-only` を
+  おまけで試み、失敗は警告に留める。それ以外の HEAD ではローカル統合先を動かさない（他 worktree が
+  checkout しているブランチの ref を裏で動かさないため）。
+- **reap してよい条件（全通過のみ削除）**: ①統合先に対し未統合コミットが無い、②他の worktree で
+  checkout・rebase（head-name と `rebase-merge/update-refs`）・bisect 中でない（`git branch -d` の
+  保護のうちこの範囲を自前で持つ。worktree 一覧が読めない・worktree を admin dir に対応付けられない・状態ファイルが読めない場合は使用中として skip する。worktree を消した
+  後、削除直前にも引き直す）、③紐づく worktree が今いる worktree でない、④その worktree が clean で
+  ディレクトリが残っている、⑤その worktree の `refs/worktree/stash`（`git-wt-stash` の entry。main
+  working tree から見た名前は `worktrees/<id>/refs/worktree/stash`）が無い。⑤は per-worktree ref が
+  worktree の git dir に置かれ、`git worktree remove` が警告無しに一緒に消すため。有無を判定できない
+  ときも②と同じく skip し、skip 時は `git-wt-stash list` で確かめるよう案内する。ディレクトリが無い
+  worktree（④で skip）の `git worktree prune` も同じ ref を消すので、skip 理由は prune の前に中身を
+  確かめるよう案内する。⑤は確認した時点の状態で、確認と `git worktree remove` の間に完了した push は
+  守らない。後片付けと stash 操作を並行させない前提である（`docs/design/git-wt-stash.md`）。
+  裸ブランチ（worktree 無し）は①②で判定する。統合先そのものは対象にしない。
+- **削除は安全形だけ**: `git worktree remove`（`--force` 無し）と、SHA 一致を条件にした
+  `git update-ref -d`。条件を欠くもの・git が拒否したものは skip し、何が blocking か report する。
+  force にはエスカレートしない。ブランチの reflog と `branch.<name>.*` 設定も `git branch -d` と同様に
+  消える。`.delegate/` は exclude 済みなので④を塞がないが、ignored ファイルは worktree ごと消える。
 - 引数でブランチ名を指定するとその対象だけを（同じゲートを通して）reap する。無指定なら全 `[gone]` を
   sweep する。
-- **manual 運用**。cron/janitor の常駐は作っていないが、全 `[gone]` を sweep できる形なので、そのまま
-  cron/loop に挿せる。
+- **委譲元が委譲先を閉じた後に自動で実行する**（手順は `delegate-to-worktree` 手順 6）。cron/janitor の
+  常駐は作っていないが、全 `[gone]` を sweep できる形なので、そのまま cron/loop に挿せる。
 - settings.json で allow 済み（`git-reap-gone` / `git-reap-gone *`）。
 
 ## 既知の差分・今後の論点

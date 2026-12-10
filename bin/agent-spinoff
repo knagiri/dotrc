@@ -19,16 +19,19 @@ set -euo pipefail
 # recorded: a spin-off is an independent root.
 #
 # Usage:
-#   agent-spinoff [--agent claude|agy] [--global] [--model <alias>] -- <prompt...>
+#   agent-spinoff [--agent claude|agy] [--global] [--model <tier|name>] -- <prompt...>
 #
 #   --agent <claude|agy>
 #                  agent to launch (overrides AGENT_ROLE_SPINOFF / AGENT_DEFAULT).
 #   --global       anchor to the repo this script lives in (e.g. your dotfiles
 #                  repo), not cwd. Same meaning and spelling as in
 #                  agent-worktree.
-#   --model <alias>
-#                  pass --model <alias> to the launched agent. Omitted means the
-#                  inherited default; an empty value is rejected.
+#   --model <tier|name>
+#                  pass --model <resolved> to the launched agent. Tier names
+#                  (`heavy` | `standard` | `light`) resolve per target agent via
+#                  `agent_resolve_model`; any other non-empty name is passed
+#                  through verbatim. Omitted means the inherited default; an
+#                  empty value is rejected.
 #   -- <prompt>    the handoff prompt (required, non-empty).
 
 script_dir="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
@@ -77,6 +80,9 @@ if [ "$have_prompt" = 0 ] || [ -z "$prompt" ]; then
 fi
 
 target_agent="$(agent_resolve_role SPINOFF "$explicit_agent")" || exit 1
+if [ -n "$model" ]; then
+  model="$(agent_resolve_model "$target_agent" "$model")" || exit 1
+fi
 
 command -v tmux >/dev/null 2>&1 || { echo "$prog: tmux not found on PATH" >&2; exit 1; }
 

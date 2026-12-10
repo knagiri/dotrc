@@ -1,15 +1,17 @@
 ---
 name: second-opinion
 description: 同一機能・同一不具合への fix が 2 回連続で効かなかったとき（evidence-over-guesswork §3 で立ち止まったとき）、またはユーザーが「セカンドオピニオン聞いて」等と依頼したときに使う。fresh context の最賢モデル sub-agent に根本原因の診断と親セッションの劣化診断を仰ぎ、「継続」か「仕切り直し」かを判定する。修正の実施はしない（診断のみ）。
-allowed-tools: Read, Grep, Glob, Task, Write(~/.claude/handoffs/**)
+allowed-tools: Bash(agent-review-once *), Read, Grep, Glob, Task, Write(~/.claude/handoffs/**)
 ---
 
 # second-opinion
 
 長時間の調査・修正でコンテキストが肥大化すると、誤った前提や hallucination が判断を
 汚染し、「修正した→動作確認で解決しない」の空回りが増える。この skill は診断だけを
-fresh context の sub-agent（最賢モデル）へ外部化する。sub-agent の価値はモデルの賢さ
-以上に **fresh context** にある — 親のコンテキスト汚染から独立した判断が得られる。
+fresh context の別モデル（上位 tier `heavy`）へ外部化する。価値はモデルの賢さ以上に
+**fresh context と異種モデル視点**にある — 親のコンテキスト汚染と単一モデルの盲点から
+独立した判断が得られる。既定は `agent-review-once second-opinion` でクロスレビューを実行し、
+失敗時のみ同一 agent の上位 tier fresh subagent へフォールバックする。
 
 ## 不変条件（厳守）
 
@@ -44,12 +46,20 @@ fresh context の sub-agent（最賢モデル）へ外部化する。sub-agent �
 <関連ファイルパス・ログの場所・参照した docs の URL>
 ```
 
-### 2. sub-agent 起動
+### 2. 診断実行（クロスレビュー優先 + subagent フォールバック）
 
-Task tool で起動する（repo の subagent dispatch は Task に統一。pr-review-loop
-skill も同様）。Task は結果が返るまでブロックする同期実行なので、診断を待って受け取れる。
-利用可能な最賢モデルを使う（この環境では `model: fable`。モデル名は環境に合わせて
-読み替える）。プロンプトは以下の template にブリーフを埋め込む。
+1. **既定経路（`agent-review-once` クロスレビュー）**:
+   - `agent-review-once --new-dir` で一時ディレクトリを作り、手順 1 のブリーフを `<dir>/brief.md` へ書き出す。
+   - 実行する（`AGENT_ROLE_SECOND_OPINION` 既定 `opposite` により、呼び出し元と逆の agent の上位 tier が read-only で診断し、構造化 JSON `root_cause` / `next_steps` / `session_health` を返す）:
+     ```
+     agent-review-once second-opinion --model heavy <dir>/brief.md
+     ```
+   - exit 0 なら、返却 JSON の全文を手順 3 へ渡す。
+
+2. **フォールバック（`agent-review-once` 失敗時のみ・同一 agent subagent）**:
+   `agent-review-once` が非 0 で失敗したら、失敗理由（stderr の `agent-review-once: failure: ...` 行）を記録したうえで、
+   同一 agent の上位 tier fresh subagent（`heavy`: Claude=`Task(subagent_type: "general-purpose", model: "opus")` /
+   agy=`invoke_subagent(TypeName: "research", Model: "pro")`）へ以下のテンプレートにブリーフを埋め込んで渡す。
 
 ```
 あなたは行き詰まった調査・修正タスクの診断医である。依頼元 agent は長いセッションで
@@ -79,11 +89,12 @@ fresh context にある。
 
 ### 3. report 提示と分岐
 
-診断 report は**全文**をユーザーに提示する（要約で潰さない — 要約力自体が劣化して
-いる可能性があるため）。
+診断結果（`agent-review-once` の JSON またはフォールバック report）は**全文**をユーザーに提示する
+（要約で潰さない — 要約力自体が劣化している可能性があるため）。フォールバックしたときは
+`agent-review-once` の失敗理由も 1 行添える。
 
-- **継続可** → 提言されたアプローチで作業を再開する。
-- **仕切り直し推奨** → 手順 4 へ。
+- **継続可**（JSON の `session_health.verdict == "continue"`） → 提言されたアプローチで作業を再開する。
+- **仕切り直し推奨**（JSON の `session_health.verdict == "restart"`） → 手順 4 へ。
 
 ### 4. 仕切り直し（ハンドオフ）
 
