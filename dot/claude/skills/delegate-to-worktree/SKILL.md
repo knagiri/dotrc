@@ -258,7 +258,7 @@ settings で allow 済み（`agent-worktree` / `agent-stop-bg`。旧名 `claude-
 - **委譲元の自動付加**: 委譲元 session の name / id を解決し、プロンプト末尾へ `## 委譲元` 節を付ける
   （解決できないときは何も付かない）。Claude 同士は SendMessage、`agy` / 異種委譲は `.delegate/report.md` と
   `agent-queue memo` で報告する。permission 承認だけはこの経路に乗らず、人間が attach して行う。
-- **`--model <tier|name>`**: 起動する agent のモデルを固定する。tier 名（`ultra` / `heavy` / `standard` / `light`）は
+- **`--model <tier|name>`**: 起動する agent のモデルを固定する。tier 名（`heavy` / `standard` / `light`）は
   対象 agent ごとのモデルへ解決され、具体モデル名・alias はそのまま渡される。省略すると継承した既定モデルのまま。
 - **`--global`**: worktree の基準 repo を、cwd の repo ではなく `agent-worktree` 自身が置かれて
   いる repo（symlink 解決後。= dotrc）にする。無関係な project で作業中に dotrc のグローバル

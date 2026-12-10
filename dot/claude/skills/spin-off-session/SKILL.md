@@ -76,7 +76,7 @@ allowed-tools: Bash(agent-spinoff *), Read, Glob, Grep
 
    dotrc のグローバル harness（rules / skills / bin）に関する切り出しを、他 repo の session から
    出すときは `agent-spinoff --global` を付ける（issue 起票の `gh-issue-file` に `--global` は要らない）。
-   `--model` には tier 名（`ultra` / `heavy` / `standard` / `light`）または具体モデル名を渡せる。
+   `--model` には tier 名（`heavy` / `standard` / `light`）または具体モデル名を渡せる。
 4. 起動後、出力の `window` 行（作った window と pane）と `attach` 行（tmux 内なら
    `tmux switch-client -t <pane_id>`、外なら `tmux attach -t <pane_id>`。その window まで直接
    飛ぶ）をユーザーに伝える。共有 session には window が複数あるので、session 名だけでは
