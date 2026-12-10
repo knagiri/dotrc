@@ -12,12 +12,14 @@
 #   AGENT_ROLE_SECOND_OPINION   default: opposite
 #   AGENT_ROLE_CRAWL            default: agy
 #   AGENT_ROLE_SPINOFF          default: inherit
+#   AGENT_MODEL_CLAUDE_ULTRA    default: fable
 #   AGENT_MODEL_CLAUDE_HEAVY    default: opus
 #   AGENT_MODEL_CLAUDE_STANDARD default: sonnet
 #   AGENT_MODEL_CLAUDE_LIGHT    default: haiku
+#   AGENT_MODEL_AGY_ULTRA       default: gemini-4-carbon-high
 #   AGENT_MODEL_AGY_HEAVY       default: gemini-4-neon-high
-#   AGENT_MODEL_AGY_STANDARD    default: gemini-4-carbon-high
-#   AGENT_MODEL_AGY_LIGHT       default: gemini-4-carbon-low
+#   AGENT_MODEL_AGY_STANDARD    default: gemini-4-neon-medium
+#   AGENT_MODEL_AGY_LIGHT       default: gemini-4-hydrogen-medium
 #
 # Allowed values for AGENT_ROLE_<ROLE>: claude | agy | inherit | opposite.
 # Allowed values for AGENT_DEFAULT and an explicit --agent override: claude | agy.
@@ -33,7 +35,7 @@
 #
 # Resolution in `agent_resolve_model <agent> <tier-or-name>`:
 #   - <agent> must be claude or agy; <tier-or-name> must be non-empty.
-#   - Tier names (`heavy` | `standard` | `light`) resolve via
+#   - Tier names (`ultra` | `heavy` | `standard` | `light`) resolve via
 #     `dotrc_config AGENT_MODEL_<AGENT>_<TIER> <builtin-default>`.
 #   - Any other non-empty string is treated as a concrete model name / alias
 #     and returned verbatim.
@@ -150,12 +152,14 @@ agent_resolve_model() {
     return 2
   fi
   case "${agent}:${spec}" in
+    claude:ultra)    key="AGENT_MODEL_CLAUDE_ULTRA";    def="fable" ;;
     claude:heavy)    key="AGENT_MODEL_CLAUDE_HEAVY";    def="opus" ;;
     claude:standard) key="AGENT_MODEL_CLAUDE_STANDARD"; def="sonnet" ;;
     claude:light)    key="AGENT_MODEL_CLAUDE_LIGHT";    def="haiku" ;;
+    agy:ultra)       key="AGENT_MODEL_AGY_ULTRA";       def="gemini-4-carbon-high" ;;
     agy:heavy)       key="AGENT_MODEL_AGY_HEAVY";       def="gemini-4-neon-high" ;;
-    agy:standard)    key="AGENT_MODEL_AGY_STANDARD";    def="gemini-4-carbon-high" ;;
-    agy:light)       key="AGENT_MODEL_AGY_LIGHT";       def="gemini-4-carbon-low" ;;
+    agy:standard)    key="AGENT_MODEL_AGY_STANDARD";    def="gemini-4-neon-medium" ;;
+    agy:light)       key="AGENT_MODEL_AGY_LIGHT";       def="gemini-4-hydrogen-medium" ;;
     *)
       printf '%s\n' "$spec"
       return 0

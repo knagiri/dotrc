@@ -142,7 +142,8 @@ run_once() {
     -u CLAUDECODE -u CLAUDE_CODE_SESSION_ID -u CLAUDE_JOB_DIR \
     -u ANTIGRAVITY_CONVERSATION_ID -u ANTIGRAVITY_AGENT -u ANTIGRAVITY_TRAJECTORY_ID \
     -u TMUX_PANE -u AGENT_DEFAULT -u AGENT_ROLE_REVIEW -u AGENT_ROLE_SECOND_OPINION \
-    -u AGENT_MODEL_CLAUDE_HEAVY -u AGENT_MODEL_AGY_HEAVY \
+    -u AGENT_MODEL_CLAUDE_ULTRA -u AGENT_MODEL_CLAUDE_HEAVY \
+    -u AGENT_MODEL_AGY_ULTRA -u AGENT_MODEL_AGY_HEAVY \
     -u AGENT_REVIEW_PLUGIN_ROOT -u AGENT_REVIEW_ONCE_TIMEOUT -u AGENT_REVIEW_ONCE_MAX_ARG_BYTES \
     PATH="$stubs:$PATH" \
     GH_STUB_HEAD="$head_sha" \
@@ -493,6 +494,32 @@ if [ "$rc" -eq 0 ] \
   pass "second-opinion via agy returns validated structured JSON with tightened deny settings"
 else
   nope "second-opinion via agy failed (rc=$rc out=$out err=$err)"
+fi
+
+run_once \
+  ANTIGRAVITY_CONVERSATION_ID=g1 \
+  AGENT_STUB_ARGV="$tmp/so-claude-ultra.argv" \
+  AGENT_STUB_OUT="$so_claude_ok" \
+  -- second-opinion --model ultra "$brief"
+if [ "$rc" -eq 0 ] \
+   && jq -e '.agent == "claude" and .model == "fable" and .session_health.verdict == "continue"' <<<"$out" >/dev/null \
+   && grep -A1 -Fx -- '--model' "$tmp/so-claude-ultra.argv" | grep -Fxq 'fable'; then
+  pass "second-opinion --model ultra via claude resolves to fable"
+else
+  nope "second-opinion --model ultra via claude failed (rc=$rc out=$out err=$err)"
+fi
+
+run_once \
+  CLAUDE_CODE_SESSION_ID=c1 \
+  AGENT_STUB_ARGV="$tmp/so-agy-ultra.argv" \
+  AGENT_STUB_OUT="$so_agy_ok" \
+  -- second-opinion --model ultra "$brief"
+if [ "$rc" -eq 0 ] \
+   && jq -e '.agent == "agy" and .model == "gemini-4-carbon-high" and .session_health.verdict == "continue"' <<<"$out" >/dev/null \
+   && grep -A1 -Fx -- '--model' "$tmp/so-agy-ultra.argv" | grep -Fxq 'gemini-4-carbon-high'; then
+  pass "second-opinion --model ultra via agy resolves to gemini-4-carbon-high"
+else
+  nope "second-opinion --model ultra via agy failed (rc=$rc out=$out err=$err)"
 fi
 
 # A readable file in the checkout, outside /tmp and ~/.claude/jobs (sandbox.sh
