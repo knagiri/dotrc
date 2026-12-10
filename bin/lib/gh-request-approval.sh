@@ -9,8 +9,9 @@
 # (see bin/gh-request-approval).
 #
 # Prerequisites: bin/lib/gh-mise.sh, bin/lib/grant-gate.sh and
-# bin/lib/approve-dotrc.sh are sourced; jq and git are on PATH; the caller has set gra_config_root (a plain shell variable,
-# not read from the environment): the directory holding <OWNER>/<NAME>/workflow.
+# bin/lib/approve-dotrc.sh are sourced; jq, git, realpath and readlink are on PATH; the
+# caller has set gra_config_root (a plain shell variable, not read from the
+# environment): the directory holding <OWNER>/<NAME>/workflow.
 # Defines gg_fetch_file for grant-gate.sh.
 #
 # Every failure prints its reason to stderr and exits with one of these codes:
@@ -25,8 +26,8 @@ gra_config_root=""
 gra_host=""
 # set by gra_main: the repo as `gh repo view` names it (OWNER/NAME).
 gra_nwo=""
-# set by gra_check_paths: the default branch's tip the range starts from, and
-# the number of files the compare lists for that range.
+# set by gra_list_paths: the default branch's tip (the range runs from its merge
+# base with <sha>), and the number of files the compare lists for that range.
 gra_base_sha=""
 gra_nfiles=""
 
@@ -121,7 +122,8 @@ gra_path_reason() {
 }
 
 # gra_check_paths <nwo> <base branch> <sha> <scratch dir> -- gra_list_paths,
-# then no path has a gra_path_reason. Dies with 4 on a refusal.
+# then no path has a gra_path_reason. Dies with 4 on a refusal. (gra_list_paths
+# sets gra_base_sha and gra_nfiles.)
 gra_check_paths() {
   local p r
   gra_list_paths "$1" "$2" "$3" "$4" 4
@@ -248,7 +250,8 @@ gra_preview_attribute() {
 # --preview (see bin/gh-request-approval); exits 0, 4 or 1.
 gra_preview() {
   local root="$1" nwo="$2" default_branch="$3" sha="$4"
-  local scratch p r i n unattributed=()
+  local scratch p r i n unattributed=() scope_note=""
+  [ "$nwo" = knagiri/dotrc ] || scope_note=" (by the protected paths and grant-gate only; no repo-specific targets were judged)"
   declare -gA gra_pv_why=()
   gra_pv_order=() gra_pv_paths=()
 
@@ -268,7 +271,8 @@ gra_preview() {
   gra_scan_content "$nwo" "$sha" "$sha" "$scratch"
   for r in "${gg_reasons[@]}"; do
     # an indented line continues the reason before it (an error excerpt)
-    [[ "$r" != "  "* ]] || continue
+    # (it cannot go on a one-line-per-path stdout, so it goes to stderr)
+    if [[ "$r" == "  "* ]]; then printf '%s\n' "$r" >&2; continue; fi
     n=0
     while IFS= read -r -d '' p; do
       gra_preview_add "$p" "$r"; n=$((n + 1))
@@ -277,8 +281,8 @@ gra_preview() {
   done
 
   if [ "$nwo" = knagiri/dotrc ]; then
-    # The targets are read from the default branch's tip the range starts from
-    # (gra_base_sha), never from a working tree: a clone of the local repository
+    # The targets are read from the default branch's tip (gra_base_sha; the
+    # range runs from its merge base with <sha>), never from a working tree: a clone of the local repository
     # at that commit, which has to be there already (fetched).
     git -C "$root" cat-file -e "$gra_base_sha^{commit}" 2>/dev/null \
       || gra_die 1 "$default_branch's tip $gra_base_sha is not in the local repository; run git fetch origin and try again"
@@ -306,10 +310,10 @@ gra_preview() {
     exit 1
   fi
   if [ "${#gra_pv_order[@]}" -ne 0 ]; then
-    echo "$gra_me: ${#gra_pv_order[@]} path(s) of $sha need a human's approval" >&2
+    echo "$gra_me: ${#gra_pv_order[@]} path(s) of $sha need a human's approval$scope_note" >&2
     exit 4
   fi
-  echo "$gra_me: nothing in $sha needs a human's approval" >&2
+  echo "$gra_me: nothing in $sha needs a human's approval$scope_note" >&2
   exit 0
 }
 

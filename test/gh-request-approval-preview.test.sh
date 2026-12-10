@@ -236,9 +236,60 @@ ck_linkmap() {  # a new entry in a dot/ dir: the dir is listed with a trailing '
   [ "$rc" -eq 0 ]
 }
 
-checks="ck_no_pr ck_args ck_paths ck_content ck_join ck_rename ck_symlink ck_unattributed ck_limits ck_tab ck_nondotrc ck_dotrc ck_reads_tip ck_absent_tip ck_linkmap"
+ck_fmfail() {  # a frontmatter that cannot be compared: listed once; its excerpt goes to stderr, not stdout
+  reset_state example-org/example-repo "$tip1"; files_of skills/x/SKILL.md; pv "$1"
+  [ "$rc" -eq 4 ] && [ "$(wc -l <"$tmp/out")" -eq 1 ] \
+    && [ "$(cut -f1 "$tmp/out")" = skills/x/SKILL.md ] \
+    && grep -q 'frontmatter could not be compared' "$tmp/out" \
+    && ! grep -q 'Not Found' "$tmp/out" && grep -q 'Not Found' "$tmp/err"
+}
+ck_entry() {  # the entry itself (its source lines) lists dotrc's targets; <dir> holds gh-request-approval and lib/
+  local e="$tmp/entry"
+  rm -rf "$e"; mkdir -p "$e/stub"
+  cp -a "$1/gh-request-approval" "$1/lib" "$e/"
+  # the clean PATH of the entry gets the stubs in front; nothing else is changed
+  sed -i "s|^fixed_path=.*|fixed_path=\"$e/stub:\$home/.local/bin:/usr/local/bin:/usr/bin:/bin\"|" "$e/gh-request-approval"
+  # the entry refuses any other variable, so the stub carries its own state
+  { echo '#!/usr/bin/env bash'; echo "export GRA_LOG='$tmp/log' GRA_STATE='$state'"; tail -n +2 "$stubdir/gh"; } >"$e/stub/gh"
+  cp "$stubdir/mise" "$e/stub/mise"; chmod +x "$e/stub/gh" "$e/stub/mise"
+  reset_state knagiri/dotrc "$tip1"; files_of bin/wrap docs/a.md; : >"$tmp/log"
+  rc=0
+  (cd "$wt" && timeout 30 "$e/gh-request-approval" --preview "$sha") >"$tmp/out" 2>"$tmp/err" || rc=$?
+  [ "$rc" -eq 4 ] && out_is "bin/wrap${TAB}bin/wrap is protected"
+}
+ck_die_head() {  # a head-side dot/<dir> listing that cannot be read: cannot judge (1), nothing listed
+  reset_state knagiri/dotrc "$tip1"; added dot/claude/new.md; rm -f "$state/dirs/$sha/dot/claude.json"; pv "$1"
+  [ "$rc" -eq 1 ] && [ ! -s "$tmp/out" ] && grep -q 'contents/dot/claude' "$tmp/err"
+}
+ck_both() {  # a listed path and a reason that names none: cannot judge (1), the path still listed
+  reset_state example-org/example-repo "$tip1"; files_of .github/x.yml docs/a.md; diff_block .github/x.yml >"$state/diff"
+  pv "$1"
+  [ "$rc" -eq 1 ] && [ "$(cut -f1 "$tmp/out")" = .github/x.yml ] && grep -q 'cannot judge' "$tmp/err"
+}
+ck_symrename() {  # a renamed symlink: the old and the new path are both listed
+  reset_state example-org/example-repo "$tip1"
+  jq -n '[{filename: "docs/l2", previous_filename: "docs/l1", status: "renamed"}]' >"$state/files.json"
+  printf '%s\n' 'diff --git a/docs/l1 b/docs/l2' 'similarity index 100%' 'rename from docs/l1' 'rename to docs/l2' \
+    'index 1111111..1111111 120000' >"$state/diff"
+  pv "$1"
+  [ "$rc" -eq 4 ] && [ "$(cut -f1 "$tmp/out" | sort)" = "$(printf '%s\n' docs/l1 docs/l2)" ]
+}
+ck_newline() {  # a path with a newline: cannot judge (1), nothing listed, and by that reason
+  reset_state example-org/example-repo "$tip1"
+  jq -n --arg p $'docs/a\nb.md' '[{filename: $p, status: "modified"}]' >"$state/files.json"; : >"$state/diff"
+  pv "$1"
+  [ "$rc" -eq 1 ] && [ ! -s "$tmp/out" ] && grep -q 'tab or a newline' "$tmp/err"
+}
+ck_newdir() {  # a new dot/<dir> that the base cannot list: labeled "dot/<dir>/", with "dot/"
+  reset_state knagiri/dotrc "$tip1"; added dot/newdir/x; listing "$tip1" dot newdir
+  pv "$1"
+  [ "$rc" -eq 4 ] && [ "$(cut -f1 "$tmp/out")" = "$(printf '%s\n' dot/ dot/newdir/)" ]
+}
+
+checks="ck_no_pr ck_args ck_paths ck_content ck_join ck_rename ck_symlink ck_unattributed ck_limits ck_tab ck_nondotrc ck_dotrc ck_reads_tip ck_absent_tip ck_linkmap ck_fmfail ck_entry ck_die_head ck_both ck_symrename ck_newline ck_newdir"
 for c in $checks; do
-  if "$c" "$bindir/lib"; then echo "ok: $c"
+  arg="$bindir/lib"; [ "$c" = ck_entry ] && arg="$bindir"
+  if "$c" "$arg"; then echo "ok: $c"
   else echo "FAIL: $c rc=$rc out=$(cat "$tmp/out") log=$(cat "$tmp/log") err=$(cat "$tmp/err")"; fail=1; fi
 done
 
@@ -248,7 +299,11 @@ done
 # being a no-op, and `bash -n` one that no longer parses from passing for the
 # wrong reason. Every mutant still runs only against the stub.
 expect_broken() {  # expect_broken <name> <sed expression> <check>
-  local d="$tmp/mutant-$1" lib="gh-request-approval.sh"
+  expect_broken_in gh-request-approval.sh "$@"
+}
+expect_broken_in() {  # expect_broken_in <lib file> <name> <sed expression> <check>
+  local lib="$1"; shift
+  local d="$tmp/mutant-$1"
   rm -rf "$d"; mkdir -p "$d"; cp -a "$bindir/lib/." "$d/"
   sed "$2" "$bindir/lib/$lib" >"$d/$lib"
   if cmp -s "$bindir/lib/$lib" "$d/$lib"; then
@@ -271,8 +326,23 @@ expect_broken nosymlink 's/|| "\$r" == "\$sym\$p b\/"\* || ( "\$r" == "\$sym"\* 
 expect_broken nounattributed 's|if \[ "\${#unattributed\[@\]}" -ne 0 \]; then|if false; then|' ck_unattributed
 expect_broken limitrc 's|"\$sha" "\$scratch" 1$|"$sha" "$scratch" 4|' ck_limits
 expect_broken notab 's|\[\[ "\$p" != \*\[\$'"'"'\\t\\n'"'"'\]\* \]\] \|\||true \|\||' ck_tab
-expect_broken exit4as0 '/need a human.s approval" >&2$/{n;s/exit 4/exit 0/}' ck_paths
+expect_broken exit4as0 '/need a human.s approval\$scope_note" >&2$/{n;s/exit 4/exit 0/}' ck_paths
 expect_broken nodotrcreasons 's|gra_preview_add "\${aap_reason_paths\[\$i\]}"|: "${aap_reason_paths[$i]}"|' ck_dotrc
 expect_broken nopreviewbranch 's|gra_preview "\$root" "\$nwo"|: "$root" "$nwo"|' ck_no_pr
+expect_broken nofmstderr 's|printf '"'"'%s\\n'"'"' "\$r" >&2; continue; fi|continue; fi|' ck_fmfail
+expect_broken fmnocontinue 's|>&2; continue; fi|>\&2; fi|' ck_fmfail
+expect_broken dieas4 's|aap_die() { gra_die 1 |aap_die() { gra_die 4 |' ck_die_head
+expect_broken dienoop 's|aap_die() { gra_die 1 "\$\*"; }|aap_die() { :; }|' ck_die_head
+expect_broken unattrafter4 's|if \[ "\${#unattributed\[@\]}" -ne 0 \]; then|if [ "${#unattributed[@]}" -ne 0 ] \&\& [ "${#gra_pv_order[@]}" -eq 0 ]; then|' ck_both
+expect_broken nosymold 's/ || "\$r" == "\$sym\$p b\/"\*//' ck_symrename
+expect_broken nosymnew 's/ || ( "\$r" == "\$sym"\* \&\& "\$r" == \*" b\/\$p" )//' ck_symrename
+expect_broken nonewline 's|\[\$'"'"'\\t\\n'"'"'\]|[$'"'"'\\t'"'"']|' ck_newline
+expect_broken_in approve-dotrc.sh nodirlabel 's|aap_add "\$d/" "\$d: cannot list|aap_add "$d" "$d: cannot list|' ck_newdir
+# the entry: mutated copy of bin/gh-request-approval (with the real lib/)
+d="$tmp/mutant-entry"; rm -rf "$d"; mkdir -p "$d"; cp -a "$bindir/lib" "$d/"
+sed '/^\. "\$here\/lib\/approve-dotrc.sh"$/d' "$bindir/gh-request-approval" >"$d/gh-request-approval"
+if cmp -s "$bindir/gh-request-approval" "$d/gh-request-approval"; then echo "FAIL: mutant 'noentrysource' is identical"; fail=1
+elif ! ck_entry "$d"; then echo "ok: mutant 'noentrysource' breaks ck_entry"
+else echo "FAIL: mutant 'noentrysource' still passes ck_entry"; fail=1; fi
 
 exit "$fail"

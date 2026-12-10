@@ -116,14 +116,17 @@ set -euo pipefail
 # It looks at no PR gate (author, state, reviews, head) and starts nothing.
 # stdout: one line per path that needs a human's approval, "<path><TAB><reasons>"
 # (reasons joined by "; "; a path ending in '/' is a dot/ directory whose
-# entries change, i.e. the files added to or removed from it). It is advice,
+# entries differ between the default branch's tip and <SHA>: files added or
+# removed by the range, or by the default branch since <SHA> forked from it).
+# It is advice,
 # not a gate: the approve workflow judges the PR on its own.
 # Exit codes: 0 no path needs a human, 4 some do (listed), 1 it cannot judge
 # (100 or more files or none, a reason that names no path, a path with a tab or
-# a newline, the base commit not fetched, any failure as above); 1 is meant to be
+# a newline, the base commit not fetched (knagiri/dotrc), any failure as above);
+# on 1, stdout may still list the paths it could attribute; 1 is meant to be
 # read as 4.
 #
-# Requires jq and git (see bin/list-install.sh). The logic lives in
+# Requires jq, git, realpath and readlink (see bin/list-install.sh). The logic lives in
 # bin/lib/gh-request-approval.sh; this file only clears the environment.
 #
 # Usage: gh-request-approval <PR-number> <head-SHA>
