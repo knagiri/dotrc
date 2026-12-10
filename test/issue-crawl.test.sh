@@ -281,7 +281,7 @@ else echo "FAIL: rejected marking calls=$(cat "$calls")"; fail=1; fi
 # Delegation: one slot left (one open auto PR), so only the largest group goes,
 # on a branch of its own and marked before the worktree starts.
 wt="$(grep -c '^claude-worktree ' "$calls")"
-if [ "$wt" -eq 1 ] && grep -q '^claude-worktree --global --model opus group-2-20260630000000 -- ' "$calls" \
+if [ "$wt" -eq 1 ] && grep -q '^claude-worktree --model opus group-2-20260630000000 -- ' "$calls" \
   && called "gh-issue-group mark 2 delegated"; then
   echo "ok: the cap leaves one slot, filled by the group with the most observations"
 else echo "FAIL: delegation wt=$wt calls=$(cat "$calls")"; fail=1; fi
@@ -525,7 +525,7 @@ prs "$(pr 401 CLOSED null '"2026-06-01T12:00:00Z"' group-4-20260610000000)" \
   "$(pr 501 CLOSED null '"2026-06-25T00:00:00Z"' group-5-20260615000000)"
 run
 if called "gh-issue-group mark 4 clear" \
-  && grep -q '^claude-worktree --global --model opus group-4-20260630000000 -- ' "$calls"; then
+  && grep -q '^claude-worktree --model opus group-4-20260630000000 -- ' "$calls"; then
   echo "ok: a rejected group with observations newer than its closed PR is cleared and delegated again"
 else echo "FAIL: rejection lift calls=$(cat "$calls")"; fail=1; fi
 

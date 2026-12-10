@@ -75,7 +75,7 @@ issue に autolink され、誤った誘導になるため。issue の template 
    起動する。期限切れ・未分類の観測の振り分け・PR の後始末・委譲判定を順に行う。振り分けだけ
    `claude -p` に任せ、件数・期限・委譲の判定は決定論的に行う。issue の読み書きは issue repo、
    PR・branch・worktree は dotrc（cwd は dotrc の root）で行う
-3. **委譲**: 閾値を超えたグループごとに `claude-worktree --global` で委譲先（委譲ごとに新しい
+3. **委譲**: 閾値を超えたグループごとに `claude-worktree` で委譲先（委譲ごとに新しい
    branch `group-<N>-<stamp>`）を起こす。委譲先は `design-from-observations` skill で観測を全部読んで構造的な改善策を設計し、
    `implement-and-review` で実装して PR（label `auto/structural`）を出す。PR 本文の冒頭に、束ねた
    観測の要旨・共通する根本原因・この策にした理由を、issue 番号も観測本文も写さずに書く。
