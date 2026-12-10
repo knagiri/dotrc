@@ -219,4 +219,20 @@ if [ -z "$out" ]; then echo "ok: non-Bash tool -> none"; else echo "FAIL: non-Ba
 # replaces it).
 expect "stash: git stash pop -> none" none "$bm" "git stash pop"
 
+# settings.json registers this hook under its current name. A stale or
+# misspelled name is only a runtime "command not found" (non-blocking), which
+# would silently disable the guard. $CLAUDE_HOOK_MAIN_BRANCH_GUARD_SETTINGS
+# overrides the file for the discrimination check.
+settings="${CLAUDE_HOOK_MAIN_BRANCH_GUARD_SETTINGS:-$here/../dot/claude/settings.json}"
+settings_check() { # <label> <jq filter>
+  if jq -e "$2" "$settings" >/dev/null; then echo "ok: $1"; else echo "FAIL: $1"; fail=1; fi
+}
+settings_check "settings: PreToolUse Bash registers claude-hook-main-branch-guard" \
+  '[.hooks.PreToolUse[] | select(.matcher=="Bash") | .hooks[] | select(.type=="command" and .command=="claude-hook-main-branch-guard")] | length >= 1'
+settings_check "settings: no hook still uses the old claude-hook-git-guard name" \
+  '[.hooks[][]?.hooks[]? | select(.command=="claude-hook-git-guard")] | length == 0'
+if [ -x "$here/../bin/claude-hook-main-branch-guard" ]; then
+  echo "ok: bin/claude-hook-main-branch-guard is executable"
+else echo "FAIL: bin/claude-hook-main-branch-guard is not executable"; fail=1; fi
+
 exit "$fail"
