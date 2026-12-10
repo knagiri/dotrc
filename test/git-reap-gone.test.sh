@@ -549,6 +549,30 @@ else
   fi
 fi
 
+# --- Q2: unreadable worktree gitdir file -> branch kept, report printed -------
+if [ "$(id -u)" = 0 ]; then
+  echo "skip: Q2: running as root, chmod 000 does not block reads"
+else
+  read -r bare work < <(new_case caseQ2)
+  merged_gone "$work"
+  git -C "$work" fetch -q --prune
+  git -C "$work" worktree add -q "$tmp/caseQ2/wt" feat
+  gd="$(git -C "$tmp/caseQ2/wt" rev-parse --path-format=absolute --git-dir)/gitdir"
+  # git prunes a worktree whose gitdir is unreadable during auto maintenance (run by
+  # merge), which would hide the case; keep maintenance off so the script sees it.
+  git -C "$work" config gc.auto 0; git -C "$work" config maintenance.auto false
+  chmod 000 "$gd"
+  if cat "$gd" >/dev/null 2>&1; then bad "Q2: setup: gitdir still readable"; fi
+  out="$(cd "$work" && "$src" --no-fetch 2>&1)"; rc=$?
+  chmod 600 "$gd"
+  branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
+  if [ "$rc" -eq 0 ] && [ "$branch_left" = yes ] && grep -q 'cannot read .*gitdir' <<<"$out"; then
+    ok "Q2: an unreadable worktree gitdir file keeps the branch"
+  else
+    bad "Q2: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
+  fi
+fi
+
 # --- R: the main working tree rebases / bisects the branch -------------------
 # Run from a linked worktree; the main worktree's state lives in the common dir.
 read -r bare work < <(new_case caseR1)

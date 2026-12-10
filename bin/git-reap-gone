@@ -181,7 +181,12 @@ scan_worktrees() {
   out="$(git worktree list --porcelain)" || { scan_err="cannot list worktrees"; return 1; }
   for g in "$common"/worktrees/*/gitdir; do
     [ -f "$g" ] || continue
-    IFS= read -r p <"$g" || [ -n "$p" ] || continue
+    # A gitdir that exists but cannot be opened must fail closed (the open is
+    # scoped with a group so stderr is not redirected for the rest of the script).
+    { exec 9<"$g"; } 2>/dev/null || { scan_err="cannot read $g"; return 1; }
+    p=""; IFS= read -r p <&9 || true
+    exec 9<&-
+    [ -n "$p" ] || continue
     # worktree.useRelativePaths (git 2.48+) stores the path relative to the
     # admin dir. `realpath -m` normalizes without needing the directory to
     # exist (prunable worktrees), so both sides compare in the same form.
