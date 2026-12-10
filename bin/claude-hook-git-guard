@@ -25,7 +25,8 @@
 #
 #   git switch -c|-C|--create|--force-create|--orphan <name>,
 #   git checkout -b|-B|--orphan <name>
-#     (also the glued forms -c<name> / --create=<name> / --orphan=<name> / -b<name>)
+#     (also the glued forms -c<name> / --create=<name> / --orphan=<name> /
+#     -b<name>)
 #     Creating a branch in the main working tree leaves the main checkout on
 #     another branch with the changes that follow. The target dir is a main
 #     working tree when `git rev-parse --path-format=absolute --git-common-dir
@@ -42,8 +43,8 @@
 #     editing straight on the main working tree's branch without creating one
 #     is not caught here.
 #
-# Decisions: when one call has both a deny and an ask, deny wins over ask, and the reasons shown
-# are those of the winning decision only.
+# Decisions: when one call has both a deny and an ask, deny wins over ask,
+# and the reasons shown are those of the winning decision only.
 #
 # Detection is deliberately naive: the aim is catching accidental calls, not an
 # adversary. The command string is cut into parts on ; && || | and newlines,
