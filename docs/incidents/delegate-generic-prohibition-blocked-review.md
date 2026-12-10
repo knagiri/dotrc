@@ -14,14 +14,17 @@
 
 ## 観測
 
-当時 `<PROHIBITIONS>` を修正役へ渡していた記述（この PR の base）:
+廃止前の main（`c47af81`）の `fixer-prompt.md` を読む。廃止した変更は
+`git log -S '<PROHIBITIONS>'` で辿れる。
 
 ```
-$ rg -n 'PROHIBITIONS' dot/claude/skills/pr-review-loop/SKILL.md dot/claude/skills/pr-review-loop/fixer-prompt.md
+$ git show c47af81:dot/claude/skills/pr-review-loop/fixer-prompt.md | rg -n PROHIBITIONS
+5:親から渡されたパラメータ（`<PR>`・`<FINDINGS_TO_FIX>`・`<DISPOSITIONS>`・`<PROHIBITIONS>`）を使って以下を実施し、
+10:- **禁止事項（`<PROHIBITIONS>`）**: 呼び出し元から渡された、破壊的・不可逆・外向きの操作の制約（無ければ「なし」）。
 ```
 
-修正役の prompt 雛形と `fixer-prompt.md` の「禁止事項（`<PROHIBITIONS>`）」項が該当し、後者は
-「守る制約であり、修正の検証のためでもここに挙がった操作は実行しない」と定めていた。
+修正役は `<PROHIBITIONS>` をパラメータとして受け取り、10 行目の項が続く文で「守る制約であり、
+修正の検証のためでもここに挙がった操作は実行しない」と定めていた。
 
 ## 判断
 
