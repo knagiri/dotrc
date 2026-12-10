@@ -115,6 +115,7 @@ jobs:
             test/gh-mise.test.sh \
             test/gh-request-approval.test.sh \
             test/gh-wrappers.test.sh \
+            test/grant-gate.test.sh \
             test/issue-crawl.test.sh \
             test/git-reap-gone.test.sh \
             test/post-merge-hook.test.sh \
