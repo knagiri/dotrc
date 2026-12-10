@@ -30,12 +30,12 @@
 
 | 役割 | 設定キー | 既定の目安 | 狙い |
 |---|---|---|---|
-| 共通フォールバック | `AGENT_DEFAULT` | `claude` | 呼び出し元を判別できない非対話経路の既定値 |
-| 対話・設計・統括 | （起動コマンドで選択） | `claude` を基本窓口 | 対面 UI/UX は `claude` が優位。設計の壁打ち・レビューには Gemini 上位モデルや `fable` を併用 |
+| 共通フォールバック | `AGENT_DEFAULT` | `claude` | 呼び出し元を判別できない経路（agent セッション外からの起動等）の既定値 |
+| 対話・設計・統括 | （起動コマンドで選択） | `claude` を基本窓口 | 対面 UI/UX は `claude` が優位。設計の壁打ち・レビューには Gemini や Claude の上位モデル（Claude 側の設定例 `fable` 等）を併用 |
 | 委譲実装（`agent-worktree`） | `AGENT_ROLE_DELEGATE` | コード既定 `inherit`（推奨設定 `agy`） | 最大の token 消費源で実装品質の差は小さいため、`agy` へ逃がして Claude 枠を温存。`--agent` 指定で案件難度ごとに上書き可 |
-| PR 専門レビュー・独立レビュー（`pr-review-loop` 1 巡目 / `agent-review`） | `AGENT_ROLE_REVIEW` | `opposite` | `pr-review-loop` 1 巡目の特化専門レビュー 4 観点（該当変更時のみ）と独立起動の `agent-review` を呼び出し元と逆の agent へ送る（`agy` 委譲実装からの専門レビューは指摘の細かい `claude` 側へ戻す。`pr-review-loop` の汎用レビュー役・修正役は委譲先と同一 agent） |
-| セカンドオピニオン（`second-opinion`） | `AGENT_ROLE_SECOND_OPINION` | `opposite` | 行き詰まり時の原因・セッション劣化診断（`root_cause` / `next_steps` / `session_health`）を逆 agent へ外部化。`claude` 対話からは `agy` へ、`agy` 委譲セッションからは `claude` へ双方向に送る |
-| 観測 issue 巡回（`issue-crawl`） | `AGENT_ROLE_CRAWL` | `agy` | 日次クラスタリングの固定消費を Gemini 側へ逃がす |
+| PR 専門レビュー・独立レビュー（`pr-review-loop` 1 巡目 / `agent-review`） | `AGENT_ROLE_REVIEW` | `opposite` | `pr-review-loop` 1 巡目の特化専門レビュー 4 観点（該当変更時のみ）と独立起動の `agent-review` を、呼び出し元と逆の agent へ送る |
+| セカンドオピニオン（`second-opinion`） | `AGENT_ROLE_SECOND_OPINION` | `opposite` | 行き詰まり時の原因・セッション劣化診断を呼び出し元と逆の agent へ外部化する |
+| 観測 issue 巡回（`issue-crawl`） | `AGENT_ROLE_CRAWL` | `agy` | 日次クラスタリングの固定消費を Gemini 側へ逃がす（§4 で接続） |
 | 切り出し（`agent-spinoff`） | `AGENT_ROLE_SPINOFF` | `inherit` | 呼び出し元と同じ UI を維持しつつ `--agent` で切替可 |
 
 Claude Code を対面窓口としつつ枠消費を抑える基本形（`~/.config/dotrc/config` の例）:
@@ -47,7 +47,7 @@ AGENT_ROLE_SECOND_OPINION=opposite
 AGENT_ROLE_CRAWL=agy
 ```
 
-この配置では、対話窓口を Claude Code 側に残しつつ、消費量の大きい委譲実装（`pr-review-loop` の汎用レビュー役・修正役を含む）と日次 issue 巡回を `agy`（Gemini）側へ逃がせる。`agy` 委譲セッション内の `pr-review-loop` では、1 巡目の特化専門レビュー 4 観点（該当変更時）が `AGENT_ROLE_REVIEW=opposite` で指摘の細かい `claude` 側へ戻る（独立起動の `agent-review` も同様に `AGENT_ROLE_REVIEW` に従い呼び出し元の逆、agent 外シェルからは `AGENT_DEFAULT` の `claude` で起動する）。行き詰まり時の診断（`second-opinion`）は `AGENT_ROLE_SECOND_OPINION=opposite` により `claude` 対話からは `agy` へ、`agy` 委譲セッションからは `claude` へ双方向に送る。Claude 側の枠が逼迫した進行中セッションは `agent-session handoff` で `agy` へ引き継ぐ。
+この配置では、対話窓口を Claude Code 側に残しつつ、消費量の大きい委譲実装（`AGENT_ROLE_DELEGATE=agy`）を `agy` 側へ逃がせる。`agy` 委譲セッション内で `pr-review-loop` を回す場合は、汎用レビュー役・修正役も呼び出し元（orchestrator）と同一の `agy` 側で動き、1 巡目の特化専門レビュー 4 観点（該当変更時）が `AGENT_ROLE_REVIEW=opposite` で指摘の細かい `claude` 側へ送られる（独立起動の `agent-review` も同様に呼び出し元の逆、agent 外シェルからは `AGENT_DEFAULT` の `claude` で起動する）。行き詰まり時の診断（`second-opinion`）は `AGENT_ROLE_SECOND_OPINION=opposite` により `claude` 対話からは `agy` へ、`agy` 委譲セッションからは `claude` へ双方向に送る。`AGENT_ROLE_CRAWL=agy` は Phase 4（§4）で `issue-crawl` が参照予定の定義済みキーであり、現行の `issue-crawl` 自体は未切替で `claude` を直接呼び出す。
 
 解決順はどのコマンドでも揃える。
 
@@ -222,7 +222,7 @@ worktree 作成（`<main-top>/.worktrees/<name>`）・`git fetch`・base 解決�
 
 `codex-review`（[codex-specialist-review.md](codex-specialist-review.md)）の安全設計を踏襲し、read-only・ephemeral・構造化出力固定の異種 agent 呼び出しラッパー `bin/agent-review-once` を設ける。
 
-- 用途: `pr-review-loop` 1 巡目の特化専門レビュー 4 観点（`pr-test-analyzer` / `silent-failure-hunter` / `type-design-analyzer` / `comment-analyzer`、該当変更時のみ、`AGENT_ROLE_REVIEW=opposite`）および行き詰まり診断の `second-opinion`（`AGENT_ROLE_SECOND_OPINION=opposite`）で異種 agent を単発実行する（`pr-review-loop` の汎用レビュー役・修正役は委譲先と同一 agent の subagent で動く）。
+- 用途: `pr-review-loop` 1 巡目の特化専門レビュー 4 観点（`pr-test-analyzer` / `silent-failure-hunter` / `type-design-analyzer` / `comment-analyzer`、該当変更時のみ、`AGENT_ROLE_REVIEW=opposite`）および行き詰まり診断の `second-opinion`（`AGENT_ROLE_SECOND_OPINION=opposite`）で異種 agent を単発実行する（`pr-review-loop` の汎用レビュー役・修正役は実行セッション（orchestrator）と同一 agent の subagent で動く）。
 - allowlist 境界: 素の `agy -p *` / `claude -p *` は allow せず、`agent-review-once *` のみを allow する。
 - read-only と構造化出力: `agy` 側は `env -u TMUX_PANE AGENT_QUEUE_IGNORE=1 agy --sandbox --settings '{"permissions":{"deny":["write_file(*)"]}}' --output-format json --json-schema <schema> -p "<prompt>"` で実行する（`--mode plan` はソフト延期のためハード境界に使わない）。
 - 独立性: PR 番号や一時ディレクトリ配下のブリーフファイルのみを受け取り、author の意図や HOW を渡さない。
