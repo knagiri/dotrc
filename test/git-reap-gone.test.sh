@@ -728,7 +728,8 @@ out="$(cd "$work" && "$src" --no-fetch 2>&1)"; rc=$?
 branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
 if [ "$rc" -eq 0 ] && [ "$branch_left" = no ] && grep -q 'reaped (1)' <<<"$out" \
    && grep -q 'using the LOCAL main as the base' <<<"$out" \
-   && grep -q '^git-reap-gone: base: main$' <<<"$out"; then
+   && grep -q '^git-reap-gone: base: main$' <<<"$out" \
+   && ! grep -q '^skipped' <<<"$out"; then   # the [gone] local main is kept out of the sweep by base_local, not skipped
   ok "N: with no origin base, a branch merged into local main is reaped (warned, base: main)"
 else
   bad "N1: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
@@ -748,7 +749,8 @@ branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null &&
 if [ "$rc" -eq 0 ] && [ "$branch_left" = yes ] \
    && grep -q 'unintegrated commit(s) ahead of main' <<<"$out" \
    && grep -q 'using the LOCAL main as the base' <<<"$out" \
-   && grep -q '^git-reap-gone: base: main$' <<<"$out"; then
+   && grep -q '^git-reap-gone: base: main$' <<<"$out" \
+   && grep -q '^skipped (1):' <<<"$out"; then   # only feat; the local main is not reported as skipped
   ok "N: with no origin base, an unmerged branch is skipped against local main (warned, base: main)"
 else
   bad "N2: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
