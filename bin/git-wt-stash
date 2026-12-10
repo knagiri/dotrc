@@ -31,18 +31,22 @@
 #      otherwise nothing is dropped and the copy stays there (exit 1).
 #
 # Step 3 runs before step 4 so that a failure in between leaves the entry in
-# both places rather than in neither. Steps 2 to 4 are separate git commands,
-# so another session pushing into the shared stack between the check and the
-# drop is not excluded; the failure messages name the tag and commit so the
-# entry can be recovered. What stderr tells is what the checks detected. A
-# window that is entered undetected (an entry of someone else dropped after the
-# check, or the wrong @{N} deleted by pop/drop after the re-resolve) is exit 0.
-# push prints git's `stash drop` line (it names the dropped commit) on stderr,
-# so a drop of someone else's entry leaves its commit there; compare it with
-# the commit now at refs/worktree/stash. What is lost without that trace can
-# only be searched for (`git fsck --unreachable`). Translated git messages are
-# not read: entries are matched on the reflog's `%H %gs`, and success is git's
-# exit status.
+# both places rather than in neither. Translated git messages are not read:
+# entries are matched on the reflog's `%H %gs`, and success is git's exit
+# status.
+#
+# Lock: push (all of it) and pop/drop (from resolving N to removing the entry)
+# run under an exclusive lock, the directory
+# $(git rev-parse --git-common-dir)/git-wt-stash.lock (bin/lib/wt-stash-lock.sh),
+# which git-reap-gone also takes. So between the tag check and the drop of a
+# push, or the re-resolve and the delete of a pop/drop, no other git-wt-stash
+# or git-reap-gone changes the stashes. A raw `git stash` (or any git command
+# not going through this lock) is not excluded: the checks below still detect
+# what they can, and their messages name the tag and commit so the entry can be
+# recovered. push prints git's `stash drop` line (it names the dropped commit)
+# on stderr, so a drop of someone else's entry leaves its commit there. When
+# the lock is held by another running process for 5 s, nothing is done and the
+# exit is 1 with that pid on stderr; list, show and apply take no lock.
 #
 # pop/apply/show resolve refs/worktree/stash@{N} to a commit once and hand that
 # commit to `git stash apply` / `show`. pop and drop re-resolve @{N} just before
@@ -60,10 +64,11 @@
 #
 # Exit: 0 on success (including push with nothing to save, and list with no
 # entries); 2 on a usage error or a missing entry; 1 for a condition checked
-# here: in push an interleaved push, an entry not found or not readable in the
-# shared stack, a failed `update-ref` or `stash drop`, a ref state push will not
-# overwrite; in pop/drop a shifted or vanished entry, or an emptied ref that
-# could not be deleted. A signal during push exits 130 (INT) or 143 (TERM).
+# here: the lock not taken in time; in push an interleaved push, an entry not
+# found or not readable in the shared stack, a failed `update-ref` or `stash
+# drop`, a ref state push will not overwrite; in pop/drop a shifted or vanished
+# entry, or an emptied ref that could not be deleted. A signal during push, pop
+# or drop exits 130 (INT) or 143 (TERM).
 # Every other git failure (`git stash push`, `git status`, reading a subject,
 # reading or counting a reflog, `reflog delete`, the apply of a pop) passes
 # git's own status through (128 outside a repo).
@@ -73,6 +78,10 @@ set -u
 
 ref=refs/worktree/stash
 
+here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+# shellcheck source=bin/lib/wt-stash-lock.sh
+. "$here/lib/wt-stash-lock.sh"
+
 usage() {
   echo "usage: git-wt-stash push [-u] [-m <msg>] | list | show [N] | pop [N] | apply [N] | drop [N]" >&2
   exit 2
@@ -81,6 +90,20 @@ usage() {
 # Everything below assumes a git repo; without this, a missing repo would be
 # read as "0 entries".
 git rev-parse --git-dir >/dev/null || exit
+
+# take_lock: holds the lock until exit, or exits 1 with nothing done. The traps
+# go in first: wt_stash_lock_release does nothing until the lock is taken.
+take_lock() {
+  local common
+  common="$(git rev-parse --git-common-dir)" || exit
+  trap wt_stash_lock_release EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  wt_stash_lock_acquire "$common/git-wt-stash.lock" || {
+    echo "git-wt-stash: nothing was done." >&2
+    exit 1
+  }
+}
 
 # Set by pop once the changes are in the working tree; appended to the messages
 # of the steps after it.
@@ -216,6 +239,8 @@ do_push() {
   # the first line of the message.
   case "$msg" in *$'\n'*) echo "git-wt-stash: -m must be one line" >&2; exit 2 ;; esac
 
+  take_lock
+
   # Pushing onto a ref whose reflog is empty would hide its commit from list
   # (it stays in the new reflog line's old-oid until the next pop/drop rewrites
   # the reflog).
@@ -285,7 +310,8 @@ do_push() {
     echo "git-wt-stash: saved in this worktree, but dropping it from the shared git stash failed; a copy $tag (commit $sha) may remain there; ask a human to remove it." >&2
     exit 1
   fi
-  trap - INT TERM
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
   echo "Saved to the worktree stash: ${subject% "$tag"}"
 }
 
@@ -316,6 +342,7 @@ case "$cmd" in
     git stash apply "$sha"
     ;;
   pop)
+    take_lock
     entry_arg "$@"
     git stash apply "$sha" || {
       rc=$?
@@ -326,6 +353,7 @@ case "$cmd" in
     drop_entry || exit
     ;;
   drop)
+    take_lock
     entry_arg "$@"
     drop_entry || exit
     echo "Dropped $entry ($sha)"

@@ -35,9 +35,13 @@ set -euo pipefail
 #     refs/worktree/stash (the per-worktree stash of git-wt-stash, which
 #     `git worktree remove` would drop with it; if its presence cannot be
 #     determined, the branch is skipped). Then `git worktree remove` (NO
-#     --force). The stash check is the state when it is made: a push finishing
-#     between it and the remove is not protected, so do not run reaping and
-#     stash operations concurrently.
+#     --force). The stash check and the remove run under the lock
+#     $(git rev-parse --git-common-dir)/git-wt-stash.lock that git-wt-stash
+#     push/pop/drop also take (bin/lib/wt-stash-lock.sh), so no git-wt-stash
+#     push lands in between. A raw `git stash` or `git update-ref` is not
+#     excluded by it. When the lock is held by another running process for
+#     5 s, the sweep stops there: the branches not yet processed are left
+#     alone, the report is printed and the exit is 1.
 #   * delete: the "in use" check is re-read right before deletion, then
 #     `git update-ref -d refs/heads/<branch> <SHA>` with the SHA the gate
 #     judged. If the branch moved since the gate, git refuses and the branch is
@@ -53,9 +57,10 @@ set -euo pipefail
 # anything else, the local base is left alone (it may be checked out in another
 # worktree, whose ref must not move under it). Reaping never depends on it.
 #
-# Best-effort: exits 0 even when branches are skipped. It sweeps every [gone]
-# branch by default, so it can run unattended (cron/loop, or a delegating agent
-# after its delegate finished).
+# Best-effort: exits 0 even when branches are skipped (1 only when the lock
+# above could not be taken). It sweeps every [gone] branch by default, so it
+# can run unattended (cron/loop, or a delegating agent after its delegate
+# finished).
 #
 # Known limits (deliberately not handled):
 #   * only "origin" is understood as the remote name. Repos whose default remote
@@ -73,6 +78,10 @@ set -euo pipefail
 #   --no-fetch   skip the leading `git fetch --prune` (assume [gone] state is
 #                already current, e.g. the caller fetched)
 #   <branch>...  restrict reaping to these branch names (still fully gated)
+
+here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+# shellcheck source=bin/lib/wt-stash-lock.sh
+. "$here/lib/wt-stash-lock.sh"
 
 usage() {
   awk '/^#!/ {next} /^#/ {sub(/^# ?/, ""); print; seen=1; next} seen {exit}' "$0"
@@ -93,7 +102,10 @@ done
 
 # Report accumulators. Each entry is "<branch>\t<detail>".
 rl_errf="$(mktemp)"
-trap 'rm -f "$rl_errf"' EXIT
+trap 'rm -f "$rl_errf"; wt_stash_lock_release' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+lock_failed=0
 declare -a reaped=()
 declare -a skipped=()
 declare -a warnings=()
@@ -329,21 +341,32 @@ for branch in "${gone[@]}"; do
     # warning. Asked from inside the worktree, the name resolves to its own ref.
     # show-ref --exists: 0 present, 2 absent, anything else the check itself
     # failed (not the same as absent), which fails closed like the scan above.
+    # From the check to the remove, hold the lock git-wt-stash takes, so that
+    # no push into this worktree lands in between.
+    if ! wt_stash_lock_acquire "$common/git-wt-stash.lock"; then
+      reap_skip "$branch" "could not take the git-wt-stash lock; stopped the sweep here"
+      lock_failed=1
+      break
+    fi
     stash_rc=0
     stash_err="$(git -C "$wt" show-ref --exists refs/worktree/stash 2>&1)" || stash_rc=$?
     case "$stash_rc" in
       0)
+        wt_stash_lock_release
         reap_skip "$branch" "worktree stash ref exists ($wt); check it with \`git-wt-stash list\` there"
         continue ;;
       2) ;;
       *)
+        wt_stash_lock_release
         reap_skip "$branch" "could not check the worktree stash ($wt): $(oneline "$stash_err")"
         continue ;;
     esac
     if ! git worktree remove "$wt"; then
+      wt_stash_lock_release
       reap_skip "$branch" "git worktree remove refused ($wt)"
       continue
     fi
+    wt_stash_lock_release
   fi
 
   # `git update-ref -d` does not look at worktrees the way `git branch -d` does,
@@ -385,3 +408,4 @@ if [ "${#warnings[@]}" -gt 0 ]; then
   echo "warnings (${#warnings[@]}):"
   for e in "${warnings[@]}"; do printf '  %s\n' "$e"; done
 fi
+[ "$lock_failed" = 0 ] || exit 1
