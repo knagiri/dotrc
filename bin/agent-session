@@ -67,7 +67,8 @@ set -euo pipefail
 #   --to <claude|agy>  target agent (default: opposite of source session's agent)
 #   --mark-done        mark source session done in agent-queue after handoff
 #   --launch           open a detached window in the canonical tmux session for
-#                      the session's cwd and start the target agent in auto mode
+#                      the session's cwd (creating the session if absent) and
+#                      start the target agent in auto mode
 #                      (`claude --permission-mode auto` / `agy --mode auto -i`)
 #                      with a prompt to read the handoff summary
 #   --no-llm           skip model summarization and emit the deterministic
@@ -80,8 +81,12 @@ set -euo pipefail
 #
 # Summarization runs on the TARGET agent (avoiding spending a quota-constrained
 # source's quota), using `standard` tier by default for 1-shot / Reduce
-# (override via AGENT_HANDOFF_TIER) and `light` tier for Map chunks when payload
-# exceeds 96 KiB UTF-8 (2-stage Map-Reduce, never multi-hop rolling compaction).
+# (override via AGENT_HANDOFF_TIER) and `light` tier for Map chunks (2-stage
+# Map-Reduce, never multi-hop rolling compaction). Map-Reduce requires
+# total_turns > 4 and triggers when extracted payload exceeds
+# AGENT_HANDOFF_ONESHOT_MAX_BYTES (default 98304 = 96 KiB UTF-8) or when an
+# `agy` 1-shot prompt exceeds 112640 bytes; `run_handoff_summarizer` refuses
+# `agy` prompts over 114688 bytes (112 KiB) and falls back to deterministic.
 # Isolation uses AGENT_QUEUE_IGNORE=1, -u TMUX_PANE, `claude --tools ""` (stdin)
 # or `agy --sandbox` with read/write/edit/mcp/command denied (note: `agy -p`
 # passes the prompt on argv, so it is briefly visible in /proc). Any summarizer
@@ -483,6 +488,24 @@ positive_int_or() {
   fi
 }
 
+# trim_utf8_bytes <max-bytes>: reads stdin and writes stdout, truncating on
+# UTF-8 character boundaries if input exceeds <max-bytes> and appending
+# "\n...(truncated)\n". Empty stdin produces 0 bytes on stdout.
+trim_utf8_bytes() {
+  local max="$1"
+  jq -R -s -j --argjson max "$max" '
+    if length == 0 then empty
+    elif utf8bytelength <= $max then .
+    else
+      . as $s
+      | [0, ($s | length)]
+      | until(.[0] >= .[1];
+          (((.[0] + .[1] + 1) / 2) | floor) as $m
+          | if ($s[0:$m] | utf8bytelength) <= $max then [$m, .[1]] else [.[0], $m - 1] end)
+      | $s[0:.[0]] + "\n...(truncated)\n"
+    end'
+}
+
 # extract_transcript_bundle <agent> <transcript-path> <out-dir>
 # Streams the transcript (never slurping huge files) into <out-dir>:
 #   origin.txt       first 1-2 visible USER requests (<= 4 KiB total)
@@ -500,7 +523,22 @@ extract_transcript_bundle() {
   : >"$outdir/dialogue_all.txt"
   : >"$outdir/tools.txt"
   printf '0\t0\tnone\t0\t0\n' >"$outdir/meta.tsv"
-  [ -n "$tp" ] && [ -f "$tp" ] && [ -r "$tp" ] || return 0
+  if [ -z "$tp" ]; then
+    echo "$prog: warning: source transcript is unavailable; proceeding with git-only handoff" >&2
+    return 0
+  fi
+  if [ ! -f "$tp" ]; then
+    echo "$prog: warning: transcript not found: $tp; proceeding with git-only handoff" >&2
+    return 0
+  fi
+  if [ ! -r "$tp" ]; then
+    echo "$prog: warning: transcript is unreadable: $tp; proceeding with git-only handoff" >&2
+    return 0
+  fi
+  if [ ! -s "$tp" ]; then
+    echo "$prog: warning: transcript $tp is empty (0 bytes); proceeding with git-only handoff" >&2
+    return 0
+  fi
 
   local jq_err="$outdir/jq.err" bundle="$outdir/bundle.json" jq_rc=0
   : >"$jq_err"
@@ -535,14 +573,14 @@ extract_transcript_bundle() {
       def first_line_cap:
         split("\n")[0] | gsub("^\\s+|\\s+$"; "") | trim_bytes(120);
       reduce inputs as $raw (
-        {parsed:0, bad:0, origin:[], has_cp:false, cp:"", cp_source:"none", turns:[], mod_files:[], read_files:[], cmds:[]};
+        {parsed:0, bad:0, last_bad:false, origin:[], has_cp:false, cp:"", cp_source:"none", turns:[], mod_files:[], read_files:[], cmds:[]};
         if ($raw | gsub("^\\s+|\\s+$"; "")) == "" then .
         else
           (try ($raw | fromjson) catch null) as $obj
           | if ($obj | type) != "object" then
-              .bad += 1
+              .bad += 1 | .last_bad = true
             else
-              .parsed += 1
+              .parsed += 1 | .last_bad = false
               | if $obj.isSidechain == true then .
                 elif $obj.type == "user" and $obj.isCompactSummary == true then
                   ($obj.message | extract_text | gsub("^\\s+|\\s+$"; "")) as $t
@@ -607,14 +645,14 @@ extract_transcript_bundle() {
       def first_line_cap:
         split("\n")[0] | gsub("^\\s+|\\s+$"; "") | trim_bytes(120);
       reduce inputs as $raw (
-        {parsed:0, bad:0, origin:[], has_cp:false, cp:"", cp_source:"none", cp_truncated:false, cp_step_index:null, turns:[], mod_files:[], read_files:[], cmds:[]};
+        {parsed:0, bad:0, last_bad:false, origin:[], has_cp:false, cp:"", cp_source:"none", cp_truncated:false, cp_step_index:null, turns:[], mod_files:[], read_files:[], cmds:[]};
         if ($raw | gsub("^\\s+|\\s+$"; "")) == "" then .
         else
           (try ($raw | fromjson) catch null) as $obj
           | if ($obj | type) != "object" then
-              .bad += 1
+              .bad += 1 | .last_bad = true
             else
-              .parsed += 1
+              .parsed += 1 | .last_bad = false
               | if $obj.type == "CHECKPOINT" and ($obj.content | type) == "string" then
                   ($obj.content | gsub("^\\s+|\\s+$"; "")) as $t
                   | if ($t | length) > 0 then
@@ -667,11 +705,12 @@ extract_transcript_bundle() {
   # For agy, if CHECKPOINT content was truncated in transcript.jsonl, stream the
   # sibling transcript_full.jsonl to pull only that CHECKPOINT record without
   # slurping the whole file into memory.
-  local cp_source has_cp parsed_n bad_n total_turns
+  local cp_source has_cp parsed_n bad_n last_bad total_turns
   has_cp="$(jq -r 'if .has_cp then 1 else 0 end' "$bundle")"
   cp_source="$(jq -r '.cp_source' "$bundle")"
   parsed_n="$(jq -r '.parsed' "$bundle")"
   bad_n="$(jq -r '.bad' "$bundle")"
+  last_bad="$(jq -r 'if .last_bad then 1 else 0 end' "$bundle")"
   total_turns="$(jq -r '.turns | length' "$bundle")"
 
   if [ "$agent" = agy ] && [ "$has_cp" -eq 1 ]; then
@@ -723,7 +762,7 @@ extract_transcript_bundle() {
   fi
   jq -c '.turns | to_entries[] | {n: (.key + 1), role: .value.role, text: .value.text}' \
     "$bundle" >"$outdir/turns.jsonl"
-  jq -r '.turns | to_entries | map("[TURN \(.key + 1): \(.value.role)]\n\(.value.text)") | join("\n\n")' \
+  jq -r 'if (.turns | length) > 0 then (.turns | to_entries | map("[TURN \(.key + 1): \(.value.role)]\n\(.value.text)") | join("\n\n")) else empty end' \
     "$bundle" >"$outdir/dialogue_all.txt"
   jq -r '
     def dedup:
@@ -738,23 +777,20 @@ extract_transcript_bundle() {
         (if ($reads | length) > 0 then "Read files:\n" + ($reads | map("- " + .) | join("\n")) else empty end),
         (if ($cmds | length) > 0 then "Recent commands:\n" + ($cmds | map("- " + .) | join("\n")) else empty end)
       ]
-    | join("\n\n")
-  ' "$bundle" | jq -R -s -r '
-    if utf8bytelength <= 3072 then .
-    else
-      . as $s | [0, ($s | length)]
-      | until(.[0] >= .[1];
-          (((.[0] + .[1] + 1) / 2) | floor) as $m
-          | if ($s[0:$m] | utf8bytelength) <= 3072 then [$m, .[1]] else [.[0], $m - 1] end)
-      | $s[0:.[0]] + "\n...(truncated)"
-    end' >"$outdir/tools.txt"
+    | if length > 0 then join("\n\n") else empty end
+  ' "$bundle" | trim_utf8_bytes 3072 >"$outdir/tools.txt"
 
   if [ "$parsed_n" -eq 0 ] && [ "$bad_n" -gt 0 ]; then
     echo "$prog: warning: transcript $tp contained no valid JSON objects ($bad_n malformed lines)" >&2
-  elif [ "$bad_n" -gt 1 ]; then
-    echo "$prog: warning: skipped $bad_n malformed JSONL lines while reading $tp" >&2
-  elif [ -s "$tp" ] && [ "$total_turns" -eq 0 ] && [ "$has_cp" -eq 0 ]; then
-    echo "$prog: warning: transcript $tp yielded no visible dialogue or compaction summary" >&2
+  else
+    # Tolerate a single malformed line at the very end because a live session
+    # can be mid-write, leaving one truncated trailing line.
+    if [ "$bad_n" -gt 1 ] || { [ "$bad_n" -eq 1 ] && [ "$last_bad" -eq 0 ]; }; then
+      echo "$prog: warning: skipped $bad_n malformed JSONL lines while reading $tp" >&2
+    fi
+    if [ "$parsed_n" -gt 0 ] && [ "$total_turns" -eq 0 ] && [ "$has_cp" -eq 0 ]; then
+      echo "$prog: warning: transcript $tp yielded no visible dialogue or compaction summary" >&2
+    fi
   fi
 
   printf '%s\t%s\t%s\t%s\t%s\n' "$has_cp" "$total_turns" "$cp_source" "$parsed_n" "$bad_n" >"$outdir/meta.tsv"
@@ -1089,10 +1125,16 @@ cmd_handoff() {
   if [ -z "$src_cwd" ] && [ "$src_agent" = claude ] && [ -n "$src_transcript" ] && [ -f "$src_transcript" ]; then
     local enc_dir
     enc_dir="$(basename "$(dirname "$src_transcript")")"
-    src_cwd="$(jq -rn --arg enc "$enc_dir" \
-      'first(inputs | objects | .cwd | strings | select(gsub("[/.]"; "-") == $enc))' <"$src_transcript" 2>/dev/null || true)"
+    src_cwd="$(jq -R -n -r --arg enc "$enc_dir" \
+      'first(inputs | (try fromjson catch null) | objects | .cwd | strings | select(startswith("/") and gsub("[/.]"; "-") == $enc))' \
+      <"$src_transcript" 2>/dev/null || true)"
     if [ -z "$src_cwd" ]; then
-      src_cwd="$(jq -rn 'first(inputs | objects | .cwd | strings | select(startswith("/")))' <"$src_transcript" 2>/dev/null || true)"
+      src_cwd="$(jq -R -n -r \
+        'first(inputs | (try fromjson catch null) | objects | .cwd | strings | select(startswith("/")))' \
+        <"$src_transcript" 2>/dev/null || true)"
+      if [ -n "$src_cwd" ]; then
+        echo "$prog: warning: no cwd in $src_transcript matched projects dir $enc_dir; falling back to first recorded cwd $src_cwd" >&2
+      fi
     fi
   fi
   if [ -z "$src_cwd" ] && [ "$src_id" = "$env_id" ]; then
@@ -1126,7 +1168,11 @@ cmd_handoff() {
       else
         wt_kind="main working tree (${gtop:-$src_cwd})"
       fi
-      branch="$(git -C "$src_cwd" rev-parse --abbrev-ref HEAD 2>/dev/null || echo '(detached)')"
+      if branch="$(git -C "$src_cwd" rev-parse --abbrev-ref HEAD 2>/dev/null)"; then
+        [ "$branch" != "HEAD" ] || branch="(detached)"
+      else
+        branch="(unborn)"
+      fi
       head_short="$(git -C "$src_cwd" rev-parse --short HEAD 2>/dev/null || echo '(unborn)')"
       git_status="$(git -C "$src_cwd" status --short 2>/dev/null | head -n 50 | head -c 8192 || true)"
       git_log="$(git -C "$src_cwd" log -n 5 --oneline 2>/dev/null | head -c 2048 || true)"
@@ -1144,6 +1190,7 @@ cmd_handoff() {
   #    else 2-stage Map(light) + Reduce(standard); fallback to deterministic).
   local ext_dir="$stage/extract"
   extract_transcript_bundle "$src_agent" "$src_transcript" "$ext_dir"
+  [ -z "$src_transcript" ] || [ -f "$src_transcript" ] || src_transcript=""
   local has_cp=0 total_turns=0 cp_source="none"
   IFS=$'\t' read -r has_cp total_turns cp_source _ _ <"$ext_dir/meta.tsv" || true
 
@@ -1211,15 +1258,7 @@ cmd_handoff() {
       if [ "$tail_turns" -gt 0 ]; then
         tail -n "$tail_turns" "$ext_dir/turns.jsonl" \
           | jq -r '"[TURN \(.n): \(.role)]\n\(.text)\n"' \
-          | jq -R -s -r '
-              if utf8bytelength <= 12288 then .
-              else
-                . as $s | [0, ($s | length)]
-                | until(.[0] >= .[1];
-                    (((.[0] + .[1] + 1) / 2) | floor) as $m
-                    | if ($s[0:$m] | utf8bytelength) <= 12288 then [$m, .[1]] else [.[0], $m - 1] end)
-                | $s[0:.[0]] + "\n...(truncated)"
-              end' >"$tail_file"
+          | trim_utf8_bytes 12288 >"$tail_file"
       fi
 
       local chunks_dir="$stage/chunks"
@@ -1286,15 +1325,7 @@ EOF
         local merged_maps="$chunks_dir/merged_maps.md"
         : >"$merged_maps"
         for ((k = 1; k <= kept_total; k++)); do
-          jq -R -s -r '
-            if utf8bytelength <= 4096 then .
-            else
-              . as $s | [0, ($s | length)]
-              | until(.[0] >= .[1];
-                  (((.[0] + .[1] + 1) / 2) | floor) as $m
-                  | if ($s[0:$m] | utf8bytelength) <= 4096 then [$m, .[1]] else [.[0], $m - 1] end)
-              | $s[0:.[0]] + "\n...(truncated)"
-            end' "$(printf '%s/map-%03d.md' "$chunks_dir" "$k")" >>"$merged_maps"
+          trim_utf8_bytes 4096 <"$(printf '%s/map-%03d.md' "$chunks_dir" "$k")" >>"$merged_maps"
           printf '\n\n' >>"$merged_maps"
         done
         build_final_prompt "$stage/reduce.prompt" "$src_agent" "$to_agent" \
@@ -1397,15 +1428,7 @@ EOF
           printf '[RECENT_DIALOGUE]\n' >>"$fb_body"
           tail -n "$keep_tail" "$ext_dir/turns.jsonl" \
             | jq -r '"[TURN \(.n): \(.role)]\n\(.text)\n"' \
-            | jq -R -s -r '
-                if utf8bytelength <= 24576 then .
-                else
-                  . as $s | [0, ($s | length)]
-                  | until(.[0] >= .[1];
-                      (((.[0] + .[1] + 1) / 2) | floor) as $m
-                      | if ($s[0:$m] | utf8bytelength) <= 24576 then [$m, .[1]] else [.[0], $m - 1] end)
-                  | $s[0:.[0]] + "\n...(truncated)"
-                end' >>"$fb_body"
+            | trim_utf8_bytes 24576 >>"$fb_body"
         fi
       fi
       local fence

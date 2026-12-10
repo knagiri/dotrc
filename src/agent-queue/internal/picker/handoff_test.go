@@ -17,7 +17,8 @@ import (
 // off, shows the expected direction derived from the row's agent tag across
 // all current-row and tree prefixes (Unicode and ASCII), calls the sibling
 // `agent-session handoff --launch <id>` (without --mark-done) on y/Y, reloads
-// the listing, propagates failures through failOut, and does nothing on 'n' or EOF.
+// the listing, surfaces stdout results and stderr warnings/failures across
+// both exit 0 and non-zero exits, and does nothing on 'n' or EOF.
 func TestHandoffBind_ConfirmAndCancel(t *testing.T) {
 	f := pickerFlags{ShowWorking: true}
 	self, _ := stubSelf(t, 0, "")
@@ -114,8 +115,51 @@ func TestHandoffBind_ConfirmAndCancel(t *testing.T) {
 		}
 	}
 
-	// Failure propagation: non-zero exit from agent-session surfaces stderr via failOut.
-	failStub := "#!/bin/sh\necho 'handoff boom: missing cwd' >&2\nexit 1\n"
+	// Exit-0 warning + stdout output: stderr fallback warnings and stdout
+	// summary lines must both remain visible (hitting /dev/tty key-wait).
+	warnStub := "#!/bin/sh\necho 'agent-session: warning: falling back to deterministic summary' >&2\n" +
+		"echo 'handoff  : /tmp/handoff.md'\necho 'summary  : deterministic'\nexit 0\n"
+	if err := os.WriteFile(agentSession, []byte(warnStub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	warnCmd := strings.ReplaceAll(execCmd, sidPH, shellQuote("11111111-2222-3333-4444-555555555555"))
+	warnCmd = strings.ReplaceAll(warnCmd, titlePH, shellQuote("[C] warn handoff"))
+	wc := exec.Command("sh", "-c", warnCmd)
+	wc.Stdin = strings.NewReader("y")
+	wc.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	wc.Env = append(os.Environ(), "PATH="+filepath.Dir(self)+":/usr/bin:/bin")
+	warnOutBytes, warnErr := wc.CombinedOutput()
+	if warnErr != nil {
+		t.Fatalf("exit-0 warning handoff failed: %v\nout: %s", warnErr, warnOutBytes)
+	}
+	if !strings.Contains(string(warnOutBytes), "falling back to deterministic summary") {
+		t.Errorf("exit-0 stderr warning not surfaced: %q", string(warnOutBytes))
+	}
+	if !strings.Contains(string(warnOutBytes), "handoff  : /tmp/handoff.md") || !strings.Contains(string(warnOutBytes), "summary  : deterministic") {
+		t.Errorf("exit-0 stdout summary not surfaced: %q", string(warnOutBytes))
+	}
+
+	// Exit-0 stdout-only output: launch summary lines must remain visible (hitting /dev/tty key-wait).
+	okOutStub := "#!/bin/sh\necho 'handoff  : /tmp/ok-handoff.md'\necho 'attach   : tmux switch-client -t %42'\nexit 0\n"
+	if err := os.WriteFile(agentSession, []byte(okOutStub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	okOutCmd := strings.ReplaceAll(execCmd, sidPH, shellQuote("11111111-2222-3333-4444-555555555555"))
+	okOutCmd = strings.ReplaceAll(okOutCmd, titlePH, shellQuote("[C] ok handoff"))
+	oc := exec.Command("sh", "-c", okOutCmd)
+	oc.Stdin = strings.NewReader("y")
+	oc.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	oc.Env = append(os.Environ(), "PATH="+filepath.Dir(self)+":/usr/bin:/bin")
+	okOutBytes, okErr := oc.CombinedOutput()
+	if okErr != nil {
+		t.Fatalf("exit-0 stdout handoff failed: %v\nout: %s", okErr, okOutBytes)
+	}
+	if !strings.Contains(string(okOutBytes), "handoff  : /tmp/ok-handoff.md") || !strings.Contains(string(okOutBytes), "attach   : tmux switch-client -t %42") {
+		t.Errorf("exit-0 stdout launch info not surfaced: %q", string(okOutBytes))
+	}
+
+	// Failure propagation: non-zero exit from agent-session surfaces stderr and any stdout.
+	failStub := "#!/bin/sh\necho 'handoff boom: missing cwd' >&2\necho 'partial stdout info'\nexit 1\n"
 	if err := os.WriteFile(agentSession, []byte(failStub), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -128,6 +172,9 @@ func TestHandoffBind_ConfirmAndCancel(t *testing.T) {
 	failOutBytes, _ := fc.CombinedOutput()
 	if !strings.Contains(string(failOutBytes), "handoff boom: missing cwd") {
 		t.Errorf("failure stderr not surfaced: %q", string(failOutBytes))
+	}
+	if !strings.Contains(string(failOutBytes), "partial stdout info") {
+		t.Errorf("failure stdout not surfaced: %q", string(failOutBytes))
 	}
 
 	// Headers list ctrl-s (open) and note it is disabled (done).

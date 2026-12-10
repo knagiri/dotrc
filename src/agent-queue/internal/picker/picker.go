@@ -1258,7 +1258,9 @@ func handoffBind(self string, f pickerFlags) string {
 // $1 and the title column (carrying the "[C]" / "[G]" agent tag) as $2.
 // Anything but y/Y leaves the session alone. Runs without --mark-done so the
 // source session stays open until the user verifies the handoff and marks it
-// done with ctrl-x.
+// done with ctrl-x. Both stderr warnings (e.g. fallback diagnostics) and stdout
+// handoff summary lines are preserved and displayed, waiting for a key on
+// /dev/tty whenever handoff fails or emits output so fzf does not redraw over them.
 func handoffScript(self string) string {
 	cmdInit := `cmd=agent-session; `
 	if filepath.IsAbs(self) {
@@ -1275,7 +1277,13 @@ func handoffScript(self string) string {
 		`case "$t" in '[G] '*) dir="agy -> claude" ;; *) dir="claude -> agy" ;; esac; ` +
 		`printf '%s' "handoff ${1:0:8} ($dir)? [y/N] "; IFS= read -r -n 1 ans || exit 0; echo; ` +
 		`case $ans in y|Y) ;; *) exit 0 ;; esac; ` +
-		cmdInit + failOut(`"$cmd" handoff --launch "$1"`)
+		cmdInit +
+		`d=$(mktemp -d) || exit 1; trap 'rm -rf "$d"' EXIT; rc=0; ` +
+		`"$cmd" handoff --launch "$1" >"$d/out" 2>"$d/err" || rc=$?; ` +
+		`[ ! -s "$d/err" ] || cat "$d/err" >&2; ` +
+		`[ ! -s "$d/out" ] || cat "$d/out"; ` +
+		`if [ "$rc" -ne 0 ] || [ -s "$d/err" ] || [ -s "$d/out" ]; then ` +
+		`IFS= read -r -n 1 -s -p 'press any key' _ </dev/tty || true; fi`
 }
 
 // editScript is the bash script behind the edit keys, run with the session id

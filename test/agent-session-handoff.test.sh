@@ -31,8 +31,12 @@ fi
 help_out="$("$bin" --help 2>&1)"
 if grep -q 'meta.json (format 1)' <<<"$help_out" \
    && grep -q 'Not carried:' <<<"$help_out" \
-   && grep -q 'auto mode' <<<"$help_out"; then
-  pass "--help retains claude-session contract rationale and documents handoff auto mode"
+   && grep -q 'auto mode' <<<"$help_out" \
+   && grep -q 'creating the session if absent' <<<"$help_out" \
+   && grep -q 'total_turns > 4' <<<"$help_out" \
+   && grep -q '112640 bytes' <<<"$help_out" \
+   && grep -q '114688 bytes' <<<"$help_out"; then
+  pass "--help retains claude-session contract rationale and documents handoff auto mode & Map-Reduce guards"
 else
   nope "--help missing expected contract details"
 fi
@@ -128,6 +132,10 @@ if [ -n "${AGY_STUB_LOG_DIR:-}" ]; then
 fi
 [ -z "${AGY_STUB_ARGV:-}" ] || printf '%s\n' "$@" >"$AGY_STUB_ARGV"
 [ -z "${AGY_STUB_ENV:-}" ] || env | sort >"$AGY_STUB_ENV"
+if [ -n "${AGY_STUB_FAIL_PATTERN:-}" ] && printf '%s\n' "$@" | grep -qE "$AGY_STUB_FAIL_PATTERN"; then
+  [ -z "${AGY_STUB_ERR:-}" ] || printf '%s\n' "$AGY_STUB_ERR" >&2
+  exit "${AGY_STUB_FAIL_RC:-1}"
+fi
 [ -z "${AGY_STUB_ERR:-}" ] || printf '%s\n' "$AGY_STUB_ERR" >&2
 if [ -n "${AGY_STUB_MAP_OUT:-}" ] && printf '%s\n' "$@" | grep -q 'Chunk '; then
   printf '%s\n' "$AGY_STUB_MAP_OUT"
@@ -190,6 +198,7 @@ run_handoff() {
     -u TMUX -u TMUX_PANE \
     -u AGENT_SESSION_HANDOFF_TIMEOUT -u AGENT_HANDOFF_TIER \
     -u AGENT_HANDOFF_ONESHOT_MAX_BYTES -u AGENT_HANDOFF_CHUNK_BYTES -u AGENT_HANDOFF_MAX_CHUNKS \
+    -u AGENT_HANDOFF_MAP_PARALLEL \
     PATH="$stubs:$PATH" \
     CLAUDE_CONFIG_DIR="$claude_cfg" \
     ANTIGRAVITY_APP_DATA_DIR="$agy_app" \
@@ -404,6 +413,113 @@ else
   nope "Map-Reduce max chunks omission check failed (rc=$rc out=$out err=$err)"
 fi
 
+# Map chunk failure + partial batch early break: remaining batches must not run.
+mr_logs_mapfail="$tmp/mr-logs-mapfail"
+rm -rf "$mr_logs_mapfail"
+run_handoff \
+  AGENT_HANDOFF_ONESHOT_MAX_BYTES=600 \
+  AGENT_HANDOFF_CHUNK_BYTES=500 \
+  AGENT_HANDOFF_MAX_CHUNKS=8 \
+  AGENT_HANDOFF_MAP_PARALLEL=2 \
+  AGY_STUB_LOG_DIR="$mr_logs_mapfail" \
+  AGY_STUB_FAIL_PATTERN='Chunk 1/' \
+  AGY_STUB_ERR='map chunk 1 boom' \
+  AGY_STUB_MAP_OUT="$map_md" \
+  AGY_STUB_OUT="$llm_md" \
+  -- "$mr_cid"
+hpath_mf="$(awk -F': ' '$1 ~ /^handoff/ { print $2; exit }' <<<"$out")"
+mf_map_calls="$(grep -rl 'stub-agy-light' "$mr_logs_mapfail"/*.argv 2>/dev/null | wc -l | tr -d ' ')"
+mf_reduce_calls="$(grep -rl 'stub-agy-std' "$mr_logs_mapfail"/*.argv 2>/dev/null | wc -l | tr -d ' ')"
+if [ "$rc" -eq 0 ] && [ -f "$hpath_mf" ] \
+   && [ "$mf_map_calls" -le 2 ] && [ "$mf_map_calls" -ge 1 ] && [ "$mf_reduce_calls" -eq 0 ] \
+   && grep -q 'map stage failed; falling back to deterministic summary' <<<"$err" \
+   && grep -q 'summary_mode: deterministic' "$hpath_mf"; then
+  pass "Map-Reduce map failure breaks early after partial batch and falls back to deterministic"
+else
+  nope "Map-Reduce map failure check failed (rc=$rc map=$mf_map_calls reduce=$mf_reduce_calls err=$err)"
+fi
+
+# Reduce failure after successful maps falls back to deterministic summary.
+mr_logs_redfail="$tmp/mr-logs-redfail"
+rm -rf "$mr_logs_redfail"
+run_handoff \
+  AGENT_HANDOFF_ONESHOT_MAX_BYTES=600 \
+  AGENT_HANDOFF_CHUNK_BYTES=500 \
+  AGENT_HANDOFF_MAX_CHUNKS=8 \
+  AGY_STUB_LOG_DIR="$mr_logs_redfail" \
+  AGY_STUB_FAIL_PATTERN='\[CHUNK_SUMMARIES\]' \
+  AGY_STUB_ERR='reduce boom' \
+  AGY_STUB_MAP_OUT="$map_md" \
+  AGY_STUB_OUT="$llm_md" \
+  -- "$mr_cid"
+hpath_rf="$(awk -F': ' '$1 ~ /^handoff/ { print $2; exit }' <<<"$out")"
+rf_map_calls="$(grep -rl 'stub-agy-light' "$mr_logs_redfail"/*.argv 2>/dev/null | wc -l | tr -d ' ')"
+rf_reduce_calls="$(grep -rl 'stub-agy-std' "$mr_logs_redfail"/*.argv 2>/dev/null | wc -l | tr -d ' ')"
+if [ "$rc" -eq 0 ] && [ -f "$hpath_rf" ] \
+   && [ "$rf_map_calls" -ge 2 ] && [ "$rf_reduce_calls" -eq 1 ] \
+   && grep -q 'reduce stage failed; falling back to deterministic summary' <<<"$err" \
+   && grep -q 'summary_mode: deterministic' "$hpath_rf"; then
+  pass "Map-Reduce reduce failure after successful maps falls back to deterministic"
+else
+  nope "Map-Reduce reduce failure check failed (rc=$rc map=$rf_map_calls reduce=$rf_reduce_calls err=$err)"
+fi
+
+# agy 1-shot prompt exceeding 112640 bytes with total_turns > 4 auto-switches to Map-Reduce.
+big_cid="66666666-7777-4888-8999-bbbbbbbbbbbb"
+big_tp="$claude_cfg/projects/$enc_repo/$big_cid.jsonl"
+: >"$big_tp"
+pad_3400="$(printf 'x%.0s' {1..3400})"
+for ((i = 1; i <= 18; i++)); do
+  printf '{"type":"user","cwd":"%s","message":{"role":"user","content":"Turn %d user %s"}}\n' "$repo" "$i" "$pad_3400" >>"$big_tp"
+  printf '{"type":"assistant","cwd":"%s","message":{"role":"assistant","content":[{"type":"text","text":"Turn %d asst %s"}]}}\n' "$repo" "$i" "$pad_3400" >>"$big_tp"
+done
+sqlite3 "$qdb" "INSERT INTO sessions(session_id, cwd, transcript_path, agent) VALUES ('$big_cid', '$repo', '$big_tp', 'claude');"
+
+mr_logs_auto="$tmp/mr-logs-auto"
+rm -rf "$mr_logs_auto"
+run_handoff \
+  AGENT_HANDOFF_ONESHOT_MAX_BYTES=500000 \
+  AGENT_HANDOFF_CHUNK_BYTES=40960 \
+  AGENT_HANDOFF_MAX_CHUNKS=8 \
+  AGY_STUB_LOG_DIR="$mr_logs_auto" \
+  AGY_STUB_MAP_OUT="$map_md" \
+  AGY_STUB_OUT="$llm_md" \
+  -- "$big_cid"
+hpath_auto="$(awk -F': ' '$1 ~ /^handoff/ { print $2; exit }' <<<"$out")"
+auto_map_calls="$(grep -rl 'stub-agy-light' "$mr_logs_auto"/*.argv 2>/dev/null | wc -l | tr -d ' ')"
+auto_reduce_calls="$(grep -rl 'stub-agy-std' "$mr_logs_auto"/*.argv 2>/dev/null | wc -l | tr -d ' ')"
+if [ "$rc" -eq 0 ] && [ -f "$hpath_auto" ] \
+   && [ "$auto_map_calls" -ge 2 ] && [ "$auto_reduce_calls" -eq 1 ] \
+   && grep -q 'summary_mode: llm (agy map:light+reduce:standard,' "$hpath_auto"; then
+  pass "agy 1-shot prompt >112640 bytes with total_turns > 4 auto-switches to Map-Reduce"
+else
+  nope "agy >112640B auto Map-Reduce check failed (rc=$rc map=$auto_map_calls reduce=$auto_reduce_calls err=$err)"
+fi
+
+# run_handoff_summarizer refuses agy prompts > 114688 bytes (e.g. oversized reduce prompt).
+big_map_out="$(printf '### [Chunk] 決定事項・制約\n- %s' "$(printf 'm%.0s' {1..4200})")"
+mr_logs_over="$tmp/mr-logs-over"
+rm -rf "$mr_logs_over"
+run_handoff \
+  AGENT_HANDOFF_ONESHOT_MAX_BYTES=600 \
+  AGENT_HANDOFF_CHUNK_BYTES=3500 \
+  AGENT_HANDOFF_MAX_CHUNKS=35 \
+  AGY_STUB_LOG_DIR="$mr_logs_over" \
+  AGY_STUB_MAP_OUT="$big_map_out" \
+  AGY_STUB_OUT="$llm_md" \
+  -- "$big_cid"
+hpath_over="$(awk -F': ' '$1 ~ /^handoff/ { print $2; exit }' <<<"$out")"
+over_reduce_calls="$(grep -rl 'stub-agy-std' "$mr_logs_over"/*.argv 2>/dev/null | wc -l | tr -d ' ')"
+if [ "$rc" -eq 0 ] && [ -f "$hpath_over" ] \
+   && [ "$over_reduce_calls" -eq 0 ] \
+   && grep -q 'exceeds agy argv safety limit (112 KiB)' <<<"$err" \
+   && grep -q 'reduce stage failed; falling back to deterministic summary' <<<"$err" \
+   && grep -q 'summary_mode: deterministic' "$hpath_over"; then
+  pass "run_handoff_summarizer refuses agy prompt >114688 bytes before invoking agy and falls back"
+else
+  nope "agy >114688B refusal check failed (rc=$rc reduce=$over_reduce_calls err=$err)"
+fi
+
 # --- 3. Summarizer failure diagnostics + heading validation + dynamic fence ---
 run_handoff AGY_STUB_RC=1 AGY_STUB_ERR="agy: rate limited 429" -- "$cid"
 hpath3="$(awk -F': ' '$1 ~ /^handoff/ { print $2; exit }' <<<"$out")"
@@ -458,16 +574,123 @@ else
   nope "dynamic fence / compaction fallback failed (rc=$rc hpath=$hpath_f err=$err)"
 fi
 
-# Corrupt transcript (no valid JSON objects) must emit a stderr warning.
+# Corrupt transcript (no valid JSON objects) without --no-llm: emits stderr warning,
+# skips LLM summarizer completely, prints (transcript excerpt unavailable), and omits
+# tool activity block when no tools ran.
 bad_cid="88888888-9999-4aaa-8bbb-cccccccccccc"
 bad_tp="$claude_cfg/projects/$enc_repo/$bad_cid.jsonl"
 printf 'not json at all\nstill broken\n' >"$bad_tp"
 sqlite3 "$qdb" "INSERT INTO sessions(session_id, cwd, transcript_path, agent) VALUES ('$bad_cid', '$repo', '$bad_tp', 'claude');"
-run_handoff -- --no-llm "$bad_cid"
-if [ "$rc" -eq 0 ] && grep -q 'contained no valid JSON objects' <<<"$err"; then
-  pass "corrupt transcript emits visible stderr warning instead of failing silently"
+rm -f "$tmp/bad-agy.argv"
+run_handoff AGY_STUB_ARGV="$tmp/bad-agy.argv" -- "$bad_cid"
+hpath_bad="$(awk -F': ' '$1 ~ /^handoff/ { print $2; exit }' <<<"$out")"
+if [ "$rc" -eq 0 ] && [ -f "$hpath_bad" ] \
+   && [ ! -e "$tmp/bad-agy.argv" ] \
+   && grep -q 'contained no valid JSON objects' <<<"$err" \
+   && grep -q '(transcript excerpt unavailable)' "$hpath_bad" \
+   && ! grep -q '\[DIALOGUE\]' "$hpath_bad" \
+   && ! grep -q '## ツール活動履歴（自動収集）' "$hpath_bad"; then
+  pass "corrupt transcript without --no-llm warns, skips LLM, omits empty dialogue/tool sections"
 else
-  nope "corrupt transcript warning missing (rc=$rc err=$err)"
+  nope "corrupt transcript handling failed (rc=$rc err=$err)"
+fi
+
+# Turnless valid transcript (0 visible turns) without --no-llm: skips LLM and warns.
+turnless_cid="88888888-9999-4aaa-8bbb-dddddddddddd"
+turnless_tp="$claude_cfg/projects/$enc_repo/$turnless_cid.jsonl"
+printf '{"type":"user","cwd":"%s","message":{"role":"user","content":"<command-name>/clear</command-name>"}}\n' "$repo" >"$turnless_tp"
+sqlite3 "$qdb" "INSERT INTO sessions(session_id, cwd, transcript_path, agent) VALUES ('$turnless_cid', '$repo', '$turnless_tp', 'claude');"
+rm -f "$tmp/turnless-agy.argv"
+run_handoff AGY_STUB_ARGV="$tmp/turnless-agy.argv" -- "$turnless_cid"
+hpath_tl="$(awk -F': ' '$1 ~ /^handoff/ { print $2; exit }' <<<"$out")"
+if [ "$rc" -eq 0 ] && [ -f "$hpath_tl" ] \
+   && [ ! -e "$tmp/turnless-agy.argv" ] \
+   && grep -q 'yielded no visible dialogue or compaction summary' <<<"$err" \
+   && grep -q '(transcript excerpt unavailable)' "$hpath_tl" \
+   && ! grep -q '## ツール活動履歴（自動収集）' "$hpath_tl"; then
+  pass "turnless valid transcript without --no-llm warns, skips LLM, emits unavailable marker"
+else
+  nope "turnless valid transcript handling failed (rc=$rc err=$err)"
+fi
+
+# Single mid-file malformed JSONL line warns (unlike trailing truncated line).
+midbad_cid="88888888-9999-4aaa-8bbb-eeeeeeeeeeee"
+midbad_tp="$claude_cfg/projects/$enc_repo/$midbad_cid.jsonl"
+cat >"$midbad_tp" <<EOF
+{"type":"user","cwd":"$repo","message":{"role":"user","content":"First valid turn"}}
+{"corrupt_mid_line
+{"type":"assistant","cwd":"$repo","message":{"role":"assistant","content":[{"type":"text","text":"Second valid turn"}]}}
+EOF
+sqlite3 "$qdb" "INSERT INTO sessions(session_id, cwd, transcript_path, agent) VALUES ('$midbad_cid', '$repo', '$midbad_tp', 'claude');"
+run_handoff -- --no-llm "$midbad_cid"
+if [ "$rc" -eq 0 ] && grep -q 'skipped 1 malformed JSONL lines' <<<"$err"; then
+  pass "single mid-file malformed JSONL line emits warning"
+else
+  nope "single mid-file malformed JSONL warning missing (rc=$rc err=$err)"
+fi
+
+# Multiple malformed lines + 0 visible turns emits both malformed and no-dialogue warnings.
+bothwarn_cid="88888888-9999-4aaa-8bbb-ffffffffffff"
+bothwarn_tp="$claude_cfg/projects/$enc_repo/$bothwarn_cid.jsonl"
+cat >"$bothwarn_tp" <<EOF
+{"bad1
+{"type":"user","cwd":"$repo","message":{"role":"user","content":"<command-name>/clear</command-name>"}}
+{"bad2
+EOF
+sqlite3 "$qdb" "INSERT INTO sessions(session_id, cwd, transcript_path, agent) VALUES ('$bothwarn_cid', '$repo', '$bothwarn_tp', 'claude');"
+run_handoff -- --no-llm "$bothwarn_cid"
+if [ "$rc" -eq 0 ] \
+   && grep -q 'skipped 2 malformed JSONL lines' <<<"$err" \
+   && grep -q 'yielded no visible dialogue or compaction summary' <<<"$err"; then
+  pass "malformed JSONL lines with zero visible turns emit both warnings independently"
+else
+  nope "combined malformed + no-dialogue warnings missing (rc=$rc err=$err)"
+fi
+
+# Stale nonexistent transcript_path in DB emits warning and clears stale path from metadata.
+stale_cid="a1111111-aaaa-4bbb-8ccc-111111111111"
+stale_tp="$tmp/nonexistent-stale-transcript.jsonl"
+sqlite3 "$qdb" "INSERT INTO sessions(session_id, cwd, transcript_path, agent) VALUES ('$stale_cid', '$repo', '$stale_tp', 'claude');"
+run_handoff -- --no-llm "$stale_cid"
+hpath_stale="$(awk -F': ' '$1 ~ /^handoff/ { print $2; exit }' <<<"$out")"
+if [ "$rc" -eq 0 ] && [ -f "$hpath_stale" ] \
+   && grep -q "transcript not found: $stale_tp" <<<"$err" \
+   && grep -q 'source_transcript (read-only): (unavailable)' "$hpath_stale" \
+   && ! grep -q "$stale_tp" "$hpath_stale"; then
+  pass "stale nonexistent transcript_path warns on stderr and clears stale path from metadata"
+else
+  nope "stale nonexistent transcript handling failed (rc=$rc err=$err)"
+fi
+
+# 0-byte transcript file emits stderr warning and falls back to git-only handoff.
+zero_cid="a2222222-aaaa-4bbb-8ccc-222222222222"
+zero_tp="$claude_cfg/projects/$enc_repo/$zero_cid.jsonl"
+: >"$zero_tp"
+sqlite3 "$qdb" "INSERT INTO sessions(session_id, cwd, transcript_path, agent) VALUES ('$zero_cid', '$repo', '$zero_tp', 'claude');"
+run_handoff -- --no-llm "$zero_cid"
+hpath_zero="$(awk -F': ' '$1 ~ /^handoff/ { print $2; exit }' <<<"$out")"
+if [ "$rc" -eq 0 ] && [ -f "$hpath_zero" ] \
+   && grep -q 'empty (0 bytes)' <<<"$err" \
+   && grep -q '(transcript excerpt unavailable)' "$hpath_zero"; then
+  pass "0-byte transcript emits stderr warning and falls back cleanly"
+else
+  nope "0-byte transcript handling failed (rc=$rc err=$err)"
+fi
+
+# Unreadable transcript file emits stderr warning (when non-root).
+if [ "$(id -u)" -ne 0 ]; then
+  unreadable_cid="a3333333-aaaa-4bbb-8ccc-333333333333"
+  unreadable_tp="$claude_cfg/projects/$enc_repo/$unreadable_cid.jsonl"
+  printf '{"type":"user","cwd":"%s","message":{"role":"user","content":"secret"}}\n' "$repo" >"$unreadable_tp"
+  chmod 000 "$unreadable_tp"
+  sqlite3 "$qdb" "INSERT INTO sessions(session_id, cwd, transcript_path, agent) VALUES ('$unreadable_cid', '$repo', '$unreadable_tp', 'claude');"
+  run_handoff -- --no-llm "$unreadable_cid"
+  chmod 600 "$unreadable_tp"
+  if [ "$rc" -eq 0 ] && grep -q 'transcript is unreadable' <<<"$err"; then
+    pass "unreadable transcript emits stderr warning and falls back cleanly"
+  else
+    nope "unreadable transcript handling failed (rc=$rc err=$err)"
+  fi
 fi
 
 # --- 4. --no-llm skips summarizer completely ---------------------------------
@@ -593,6 +816,126 @@ if [ "$rc" -ne 0 ] && grep -q -- '--launch requires an existing session cwd' <<<
   pass "--launch rejects missing session cwd cleanly"
 else
   nope "--launch missing cwd check failed (rc=$rc err=$err)"
+fi
+
+# Claude cwd backfill when DB cwd is empty: skips malformed lines & picks matching enc_dir cwd.
+backfill_cid="ddddeeee-1111-4222-8333-444444444444"
+backfill_tp="$claude_cfg/projects/$enc_repo/$backfill_cid.jsonl"
+other_cwd="$tmp/other-dir"
+mkdir -p "$other_cwd"
+cat >"$backfill_tp" <<EOF
+{"malformed_prefix_line
+{"type":"user","cwd":"$other_cwd","message":{"role":"user","content":"Before /cd"}}
+{"type":"user","cwd":"$repo","message":{"role":"user","content":"After /cd in target repo"}}
+EOF
+sqlite3 "$qdb" "INSERT INTO sessions(session_id, cwd, transcript_path, agent) VALUES ('$backfill_cid', '', '$backfill_tp', 'claude');"
+run_handoff TMUX_STUB_HAS=0 TMUX_STUB_ARGV="$tmp/tmux-backfill.argv" -- --no-llm --launch "$backfill_cid"
+if [ "$rc" -eq 0 ] \
+   && grep -q "cwd      : $repo" <<<"$out" \
+   && grep -qx -- "$repo" "$tmp/tmux-backfill.argv" \
+   && ! grep -q 'falling back to first recorded cwd' <<<"$err"; then
+  pass "Claude cwd backfill skips malformed lines, matches enc_dir across multiple cwds, and passes resolved cwd to tmux -c"
+else
+  nope "Claude cwd backfill failed (rc=$rc out=$out err=$err)"
+fi
+
+# Unmatched Claude cwd backfill falls back to first absolute cwd and emits stderr warning.
+unmatch_cid="ddddeeee-1111-4222-8333-555555555555"
+unmatch_tp="$claude_cfg/projects/$enc_repo/$unmatch_cid.jsonl"
+fallback_cwd="$tmp/unmatched-real-dir"
+mkdir -p "$fallback_cwd"
+cat >"$unmatch_tp" <<EOF
+{"malformed_line_before_cwd
+{"type":"user","cwd":"$fallback_cwd","message":{"role":"user","content":"Task in unmatched cwd"}}
+EOF
+sqlite3 "$qdb" "INSERT INTO sessions(session_id, cwd, transcript_path, agent) VALUES ('$unmatch_cid', '', '$unmatch_tp', 'claude');"
+run_handoff -- --no-llm "$unmatch_cid"
+if [ "$rc" -eq 0 ] \
+   && grep -q "cwd      : $fallback_cwd" <<<"$out" \
+   && grep -q "falling back to first recorded cwd $fallback_cwd" <<<"$err"; then
+  pass "unmatched Claude cwd backfill warns on stderr before using first recorded absolute cwd"
+else
+  nope "unmatched Claude cwd backfill failed (rc=$rc out=$out err=$err)"
+fi
+
+# --launch missing tmux / $to_agent on PATH exits non-zero cleanly.
+make_filtered_path() {
+  local dest="$1" omit="$2" f base t real_p
+  local -a links=()
+  mkdir -p "$dest"
+  for f in "$stubs"/*; do
+    [ -e "$f" ] || continue
+    base="$(basename "$f")"
+    [ "$base" != "$omit" ] || continue
+    links+=("$f")
+  done
+  for t in jq sqlite3 git bash sh awk sed grep tr cut wc head tail cat rm mv mkdir mktemp chmod dirname basename readlink od sleep env date timeout printf ln cp; do
+    [ "$t" != "$omit" ] || continue
+    [ ! -e "$stubs/$t" ] || continue
+    real_p="$(command -v "$t" 2>/dev/null || true)"
+    [ -z "$real_p" ] || links+=("$real_p")
+  done
+  ln -s "${links[@]}" "$dest/"
+}
+
+notmux_path="$tmp/path-notmux"
+make_filtered_path "$notmux_path" tmux
+run_handoff PATH="$notmux_path" -- --no-llm --launch "$cid"
+if [ "$rc" -ne 0 ] && grep -q -- '--launch requires tmux on PATH' <<<"$err"; then
+  pass "--launch exits non-zero when tmux is missing from PATH"
+else
+  nope "--launch missing tmux check failed (rc=$rc err=$err)"
+fi
+
+noagy_path="$tmp/path-noagy"
+make_filtered_path "$noagy_path" agy
+run_handoff PATH="$noagy_path" -- --no-llm --launch "$cid"
+if [ "$rc" -ne 0 ] && grep -q -- '--launch requires agy on PATH' <<<"$err"; then
+  pass "--launch exits non-zero when target agent (agy) is missing from PATH"
+else
+  nope "--launch missing agy check failed (rc=$rc err=$err)"
+fi
+
+noclaude_path="$tmp/path-noclaude"
+make_filtered_path "$noclaude_path" claude
+run_handoff PATH="$noclaude_path" -- --no-llm --launch "$gid"
+if [ "$rc" -ne 0 ] && grep -q -- '--launch requires claude on PATH' <<<"$err"; then
+  pass "--launch exits non-zero when target agent (claude) is missing from PATH"
+else
+  nope "--launch missing claude check failed (rc=$rc err=$err)"
+fi
+
+# Detached HEAD reports '(detached)' rather than 'HEAD'; unborn repo reports '(unborn)'.
+det_repo="$tmp/detached-repo"
+mkdir -p "$det_repo"
+git -C "$det_repo" init -q -b main
+git -C "$det_repo" config user.name test
+git -C "$det_repo" config user.email test@example.com
+echo "v1" >"$det_repo/f.txt"
+git -C "$det_repo" add f.txt
+git -C "$det_repo" commit -q -m "det init"
+git -C "$det_repo" checkout -q --detach HEAD
+det_cid="eeeeffff-1111-4222-8333-666666666666"
+sqlite3 "$qdb" "INSERT INTO sessions(session_id, cwd, transcript_path, agent) VALUES ('$det_cid', '$det_repo', '', 'claude');"
+run_handoff -- --no-llm "$det_cid"
+hpath_det="$(awk -F': ' '$1 ~ /^handoff/ { print $2; exit }' <<<"$out")"
+if [ "$rc" -eq 0 ] && [ -f "$hpath_det" ] && grep -q '^- branch: (detached) (' "$hpath_det"; then
+  pass "detached HEAD git repo reports branch '(detached)' instead of 'HEAD'"
+else
+  nope "detached HEAD branch reporting failed (rc=$rc err=$err)"
+fi
+
+unborn_repo="$tmp/unborn-repo"
+mkdir -p "$unborn_repo"
+git -C "$unborn_repo" init -q -b main
+unborn_cid="eeeeffff-1111-4222-8333-777777777777"
+sqlite3 "$qdb" "INSERT INTO sessions(session_id, cwd, transcript_path, agent) VALUES ('$unborn_cid', '$unborn_repo', '', 'claude');"
+run_handoff -- --no-llm "$unborn_cid"
+hpath_unb="$(awk -F': ' '$1 ~ /^handoff/ { print $2; exit }' <<<"$out")"
+if [ "$rc" -eq 0 ] && [ -f "$hpath_unb" ] && grep -q '^- branch: (unborn) ((unborn))$' "$hpath_unb"; then
+  pass "unborn git repo reports branch '(unborn) ((unborn))'"
+else
+  nope "unborn git repo branch reporting failed (rc=$rc err=$err)"
 fi
 
 # --mark-done failure still saves handoff and prints path, while exiting non-zero.
