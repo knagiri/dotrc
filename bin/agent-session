@@ -830,7 +830,7 @@ EOF
   if [ "$mark_done" -eq 1 ]; then
     local qcmd=""
     if qcmd="$(agent_queue_cmd)"; then
-      "$qcmd" done "$src_id" >/dev/null || done_rc=1
+      "$qcmd" "done" "$src_id" >/dev/null || done_rc=1
     else
       echo "$prog: agent-queue / claude-queue not found; source session $src_id not marked done" >&2
       done_rc=1
