@@ -39,12 +39,17 @@ func ledger(t *testing.T) *sql.DB {
 }
 
 type calls struct {
-	sweeps     int
-	prWatches  int
-	prRefs     int
-	resumed    map[string]bool
-	hibernated []string
-	checked    []string
+	sweeps    int
+	prWatches int
+	prRefs    int
+	resumed   map[string]bool
+	// inboxWatches counts the inbox watch's calls, inboxSaw is the resumed
+	// set it was handed, and inboxWakes is what it adds to it.
+	inboxWatches int
+	inboxSaw     map[string]bool
+	inboxWakes   []string
+	hibernated   []string
+	checked      []string
 }
 
 func (c *calls) deps(hibernateErr error) Deps {
@@ -71,6 +76,16 @@ func (c *calls) deps(hibernateErr error) Deps {
 		PRWatch: func(*sql.DB, time.Time, time.Duration, io.Writer) map[string]bool {
 			c.prWatches++
 			return c.resumed
+		},
+		InboxWatch: func(_ *sql.DB, _ time.Time, resumed map[string]bool, _ io.Writer) {
+			c.inboxWatches++
+			c.inboxSaw = map[string]bool{}
+			for id := range resumed {
+				c.inboxSaw[id] = true
+			}
+			for _, id := range c.inboxWakes {
+				resumed[id] = true
+			}
 		},
 		PRRefs: func(*sql.DB, io.Writer) { c.prRefs++ },
 		Now:    func() time.Time { return now },
@@ -166,5 +181,41 @@ func TestWatch_ResumedSessionNotHibernated(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "skipped idleidle: woken by the PR watch in this pass") {
 		t.Errorf("skip not reported:\n%s", &out)
+	}
+}
+
+// The inbox watch runs after the PR watch, sees what it resumed, and what it
+// resumes itself is not hibernated either.
+func TestWatch_InboxWatchAfterPRWatchAndNotHibernated(t *testing.T) {
+	c := &calls{resumed: map[string]bool{"busybusy-1": true}, inboxWakes: []string{"idleidle-1"}}
+	var out bytes.Buffer
+	Pass(ledger(t), Options{Idle: 2 * time.Hour}, c.deps(nil), &out)
+	if c.inboxWatches != 1 || !c.inboxSaw["busybusy-1"] {
+		t.Fatalf("inbox watch calls = %d, saw %v", c.inboxWatches, c.inboxSaw)
+	}
+	if len(c.hibernated) != 0 {
+		t.Fatalf("hibernated %v right after the inbox watch woke it:\n%s", c.hibernated, &out)
+	}
+	if !strings.Contains(out.String(), "skipped idleidle: woken by the inbox watch in this pass") {
+		t.Errorf("skip not reported:\n%s", &out)
+	}
+}
+
+// With no PR watch resume (a nil set), the inbox watch still gets a set to add to.
+func TestWatch_InboxWatchGetsASetWhenPRWatchReturnsNil(t *testing.T) {
+	c := &calls{inboxWakes: []string{"idleidle-1"}}
+	var out bytes.Buffer
+	Pass(ledger(t), Options{Idle: 2 * time.Hour}, c.deps(nil), &out)
+	if len(c.hibernated) != 0 {
+		t.Fatalf("hibernated %v:\n%s", c.hibernated, &out)
+	}
+}
+
+func TestWatch_DryRunSkipsInboxWatch(t *testing.T) {
+	c := &calls{}
+	var out bytes.Buffer
+	Pass(ledger(t), Options{Idle: 2 * time.Hour, DryRun: true}, c.deps(nil), &out)
+	if c.inboxWatches != 0 || !strings.Contains(out.String(), "inbox-watch: skipped (dry run)") {
+		t.Fatalf("inbox watches = %d:\n%s", c.inboxWatches, &out)
 	}
 }

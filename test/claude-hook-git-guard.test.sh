@@ -266,6 +266,72 @@ ev="$(jq -n --arg c "git stash pop" --arg d "$sm" '{tool_name:"Bash",tool_input:
   | "$src" | jq -r '.hookSpecificOutput.hookEventName')"
 if [ "$ev" = PreToolUse ]; then echo "ok: output hookEventName is PreToolUse"; else echo "FAIL: hookEventName: $ev"; fail=1; fi
 
+# ===================== branch creation in a main working tree =====================
+clone_with_remote "$tmp/b1" main
+bm="$tmp/b1/work"                       # main working tree
+git -C "$bm" worktree add -q -b featb "$tmp/b1/wt"
+bw="$tmp/b1/wt"                         # linked worktree
+mkdir -p "$bm/sub"
+
+expect "branch: switch -c in main working tree -> ask" ask "$bm" "git switch -c foo"
+expect "branch: checkout -b in main working tree -> ask" ask "$bm" "git checkout -b foo"
+expect "branch: switch -C -> ask" ask "$bm" "git switch -C foo"
+expect "branch: switch --create -> ask" ask "$bm" "git switch --create foo"
+expect "branch: switch --force-create -> ask" ask "$bm" "git switch --force-create foo origin/main"
+expect "branch: switch --create=foo -> ask" ask "$bm" "git switch --create=foo"
+expect "branch: switch -cfoo (glued) -> ask" ask "$bm" "git switch -cfoo"
+expect "branch: switch --force-create=foo -> ask" ask "$bm" "git switch --force-create=foo"
+expect "branch: switch --orphan -> ask" ask "$bm" "git switch --orphan foo"
+expect "branch: switch --orphan=foo -> ask" ask "$bm" "git switch --orphan=foo"
+expect "branch: checkout --orphan -> ask" ask "$bm" "git checkout --orphan foo"
+expect "branch: checkout --orphan=foo -> ask" ask "$bm" "git checkout --orphan=foo"
+expect "branch: checkout -bfoo (glued) -> ask" ask "$bm" "git checkout -bfoo"
+expect "branch: checkout -B -> ask" ask "$bm" "git checkout -B foo"
+expect "branch: checkout -q -b (flag after another) -> ask" ask "$bm" "git checkout -q -b foo origin/main"
+expect "branch: subdir of main working tree -> ask" ask "$bm/sub" "git switch -c foo"
+expect "branch: wrapper and && before -> ask" ask "$bm" "true && timeout 5 git switch -c foo"
+expect "branch: git -C <main> from linked worktree -> ask" ask "$bw" "git -C $bm switch -c foo"
+expect "branch: switch -c in linked worktree -> none" none "$bw" "git switch -c foo"
+expect "branch: checkout -b in linked worktree -> none" none "$bw" "git checkout -b foo"
+expect "branch: git -C <wt> from main working tree -> none" none "$bm" "git -C $bw switch -c foo"
+expect "branch: plain switch in main working tree -> none" none "$bm" "git switch main"
+expect "branch: plain checkout in main working tree -> none" none "$bm" "git checkout main"
+expect "branch: checkout -- <path> -> none" none "$bm" "git checkout -- -b"
+expect "branch: worktree add -b in main working tree -> none" none "$bm" "git worktree add -b x ../x"
+expect "branch: checkout -qb (bundled, known limit) -> none" none "$bm" "git checkout -qb foo"
+expect "branch: git branch <name> -> none" none "$bm" "git branch foo"
+expect "branch: not a git repo -> none" none "$tmp/elsewhere" "git switch -c foo"
+expect "branch: unresolved -C -> none" none "$bm" 'git -C "$PWD" switch -c foo'
+# Known limit: cd is not followed.
+expect "branch: cd <wt> && switch -c from main (cd not followed) -> ask" ask "$bm" "cd $bw && git switch -c foo"
+
+# Submodule checkout: its git dir is both paths -> treated as a main working tree.
+git init -q -b main "$tmp/b2-sub"; commit_in "$tmp/b2-sub" a.txt a
+git -C "$bm" -c protocol.file.allow=always submodule add -q "$tmp/b2-sub" smod >/dev/null 2>&1
+expect "branch: submodule checkout -> ask" ask "$bm/smod" "git switch -c foo"
+
+reason="$(jq -n --arg c "git switch -c foo" --arg d "$bm" '{tool_name:"Bash",tool_input:{command:$c},cwd:$d}' \
+  | "$src" | jq -r '.hookSpecificOutput.permissionDecisionReason')"
+case "$reason" in
+  *"main working tree"*"一手の修正"*delegate-to-worktree*claude-worktree*"main checkout での作業を名指ししたときだけ"*"この場で"*"場所の許可ではない"*"worktree へ移らせる"*) echo "ok: branch: ask reason names delegation and main-only approval" ;;
+  *) echo "FAIL: branch: ask reason: $reason"; fail=1 ;;
+esac
+
+# deny and ask in one call: deny wins, and only the deny reason is shown.
+echo x >>"$bw/init.txt"; git -C "$bw" stash push -q -m featb-entry
+out="$(jq -n --arg c "git switch -c foo; git stash pop" --arg d "$bm" '{tool_name:"Bash",tool_input:{command:$c},cwd:$d}' | "$src")"
+d="$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")"
+r="$(jq -r '.hookSpecificOutput.permissionDecisionReason' <<<"$out")"
+if [ "$d" = deny ] && [[ $r == *"git stash pop を止めた"* ]] && [[ $r != *"を確認する:"* ]]; then
+  echo "ok: branch: ask then deny in one call -> deny only"
+else echo "FAIL: branch: ask+deny (got $d / $r)"; fail=1; fi
+out="$(jq -n --arg c "git stash pop; git checkout -b foo" --arg d "$bm" '{tool_name:"Bash",tool_input:{command:$c},cwd:$d}' | "$src")"
+d="$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")"
+r="$(jq -r '.hookSpecificOutput.permissionDecisionReason' <<<"$out")"
+if [ "$d" = deny ] && [[ $r == *"git stash pop を止めた"* ]] && [[ $r != *"を確認する:"* ]]; then
+  echo "ok: branch: deny then ask in one call -> deny only"
+else echo "FAIL: branch: deny+ask (got $d / $r)"; fail=1; fi
+
 # Not a Bash tool call -> nothing.
 out="$(jq -n --arg d "$sm" '{tool_name:"Edit",tool_input:{command:"git stash pop"},cwd:$d}' | "$src")"
 if [ -z "$out" ]; then echo "ok: non-Bash tool -> none"; else echo "FAIL: non-Bash tool printed $out"; fail=1; fi

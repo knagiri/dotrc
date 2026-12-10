@@ -45,8 +45,10 @@ jobs:
       - name: shellcheck
         run: |
           shellcheck -S warning \
+            .github/scripts/approve-agent-pr.sh \
             bin/agent-quota \
             bin/agent-review \
+            bin/agent-review-once \
             bin/agent-spinoff \
             bin/agent-stop-bg \
             bin/agent-worktree \
@@ -86,8 +88,10 @@ jobs:
             githooks/post-merge \
             githooks/pre-commit \
             test/agent-quota.test.sh \
+            test/agent-review-once.test.sh \
             test/agent-role.test.sh \
             test/agy-rules-sync.test.sh \
+            test/approve-agent-pr.test.sh \
             test/claude-digest.test.sh \
             test/claude-hook-git-guard.test.sh \
             test/claude-queue-db.test.sh \

@@ -3,9 +3,11 @@
 // does its pass and exits.
 //
 // A pass reconciles the ledger against the live rosters, wakes the sessions
-// whose watched PR has news (see package prwatch), records the PR numbers of
-// delegated branches (see package prref), then hibernates the sessions
-// that have sat idle past the threshold (see package hibernate). Hibernation
+// whose watched PR has news (see package prwatch) and those with unread inbox
+// messages (see package inboxwatch; a session that waits for them normally
+// has read them before the pass), records the PR numbers of delegated
+// branches (see package prref), then hibernates the sessions that have sat
+// idle past the threshold (see package hibernate). Hibernation
 // goes last so that a session woken in this pass is not stopped by it.
 package watch
 
@@ -18,7 +20,9 @@ import (
 	"time"
 
 	"github.com/knagiri/dotrc/src/agent-queue/internal/db"
+	"github.com/knagiri/dotrc/src/agent-queue/internal/deliver"
 	"github.com/knagiri/dotrc/src/agent-queue/internal/hibernate"
+	"github.com/knagiri/dotrc/src/agent-queue/internal/inboxwatch"
 	"github.com/knagiri/dotrc/src/agent-queue/internal/provider"
 	"github.com/knagiri/dotrc/src/agent-queue/internal/prref"
 	"github.com/knagiri/dotrc/src/agent-queue/internal/prwatch"
@@ -34,7 +38,8 @@ type Options struct {
 	PRDebounce time.Duration
 	// DryRun reports what would be hibernated without the pass's own effects:
 	// no reconcile (it writes the ledger and stops done background sessions),
-	// no PR watch (it resumes sessions and moves their cursors), no PR number
+	// no PR watch (it resumes sessions and moves their cursors), no inbox
+	// watch (it resumes sessions and marks messages read), no PR number
 	// lookup (it writes them into the ledger), no stop. It
 	// does not keep the database untouched: opening it (db.Open) still
 	// recreates the queue view and applies pending migrations.
@@ -55,6 +60,9 @@ type Deps struct {
 	Check func(hibernate.Candidate) error
 	// PRWatch is prwatch.Pass: it returns the sessions it resumed.
 	PRWatch func(conn *sql.DB, now time.Time, debounce time.Duration, out io.Writer) map[string]bool
+	// InboxWatch is inboxwatch.Pass: it adds the sessions it resumed to
+	// resumed (those the PR watch resumed in this pass).
+	InboxWatch func(conn *sql.DB, now time.Time, resumed map[string]bool, out io.Writer)
 	// PRRefs is prref.Pass: it records the PR numbers of delegated branches.
 	PRRefs func(conn *sql.DB, out io.Writer)
 	Now    func() time.Time
@@ -64,6 +72,8 @@ type Deps struct {
 func RealDeps(conn *sql.DB) Deps {
 	reg := provider.DefaultRegistry()
 	hd := hibernate.RealDepsWithRegistry(conn, reg)
+	pd := prwatch.RealDepsWithRegistry(hd, func() (map[string]int, error) { return db.RunningDelegateCounts(conn) }, reg)
+	dd := pd.DeliverDeps()
 	return Deps{
 		Sweep:                func(c *sql.DB) (reconcile.Result, error) { return reconcile.SweepWithRegistry(c, reg) },
 		List:                 roster.List,
@@ -74,8 +84,12 @@ func RealDeps(conn *sql.DB) Deps {
 		Hibernate: func(c hibernate.Candidate) error { return hibernate.Hibernate(c, hd) },
 		Check:     func(c hibernate.Candidate) error { return hibernate.Check(c, hd) },
 		PRWatch: func(conn *sql.DB, now time.Time, debounce time.Duration, out io.Writer) map[string]bool {
-			pd := prwatch.RealDepsWithRegistry(hd, func() (map[string]int, error) { return db.RunningDelegateCounts(conn) }, reg)
 			return prwatch.Pass(conn, now, debounce, pd, out)
+		},
+		InboxWatch: func(conn *sql.DB, now time.Time, resumed map[string]bool, out io.Writer) {
+			inboxwatch.Pass(conn, now, resumed, inboxwatch.Deps{
+				Deliver: func(t deliver.Target, msg string, p deliver.Policy) error { return deliver.Deliver(t, msg, dd, p) },
+			}, out)
 		},
 		PRRefs: func(c *sql.DB, out io.Writer) { prref.Pass(c, prwatch.GhRunner, out) },
 		Now:    time.Now,
@@ -124,6 +138,19 @@ func Pass(conn *sql.DB, opts Options, deps Deps, out io.Writer) {
 		resumed = deps.PRWatch(conn, deps.Now(), opts.PRDebounce, out)
 	}
 
+	byPR := make(map[string]bool, len(resumed))
+	for id := range resumed {
+		byPR[id] = true
+	}
+	if opts.DryRun {
+		fmt.Fprintln(out, "inbox-watch: skipped (dry run)")
+	} else {
+		if resumed == nil {
+			resumed = map[string]bool{}
+		}
+		deps.InboxWatch(conn, deps.Now(), resumed, out)
+	}
+
 	if opts.DryRun {
 		fmt.Fprintln(out, "pr-refs: skipped (dry run)")
 	} else {
@@ -149,8 +176,12 @@ func Pass(conn *sql.DB, opts Options, deps Deps, out io.Writer) {
 		fmt.Fprintf(out, "skipped %s: %s\n", short(s.SessionID), s.Reason)
 	}
 	for _, c := range cands {
-		if resumed[c.SessionID] {
+		if byPR[c.SessionID] {
 			fmt.Fprintf(out, "skipped %s: woken by the PR watch in this pass\n", short(c.SessionID))
+			continue
+		}
+		if resumed[c.SessionID] {
+			fmt.Fprintf(out, "skipped %s: woken by the inbox watch in this pass\n", short(c.SessionID))
 			continue
 		}
 		act, done := deps.Hibernate, "hibernated"

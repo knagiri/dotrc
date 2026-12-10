@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/knagiri/dotrc/src/agent-queue/internal/db"
+	"github.com/knagiri/dotrc/src/agent-queue/internal/deliver"
 	"github.com/knagiri/dotrc/src/agent-queue/internal/hibernate"
 )
 
@@ -18,19 +19,13 @@ import (
 // instead of one per comment.
 const DefaultDebounce = 2 * time.Minute
 
-// ConfirmWindow is how long a delivery waits for the resumed session's
-// UserPromptSubmit before it is taken as failed: two ticks of the 3-minute
-// timer. Launching the resume only says that tmux opened a window or that
-// `claude --bg` accepted it; `claude --resume` can still fail inside the
-// window, and then the message never reached the session.
-const ConfirmWindow = 6 * time.Minute
+// ConfirmWindow is how long a delivery waits for the resumed session's prompt
+// before it is taken as failed (deliver.ConfirmWindow).
+const ConfirmWindow = deliver.ConfirmWindow
 
 // MaxFailures is how many deliveries in a row may go unconfirmed before
-// delivery to the watch stops. A resume that fails every time -- a transcript
-// claude cannot load, a config dir it cannot log in with -- would otherwise
-// open a new tmux window every ConfirmWindow and a tick for as long as the PR
-// stays open.
-const MaxFailures = 3
+// delivery to the watch stops (deliver.MaxFailures).
+const MaxFailures = deliver.MaxFailures
 
 // HaltNote is put in front of the watch's note when delivery stops, so the
 // person can see it.
@@ -123,7 +118,10 @@ func Message(pr string, a Activity, events []Event) string {
 // resumed, or that has a delivery awaiting confirmation, takes no new one until
 // a later pass: it cannot be resumed twice at once, and a delivery is confirmed
 // by any UserPromptSubmit since it, so two in flight would both be confirmed by
-// the one prompt.
+// the one prompt. An inbox delivery awaiting confirmation (see inboxwatch)
+// holds the session's PR deliveries back the same way, as inboxwatch holds
+// its own back for a PR delivery: the exclusion works in both directions. Such
+// a skip is not a failure.
 //
 // A watch whose PR cannot be read (gh failed: a token, the network) is skipped
 // and the other watches go on.
@@ -137,7 +135,11 @@ func Pass(conn *sql.DB, now time.Time, debounce time.Duration, deps Deps, out io
 	// Read before the loop, so a delivery confirmed by this pass still holds
 	// back the session's next one, and so a watch sorted ahead of the one in
 	// flight is held back too.
-	inFlight := map[string]bool{}
+	inFlight, err := db.InboxDeliveriesInFlight(conn)
+	if err != nil {
+		fmt.Fprintln(out, "pr-watch: failed:", err)
+		return resumed
+	}
 	for _, p := range watches {
 		if p.DeliveredAt != 0 {
 			inFlight[p.SessionID] = true
