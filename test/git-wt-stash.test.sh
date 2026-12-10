@@ -442,9 +442,10 @@ check "push killed by SIGTERM left the entry in the shared stash" test "$(n_shar
 d="$tmp/existsfail"; fixture "$d"
 echo mine >"$d/w1/f"; ws "$d/w1" push -m mine >/dev/null
 (cd "$d/w1" && PATH="$stub:$PATH" RACE_ON=failexists "$src" list) >/dev/null 2>&1; rc=$?
-check "list fails when the ref check fails" test "$rc" -ne 0
-(cd "$d/w1" && PATH="$stub:$PATH" RACE_ON=failexists "$src" drop) >/dev/null 2>&1; rc=$?
-check "drop fails when the ref check fails" test "$rc" -ne 0
+check "list fails when the ref check fails" test "$rc" -eq 1
+err="$(cd "$d/w1" && PATH="$stub:$PATH" RACE_ON=failexists "$src" drop 2>&1 >/dev/null)"; rc=$?
+check "drop fails with the stub's status when the ref check fails" test "$rc" -eq 1
+check "drop says it could not check the ref" bash -c "[[ \$1 == *'could not check whether'* ]]" _ "$err"
 check "drop that could not check the ref keeps the entry" test "$(n_entries "$d/w1")" -eq 1
 
 # detached HEAD, and a subdirectory of the worktree.

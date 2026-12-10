@@ -87,8 +87,7 @@ repo の config が黙って書き換わる副作用になるので採らない�
 
 `git worktree remove` は per-worktree ref を worktree の git dir ごと、警告無しに消す。作業 dir を
 手で消した worktree に対する `git worktree prune` も、登録を消すときに `.git/worktrees/<id>` ごと
-`refs/worktree/stash` を消す（一時 repo で、prune 前は
-`git show-ref --exists worktrees/<id>/refs/worktree/stash` が 0、prune 後は 2 になることを確かめた）。
+`refs/worktree/stash` を消す。
 `bin/git-reap-gone` はそのため `refs/worktree/stash` が残る worktree を skip する
 （`docs/design/claude-tmux-worktree.md`「委譲 worktree の後片付け」の条件⑤）。作業 dir が無い
 worktree も skip するが、その skip 理由は prune の前に

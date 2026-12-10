@@ -39,9 +39,10 @@
 # check, or the wrong @{N} deleted by pop/drop after the re-resolve) is exit 0.
 # push prints git's `stash drop` line (it names the dropped commit) on stderr,
 # so a drop of someone else's entry leaves its commit there; compare it with
-# the commit now at refs/worktree/stash. What is lost without that trace can only be searched for (`git fsck
-# --unreachable`). Translated git messages are not read: entries are matched on
-# the reflog's `%H %gs`, and success is git's exit status.
+# the commit now at refs/worktree/stash. What is lost without that trace can
+# only be searched for (`git fsck --unreachable`). Translated git messages are
+# not read: entries are matched on the reflog's `%H %gs`, and success is git's
+# exit status.
 #
 # pop/apply/show resolve refs/worktree/stash@{N} to a commit once and hand that
 # commit to `git stash apply` / `show`. pop and drop re-resolve @{N} just before
