@@ -12,7 +12,7 @@
 # worktree (checkout, rebase, bisect, rebase --update-refs), J-L2 use a git shim
 # to fail the worktree listing and to race the deletion, P-Q3 an admin dir or
 # state file that cannot be mapped or read (fail-closed), R the main working
-# tree rebasing/bisecting, S the origin/main fallback base, T stderr surviving
+# tree rebasing/bisecting, S the origin/main fallback base, T-T2 stderr surviving
 # the scan, M slashed branch names, N1-N2 the local-main fallback base, N3 no
 # base at all, O a same-named local ref shadowing the base. U-W cover the
 # refs/worktree/stash (git-wt-stash) guard, X-Z5 the lock it shares with
@@ -714,6 +714,30 @@ if [ -f "$(git -C "$tmp/caseT/bs" rev-parse --path-format=absolute --git-path BI
   ok "T: git's stderr is not swallowed after scanning a bisecting worktree"
 else
   bad "T: rc=$rc"; sed 's/^/  out| /' <<<"$out"
+fi
+
+# T2: the same through rebase-merge/update-refs, which is opened separately.
+# Another worktree runs `rebase --update-refs` over an unrelated branch (mid),
+# so the scan reads update-refs; the locked worktree's removal error must
+# still reach stderr afterwards.
+read -r bare work < <(new_case caseT2)
+merged_gone "$work"
+git -C "$work" fetch -q --prune
+git -C "$work" worktree add -q -b mid "$tmp/caseT2/rb" origin/main
+commit_in "$tmp/caseT2/rb" mid.txt mid
+git -C "$tmp/caseT2/rb" checkout -q -b topic
+commit_in "$tmp/caseT2/rb" topic.txt topic
+(cd "$tmp/caseT2/rb" && GIT_SEQUENCE_EDITOR='sed -i 1s/^pick/edit/' \
+  git rebase -q -i --update-refs HEAD~2 >/dev/null 2>&1)
+ur="$(git -C "$tmp/caseT2/rb" rev-parse --path-format=absolute --git-path rebase-merge/update-refs)"
+if ! grep -q '^refs/heads/mid$' "$ur" 2>/dev/null; then bad "T2: setup: update-refs does not list mid"; fi
+git -C "$work" worktree add -q "$tmp/caseT2/lk" feat
+git -C "$work" worktree lock "$tmp/caseT2/lk"
+out="$(cd "$work" && "$src" --no-fetch feat 2>&1)"; rc=$?
+if [ -f "$ur" ] && grep -q 'cannot remove a locked working tree' <<<"$out"; then
+  ok "T2: git's stderr is not swallowed after reading rebase-merge/update-refs"
+else
+  bad "T2: rc=$rc"; sed 's/^/  out| /' <<<"$out"
 fi
 
 # --- M: a branch name with a slash (delegated branches are fix/foo) ----------
