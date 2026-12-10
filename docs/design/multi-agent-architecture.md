@@ -199,13 +199,13 @@ worktree 作成（`<main-top>/.worktrees/<name>`）・`git fetch`・base 解決�
 |---|---|---|
 | 無人委譲（既定） | `claude --bg --permission-mode auto` | detached tmux session (`<repo>_<name>`) 内で `agy -i "<prompt>"`（対話モードの既定が Auto mode） |
 | 人間同席（`--tmux`） | detached tmux session 内で `claude --permission-mode acceptEdits` | detached tmux session 内で `agy --mode accept-edits -i "<prompt>"` |
-| 親子 link 記録 | banner の short ID で `agent-queue link` | 起動 env（`AGENT_DELEGATOR_SESSION_ID`, `AGENT_DELEGATE_REPO`, `AGENT_DELEGATE_BRANCH`）を子へ渡し、初回 `SessionStart` hook が自動 `link` |
+| 親子 link 記録 | banner の short ID で `agent-queue link`（`--tmux` では未記録） | 無人委譲時のみ起動 env（`AGENT_DELEGATOR_SESSION_ID`, `AGENT_DELEGATE_REPO`, `AGENT_DELEGATE_BRANCH`）を子へ渡し、初回 `SessionStart` hook が自動 `link`（`--tmux` 人間同席では未注入とし `agent-stop-bg` から保護） |
 | 停止・完了 | `agent-stop-bg <id>`（`done` + `claude stop`） | `agent-stop-bg <id>`（`done` + 該当 pane/プロセスの SIGTERM 停止） |
 | 切り出し（`agent-spinoff`） | `CLAUDE_CODE_*` 剥離 + detached tmux window | `ANTIGRAVITY_*` 剥離 + detached tmux window（`agy -i "<prompt>"`） |
 
 `agy` の `-p` と `-i` はプロンプト文字列をフラグ値として取るため、常に `-i "<prompt>"` / `-p "<prompt>"` の形で渡す。
 
-完了報告は Claude 同士の委譲では引き続き `SendMessage` も併用しつつ、`agy` 委譲および異種エージェント委譲（Claude ↔ `agy`）では `.delegate/report.md`（構造化報告）＋ `agent-queue memo`（要約・PR URL）を共通プロトコルとする。親への完了・質問・中断の通知と親の自動起床は、統一受信トレイ（`agent-queue send` / `inbox` / `wait` と `agent-queue watch` の自動配送）が担う（[agent-queue-inbox.md](agent-queue-inbox.md)）。
+完了報告は Claude 同士の委譲では引き続き `SendMessage` も併用しつつ、`agy` 委譲および異種エージェント委譲（Claude ↔ `agy`）の無人委譲（既定、`--tmux` 無し）では `.delegate/report.md`（構造化報告）＋ `agent-queue memo`（要約・PR URL）を共通プロトコルとし、親への完了・質問・中断の通知と親の自動起床は統一受信トレイ（`agent-queue send` / `inbox` / `wait` と `agent-queue watch` の自動配送）が担う（[agent-queue-inbox.md](agent-queue-inbox.md)）。`--tmux` の人間同席セッションでは、誤って無人完了・自動停止（`agent-stop-bg`）の対象にならないよう `## 委譲元` の報告先メタデータのみを残し、`.delegate/report.md`・`agent-queue memo`・`agent-queue send` 指示は注入しない。
 
 ### クロスレビュー・セカンドオピニオン（`bin/agent-review-once`）
 

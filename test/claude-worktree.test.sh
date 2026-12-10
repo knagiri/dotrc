@@ -1575,9 +1575,10 @@ if [ "$rc" -eq 0 ] \
    && grep -Fxq 'AGENT_DELEGATE_BRANCH=agyunattended' "$agy_tmux_log" \
    && grep -Fq '.delegate/report.md' "$agy_tmux_log" \
    && grep -Fq 'agent-queue memo' "$agy_tmux_log" \
+   && grep -Fq 'agent-queue send --to aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001 --kind report --report .delegate/report.md' "$agy_tmux_log" \
    && grep -qF 'agent    : agy' <<<"$out" \
    && grep -qF 'agy running with auto' <<<"$out"; then
-  echo "ok: --agent agy unattended launches agy --mode auto -i with auto-link env and report protocol"
+  echo "ok: --agent agy unattended launches agy --mode auto -i with auto-link env and report+inbox protocol"
 else
   echo "FAIL: --agent agy unattended rc=$rc out=$out"; sed 's/^/  argv| /' "$agy_tmux_log" 2>/dev/null; fail=1
 fi
@@ -1589,19 +1590,69 @@ else
   echo "FAIL: --agent agy outer tmux env leak"; grep -E '^(ANTIGRAVITY|AGENT_DELEGAT)' "$agy_tmux_env" 2>/dev/null; fail=1
 fi
 
-# --agent agy --tmux inside tmux: uses accept-edits and pane-return wrapper.
+# --agent agy --tmux inside tmux: uses accept-edits and pane-return wrapper,
+# and deliberately omits AGENT_DELEGATOR_SESSION_ID + .delegate/report.md /
+# agent-queue memo / agent-queue send (both in prompt and stdout report) so
+# human-attended agy sessions cannot be stopped by agent-stop-bg.
 agy_tmux_in="$tmp/agy-tmux-in.log"
 out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
-  export PATH="$stubbin:$PATH" TMUX_STUB_LOG="$agy_tmux_in" TMUX=fake TMUX_PANE=%7
+  export PATH="$stubbin:$PATH" TMUX_STUB_LOG="$agy_tmux_in" TMUX=fake TMUX_PANE=%7 \
+    ANTIGRAVITY_CONVERSATION_ID="aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001"
   "$wt" --agent agy --tmux agyinteractive -- "design together"; } 2>&1)"; rc=$?
 if [ "$rc" -eq 0 ] \
    && grep -Fq 'agy --mode accept-edits -i "$1"' "$agy_tmux_in" \
    && grep -Fq 'tmux switch-client -c "$c" -t "$2"' "$agy_tmux_in" \
    && grep -Fxq '%7' "$agy_tmux_in" \
+   && grep -Fq 'delegator session: aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001' "$agy_tmux_in" \
+   && ! grep -q '^AGENT_DELEGATOR_SESSION_ID=' "$agy_tmux_in" \
+   && ! grep -Fq '.delegate/report.md' "$agy_tmux_in" \
+   && ! grep -Fq 'agent-queue memo' "$agy_tmux_in" \
+   && ! grep -Fq 'agent-queue send' "$agy_tmux_in" \
+   && ! grep -Fq '.delegate/report.md' <<<"$out" \
    && grep -qF 'agy running with accept-edits' <<<"$out"; then
-  echo "ok: --agent agy --tmux inside tmux uses accept-edits and pane-return wrapper"
+  echo "ok: --agent agy --tmux uses accept-edits, omits auto-link env & report/inbox protocol, and preserves pane-return"
 else
   echo "FAIL: --agent agy --tmux rc=$rc out=$out"; sed 's/^/  argv| /' "$agy_tmux_in" 2>/dev/null; fail=1
+fi
+
+# Cross-agent --tmux (agy -> claude --tmux): keeps delegator datum while
+# omitting .delegate/report.md, agent-queue memo, and agent-queue send.
+cross_tmux_in="$tmp/cross-tmux-in.log"
+out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
+  export PATH="$stubbin:$PATH" TMUX_STUB_LOG="$cross_tmux_in" \
+    ANTIGRAVITY_CONVERSATION_ID="aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001"
+  "$wt" --agent claude --tmux crosstmux -- "design cross"; } 2>&1)"; rc=$?
+if [ "$rc" -eq 0 ] \
+   && grep -Fq 'delegator session: aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001' "$cross_tmux_in" \
+   && ! grep -Fq '.delegate/report.md' "$cross_tmux_in" \
+   && ! grep -Fq 'agent-queue memo' "$cross_tmux_in" \
+   && ! grep -Fq 'agent-queue send' "$cross_tmux_in"; then
+  echo "ok: agy -> claude --tmux keeps delegator datum and omits report/memo/send protocol"
+else
+  echo "FAIL: agy -> claude --tmux rc=$rc out=$out"; sed 's/^/  argv| /' "$cross_tmux_in" 2>/dev/null; fail=1
+fi
+
+# Unattended agy with delegator name present but delegator_sid empty: injects
+# .delegate/report.md + agent-queue memo without agent-queue send or auto-link env.
+nosidroster="$tmp/roster-nosid.json"
+cat >"$nosidroster" <<EOF
+[{"pid":$$,"cwd":"$cwdrepo","kind":"interactive","name":"named-only","status":"busy"}]
+EOF
+agy_nosid_log="$tmp/agy-nosid.log"
+out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE CLAUDE_CODE_SESSION_ID ANTIGRAVITY_CONVERSATION_ID
+  export PATH="$stubbin:$PATH" TMUX_STUB_LOG="$agy_nosid_log" \
+    CLAUDE_STUB_ROSTER="$nosidroster"
+  "$wt" --agent agy agynosid -- "work without sid"; } 2>&1)"; rc=$?
+if [ "$rc" -eq 0 ] \
+   && grep -Fq '報告先 name: named-only' "$agy_nosid_log" \
+   && grep -Fq '.delegate/report.md' "$agy_nosid_log" \
+   && grep -Fq 'agent-queue memo' "$agy_nosid_log" \
+   && ! grep -Fq 'agent-queue send' "$agy_nosid_log" \
+   && ! grep -Fq 'delegator session:' "$agy_nosid_log" \
+   && ! grep -q '^AGENT_DELEGATOR_SESSION_ID=' "$agy_nosid_log"; then
+  echo "ok: unattended agy with empty delegator_sid injects memo/report without agent-queue send or auto-link env"
+else
+  echo "FAIL: unattended agy empty delegator_sid rc=$rc out=$out"; sed 's/^/  argv| /' "$agy_nosid_log" 2>/dev/null; fail=1
 fi
 
 # Inherit role: omitting --agent inside an agy session selects agy automatically.
@@ -1616,12 +1667,24 @@ else
   echo "FAIL: agy role inherit rc=$rc out=$out"; fail=1
 fi
 
-# Existing tmux session blocks a second --agent agy launch.
+# Existing tmux session blocks a second --agent agy launch BEFORE creating worktree/branch.
 if (cd "$cwdrepo" && PATH="$stubbin:$PATH" TMUX_STUB_HAS=1 TMUX_STUB_LOG="$tmp/agy-dup.log" \
-    "$wt" --agent agy agydup -- "dup") >/dev/null 2>&1; then
-  echo "FAIL: existing tmux session should block --agent agy launch"; fail=1
+    "$wt" --agent agy agydup -- "dup") >/dev/null 2>&1 \
+   || [ -d "$cwdrepo/.worktrees/agydup" ] \
+   || git -C "$cwdrepo" show-ref --verify --quiet refs/heads/agydup; then
+  echo "FAIL: existing tmux session should block --agent agy launch before creating worktree/branch"; fail=1
 else
-  echo "ok: existing tmux session blocks second --agent agy launch"
+  echo "ok: existing tmux session blocks --agent agy launch before creating worktree or branch"
+fi
+
+# Existing tmux session also blocks --agent claude --tmux BEFORE creating worktree/branch.
+if (cd "$cwdrepo" && PATH="$stubbin:$PATH" TMUX_STUB_HAS=1 TMUX_STUB_LOG="$tmp/claude-tmux-dup.log" \
+    "$wt" --agent claude --tmux claudedup -- "dup") >/dev/null 2>&1 \
+   || [ -d "$cwdrepo/.worktrees/claudedup" ] \
+   || git -C "$cwdrepo" show-ref --verify --quiet refs/heads/claudedup; then
+  echo "FAIL: existing tmux session should block --agent claude --tmux launch before creating worktree/branch"; fail=1
+else
+  echo "ok: existing tmux session blocks --agent claude --tmux launch before creating worktree or branch"
 fi
 
 # Repo basename containing '.' has its tmux session name sanitized to '_'.
@@ -1645,25 +1708,32 @@ fi
 cross_env_bin="$tmp/cross-env-bin"
 mkdir -p "$cross_env_bin"
 cross_env_log="$tmp/cross-claude.env"
+cross_args_log="$tmp/cross-claude.argv"
 cat >"$cross_env_bin/claude" <<'EOF'
 #!/usr/bin/env bash
 if [ "$1" = agents ]; then printf '[]\n'; exit 0; fi
 env >"$CROSS_CLAUDE_ENV"
+printf '%s\n' "$@" >"$CROSS_CLAUDE_ARGS"
 printf 'backgrounded · beef1234\n'
 EOF
 chmod +x "$cross_env_bin/claude"
 out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
   export PATH="$cross_env_bin:$stubbin:$PATH" CROSS_CLAUDE_ENV="$cross_env_log" \
+    CROSS_CLAUDE_ARGS="$cross_args_log" \
     ANTIGRAVITY_CONVERSATION_ID="aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001" \
     ANTIGRAVITY_AGENT=1 \
     ANTIGRAVITY_APP_DATA_DIR="$tmp/custom-app"
   "$wt" --agent claude crossbg -- "cross task"; } 2>&1)"; rc=$?
 if [ "$rc" -eq 0 ] \
    && ! grep -qE '^(ANTIGRAVITY_CONVERSATION_ID|ANTIGRAVITY_AGENT|AGENT_DELEGATOR_SESSION_ID)=' "$cross_env_log" \
-   && grep -qxF "ANTIGRAVITY_APP_DATA_DIR=$tmp/custom-app" "$cross_env_log"; then
-  echo "ok: agy -> claude --bg strips ANTIGRAVITY_* session markers while preserving ANTIGRAVITY_APP_DATA_DIR"
+   && grep -qxF "ANTIGRAVITY_APP_DATA_DIR=$tmp/custom-app" "$cross_env_log" \
+   && grep -Fq 'delegator session: aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001' "$cross_args_log" \
+   && grep -Fq '.delegate/report.md' "$cross_args_log" \
+   && grep -Fq 'agent-queue memo' "$cross_args_log" \
+   && grep -Fq 'agent-queue send --to aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001 --kind report --report .delegate/report.md' "$cross_args_log"; then
+  echo "ok: agy -> claude --bg strips ANTIGRAVITY_* session markers, preserves ANTIGRAVITY_APP_DATA_DIR, and injects report+inbox protocol"
 else
-  echo "FAIL: agy -> claude --bg env leak rc=$rc out=$out"; grep -E '^(ANTIGRAVITY|AGENT_DELEGAT)' "$cross_env_log" 2>/dev/null; fail=1
+  echo "FAIL: agy -> claude --bg rc=$rc out=$out"; grep -E '^(ANTIGRAVITY|AGENT_DELEGAT)' "$cross_env_log" 2>/dev/null; sed 's/^/  argv| /' "$cross_args_log" 2>/dev/null; fail=1
 fi
 
 # Nameless Claude session delegating to agy: CLAUDE_CODE_SESSION_ID is still
