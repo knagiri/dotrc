@@ -64,6 +64,7 @@ description: worktree に委譲されたタスクを実装→merge で完遂す�
 5. **自己内省（末尾ハーネス）**: 手順 4 から戻ったら（未収束・merge 見送り・`pr-automerge` 停止など停止理由を問わず）、委譲プロンプトにスキップ明示が無い限り `harness-from-retrospective` を呼ぶ（**観測の起票まで・無ければ no-op、実装はしない**。消化は `docs/design/agent-issue-workflow.md`「流れ」の経路）。
 
 6. **委譲元への報告**: `## 委譲元`（`報告先 name: <name>`）があれば SendMessage で報告する（送信失敗は無視して終了処理続行）。
+   - **異種委譲・`agy` 委譲**（`## 委譲元` に `delegator session: <sid>` がある）: `.delegate/report.md` への書き出しと `agent-queue memo` に加え、`agent-queue send --to <sid> --kind report|question|blocked --report .delegate/report.md -- "<1行要約>"` で完了・不足・中断を送る（Claude 同士の SendMessage 経路はそのまま）。
    - **完了**: PR URL・review 収束と auto-merge 成否（見送り理由）を 1〜3 行、起票した観測 URL、「判断した点」、`pr-review-loop` の `follow-up:` 候補（正しい値つき）を短く添える。
    - **不足**: 手順 1 のとおり質問を送って待機。
    - **中断**: `pr-review-loop` / `pr-automerge` の停止理由をそのまま載せる。

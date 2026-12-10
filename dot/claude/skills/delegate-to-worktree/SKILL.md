@@ -1,7 +1,7 @@
 ---
 name: delegate-to-worktree
 description: WHAT と HOW（設計）が固まった作業を別 workspace の自律 agent に委譲する。claude-worktree を session 起動形式（-- 付き）で呼び、background agent（claude --bg, permission mode auto）を起こして implement-and-review skill に着手させる。「claude-worktree で作業して」「claude-worktree で worktree 作成から」「別 worktree / workspace でやらせて」「これを別 agent に任せて」「delegate して」系の依頼で使う。worktree を作るだけ（初期タスクを伴わない）の要求のときだけ add-only で呼ぶ。
-allowed-tools: Bash(claude-worktree *), Bash(claude-stop-bg *), Bash(git worktree list), Bash(git rev-parse *), Read, Glob, Grep, SendMessage
+allowed-tools: Bash(claude-worktree *), Bash(claude-stop-bg *), Bash(git worktree list), Bash(git rev-parse *), Bash(agent-queue wait *), Bash(agent-queue inbox), Bash(agent-queue inbox *), Read, Glob, Grep, SendMessage
 ---
 
 # delegate-to-worktree
@@ -198,6 +198,11 @@ allowed-tools: Bash(claude-worktree *), Bash(claude-stop-bg *), Bash(git worktre
    委譲先へ入る唯一の経路でもある（`C-q q` の picker からも同じ場所へ飛べる）。
 
 6. **報告を受け取ったら**: 委譲先は完了・不足・中断を SendMessage で送ってくる。
+   - **異種委譲・`agy` 委譲**: SendMessage ではなく `agent-queue send` で受信トレイに届く。
+     即時に受けたいなら委譲直後に `agent-queue wait --from <short-id> --mark-read` を
+     バックグラウンドで起動しておく。休眠・非表示から `agent-queue watch` の受信通知で起こされたら
+     `agent-queue inbox --mark-read` で未読を読み、`.delegate/report.md` を参照する。以降の扱いは
+     下の完了・中断・不足と同じ。配送の仕組みは `docs/design/agent-queue-inbox.md`。
    - **完了 / 中断**: 内容をユーザーに伝えたうえで、**質問に返信したかに関わらず**
      `claude-stop-bg <short-id>` で委譲先を閉じる。`claude-stop-bg` は委譲先の作業を done に
      する明示的な操作で、プロセスの停止もあわせて行う。プロセスが消えただけでは作業は終わった
