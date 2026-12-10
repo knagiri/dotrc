@@ -471,8 +471,13 @@ if [ "$rc" -eq 0 ] \
    && jq -e '.agent == "claude" and .model == "opus" and .root_cause.hypothesis == "Unclosed fd" and .session_health.verdict == "continue"' <<<"$out" >/dev/null \
    && grep -qx -- '--disallowedTools' "$tmp/so-claude.argv" \
    && grep -q 'Bash(sed:\*)' "$tmp/so-claude.argv" \
+   && grep -q 'Bash(awk:\*)' "$tmp/so-claude.argv" \
+   && grep -q 'Bash(gofmt:\*)' "$tmp/so-claude.argv" \
+   && grep -q 'Bash(uv run ruff format:\*)' "$tmp/so-claude.argv" \
+   && grep -q 'Bash(agent-review-once:\*)' "$tmp/so-claude.argv" \
    && grep -q 'Bash(db-query:\*)' "$tmp/so-claude.argv" \
    && grep -q 'Tests fail intermittently.' "$tmp/so-claude.prompt" \
+   && grep -q 'do NOT call search_web' "$tmp/so-claude.prompt" \
    && grep -q '^BEGIN-DATA-[0-9a-f]\{16\}$' "$tmp/so-claude.prompt"; then
   pass "second-opinion via claude returns validated structured JSON with read-only + tightened disallowedTools"
 else
@@ -488,6 +493,11 @@ if [ "$rc" -eq 0 ] \
    && jq -e '.agent == "agy" and .model == "gemini-4-neon-high" and .session_health.verdict == "continue"' <<<"$out" >/dev/null \
    && grep -qx -- '--sandbox' "$tmp/so-agy.argv" \
    && grep -q 'write_file(\*)' "$tmp/so-agy.argv" \
+   && grep -q 'command(sed)' "$tmp/so-agy.argv" \
+   && grep -q 'command(awk)' "$tmp/so-agy.argv" \
+   && grep -q 'command(gofmt)' "$tmp/so-agy.argv" \
+   && grep -q 'command(uv run ruff format)' "$tmp/so-agy.argv" \
+   && grep -q 'command(agent-review-once)' "$tmp/so-agy.argv" \
    && grep -q 'command(db-query)' "$tmp/so-agy.argv" \
    && grep -q 'command(git-reap-gone)' "$tmp/so-agy.argv"; then
   pass "second-opinion via agy returns validated structured JSON with tightened deny settings"
@@ -610,6 +620,91 @@ if [ "$rc" -eq 5 ] && [ -z "$out" ] && grep -q '^agent-review-once: failure: sch
 else
   nope "second-opinion schema check (rc=$rc out=$out err=$err)"
 fi
+
+# Claude 5-hour limit message classifies as quota; context limit stays other.
+run_once AGENT_STUB_RC=1 AGENT_STUB_OUT='{"type":"result","is_error":true,"result":"You'\''ve hit your 5-hour limit · resets 3:40pm (Asia/Tokyo)"}' -- second-opinion --agent claude "$brief"
+if [ "$rc" -eq 5 ] && [ -z "$out" ] && grep -q '^agent-review-once: failure: quota:' <<<"$err"; then
+  pass "claude 5-hour limit message classified as quota (exit 5)"
+else
+  nope "claude 5-hour limit classification (rc=$rc out=$out err=$err)"
+fi
+
+run_once AGENT_STUB_OUT='{"type":"result","is_error":true,"result":"You hit your context limit for this conversation"}' -- second-opinion --agent claude "$brief"
+if [ "$rc" -eq 5 ] && [ -z "$out" ] && grep -q '^agent-review-once: failure: other:' <<<"$err"; then
+  pass "non-quota context limit message stays classified as other (no false positive)"
+else
+  nope "context limit non-quota check (rc=$rc out=$out err=$err)"
+fi
+
+# --- definition_source (plugin / plugin_cache / builtin) + Conventions + linked worktree ---
+empty_cfg="$tmp/empty-claude-cfg"
+mkdir -p "$empty_cfg"
+review_ok_agy='{"status":"SUCCESS","structured_output":{"findings":[]}}'
+run_once \
+  AGENT_REVIEW_PLUGIN_ROOT="" \
+  CLAUDE_CONFIG_DIR="$empty_cfg" \
+  AGENT_STUB_OUT="$review_ok_agy" \
+  AGENT_STUB_ARGV="$tmp/builtin-agy.argv" \
+  -- review --agent agy --perspectives silent-failure-hunter 42
+if [ "$rc" -eq 0 ] \
+   && jq -e '.definition_source == "builtin"' <<<"$out" >/dev/null \
+   && grep -q 'Focus on silent failures' "$tmp/builtin-agy.argv" \
+   && grep -q 'do NOT call search_web' "$tmp/builtin-agy.argv"; then
+  pass "review falls back to builtin rubric when plugin is absent and reports definition_source=builtin"
+else
+  nope "builtin definition_source check (rc=$rc out=$out err=$err)"
+fi
+
+# Conventions section lists safe repo files and excludes symlinks escaping checkout.
+mkdir -p "$repo/.claude/rules"
+printf '# Repo AGENTS\n' >"$repo/AGENTS.md"
+printf '# Safe rule\n' >"$repo/.claude/rules/safe-rule.md"
+printf '# Outside secret\n' >"$tmp/outside-rule.md"
+ln -sf "$tmp/outside-rule.md" "$repo/.claude/rules/escape-link.md"
+run_once \
+  AGENT_REVIEW_PLUGIN_ROOT="$proot" \
+  AGENT_STUB_OUT="$review_ok_agy" \
+  AGENT_STUB_ARGV="$tmp/conv-agy.argv" \
+  -- review --agent agy --perspectives pr-test-analyzer 42
+if [ "$rc" -eq 0 ] \
+   && jq -e '.definition_source == "plugin"' <<<"$out" >/dev/null \
+   && grep -q '## Conventions' "$tmp/conv-agy.argv" \
+   && grep -q '`AGENTS.md`' "$tmp/conv-agy.argv" \
+   && grep -q '`.claude/rules/safe-rule.md`' "$tmp/conv-agy.argv" \
+   && ! grep -q 'escape-link.md' "$tmp/conv-agy.argv"; then
+  pass "review includes safe ## Conventions paths and excludes escaping symlinks"
+else
+  nope "Conventions check (rc=$rc out=$out err=$err)"
+fi
+rm -f "$repo/AGENTS.md" "$repo/.claude/rules/safe-rule.md" "$repo/.claude/rules/escape-link.md"
+
+# Linked worktree: run_agent runs in the linked worktree (not main checkout) while gh_mise anchors to main.
+wt_rev="$tmp/wt-review"
+git -C "$repo" worktree add -q -b feat/wt-rev "$wt_rev"
+printf '# Worktree-only rule\n' >"$wt_rev/AGENTS.md"
+wt_cwd_file="$tmp/wt-agent.cwd"
+wt_stub_bin="$tmp/wt-stub-bin"
+mkdir -p "$wt_stub_bin"
+cp -a "$stubs"/* "$wt_stub_bin/"
+cat >"$wt_stub_bin/agy" <<'STUB'
+#!/usr/bin/env bash
+pwd >"$WT_CWD_FILE"
+printf '%s\n' "$@" >"$AGENT_STUB_ARGV"
+printf '%s\n' "$AGENT_STUB_OUT"
+STUB
+chmod +x "$wt_stub_bin/agy"
+out="$(cd "$wt_rev" && env -u CLAUDE_CODE_SESSION_ID -u ANTIGRAVITY_CONVERSATION_ID \
+  PATH="$wt_stub_bin:$PATH" GH_STUB_HEAD="$head_sha" AGENT_REVIEW_PLUGIN_ROOT="$proot" \
+  WT_CWD_FILE="$wt_cwd_file" AGENT_STUB_ARGV="$tmp/wt-agy.argv" AGENT_STUB_OUT="$review_ok_agy" \
+  "$bin" review --agent agy --perspectives pr-test-analyzer 42 2>"$tmp/wt.err")"; rc=$?
+if [ "$rc" -eq 0 ] \
+   && [ "$(cat "$wt_cwd_file" 2>/dev/null)" = "$(readlink -f "$wt_rev")" ] \
+   && grep -q '`AGENTS.md`' "$tmp/wt-agy.argv"; then
+  pass "linked worktree review runs agent and Conventions lookup in worktree while gh_mise anchors to main"
+else
+  nope "linked worktree review check (rc=$rc cwd=$(cat "$wt_cwd_file" 2>/dev/null) out=$out err=$(cat "$tmp/wt.err"))"
+fi
+git -C "$repo" worktree remove --force "$wt_rev" >/dev/null 2>&1 || true
 
 # --- discrimination controls -------------------------------------------------
 # Copy bin/ into a temp dir, mutate key security/schema guards, and confirm the

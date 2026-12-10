@@ -35,9 +35,13 @@ set -euo pipefail
 #                            mutating or side-effecting commands
 #     agy review:            --sandbox --disable-slash-commands --settings
 #                            denying write_file(*), mcp(*), command(*)
+#                            (on agy 1.5.28, write_file(*) also blocks edit_file;
+#                            search_web is not blockable via permissions.deny so
+#                            web access is prohibited at prompt level only --
+#                            residual exfiltration risk)
 #     agy second-opinion:    --sandbox --disable-slash-commands --settings
 #                            denying write_file(*), mcp(*), and mutating or
-#                            side-effecting commands
+#                            side-effecting commands (same search_web caveat)
 # - On any detected failure (exit 1-7), stdout is empty and stderr ends with one
 #   structured line: `agent-review-once: failure: <kind>: <message>`.
 #
@@ -47,13 +51,15 @@ set -euo pipefail
 #   `code-simplifier` are rejected. Definitions load from pr-review-toolkit
 #   (installed_plugins.json -> plugin cache -> built-in concise rubrics when no
 #   plugin is installed; explicit AGENT_REVIEW_PLUGIN_ROOT or a corrupt
-#   installed_plugins.json fails closed with exit 3).
+#   installed_plugins.json fails closed with exit 3). The resolved source is
+#   reported in output JSON as `definition_source` ("plugin"|"plugin_cache"|"builtin").
 #
 # Output (stdout, on success only):
 #   review:
 #     {"pr": <N>, "head_sha": "<sha>", "perspectives": [...],
 #      "findings": [...], "usage": <obj|null>, "since": <sha|null>,
-#      "agent": "claude"|"agy", "model": <resolved|null>}
+#      "agent": "claude"|"agy", "model": <resolved|null>,
+#      "definition_source": "plugin"|"plugin_cache"|"builtin"}
 #   second-opinion:
 #     {"agent": "claude"|"agy", "model": <resolved|null>,
 #      "root_cause": {"hypothesis": "...", "evidence": [...]},
@@ -201,8 +207,10 @@ if [ "$1" = --increment ]; then
   command -v jq >/dev/null 2>&1 || fail 6 setup "jq is not installed"
   # shellcheck source=bin/lib/gh-mise.sh
   . "$libdir/gh-mise.sh"
+  main_root="$(gh_mise_main_root)" \
+    || fail 6 setup "cannot locate main git checkout for gh_mise (not inside a standard git working tree)"
+  gh_mise_use "$main_root" || fail 6 setup "gh_mise_use failed for $main_root"
   root="$(gh_mise_repo_root)"
-  gh_mise_use "$root" || fail 6 setup "gh_mise_use failed for $root"
   tmp="$(mktemp -d -p /tmp agent-review-once-tmp.XXXXXX)" || fail 6 setup "cannot create a scratch dir"
   trap 'rm -rf "$tmp"' EXIT
   rm -f "$incdir/increment.diff" "$incdir/increment.files" \
@@ -263,10 +271,34 @@ EOF
   esac
 }
 
+# collect_conventions <work_dir>: prints safe repo-relative convention file paths
+# whose real targets stay strictly inside <work_dir> (preventing symlink escapes
+# and control-character injection).
+collect_conventions() {
+  local base="$1" base_real rel full real f
+  base_real="$(readlink -f "$base" 2>/dev/null)" || return 0
+  [ -n "$base_real" ] || return 0
+  for rel in AGENTS.md CLAUDE.md CLAUDE.local.md; do
+    full="$base/$rel"
+    [ -f "$full" ] && [ -r "$full" ] || continue
+    real="$(readlink -f "$full" 2>/dev/null)" || continue
+    case "$real" in "$base_real"/*) printf '%s\n' "$rel" ;; esac
+  done
+  if [ -d "$base/.claude/rules" ]; then
+    while IFS= read -r -d '' f; do
+      [ -f "$f" ] && [ -r "$f" ] || continue
+      rel="${f#"$base"/}"
+      [[ "$rel" =~ ^[A-Za-z0-9._/-]+$ ]] || continue
+      real="$(readlink -f "$f" 2>/dev/null)" || continue
+      case "$real" in "$base_real"/*) printf '%s\n' "$rel" ;; esac
+    done < <(find "$base/.claude/rules" -maxdepth 4 \( -type f -o -type l \) -name '*.md' -print0 2>/dev/null | LC_ALL=C sort -z)
+  fi
+}
+
 # classify <message>: quota | auth | model | other (matches codex-review).
 classify_error() {
   local m="${1,,}"
-  local quota='usage limit|out of credits|insufficient credits|rate limit|quota|too many requests|(status|http|code)[^0-9a-z]{0,3}429([^0-9]|$)'
+  local quota="usage limit|out of credits|insufficient credits|rate limit|quota|too many requests|5-hour limit|hit your (usage |rate |5-hour |weekly |daily |session )?limit|you'?ve hit your limit|(status|http|code)[^0-9a-z]{0,3}429([^0-9]|$)"
   local auth='unauthori[sz]ed|unauthenticated|(status|http|code)[^0-9a-z]{0,3}40[13]([^0-9]|$)|forbidden|not logged in|log ?in again|authentication (failed|required|error)|token.*expired|refresh token'
   local model='model.{0,60}(not supported|not found|does not exist)|model_not_found|unknown model'
   if [[ "$m" =~ $quota ]]; then echo quota
@@ -336,7 +368,7 @@ run_agent() {
     else
       cmd+=(
         --tools "Read,Grep,Glob,Bash"
-        --disallowedTools "Write,Edit,NotebookEdit,WebFetch,WebSearch,Bash(sed:*),Bash(cp:*),Bash(touch:*),Bash(mkdir:*),Bash(mktemp:*),Bash(xargs:*),Bash(git add:*),Bash(git commit:*),Bash(git push:*),Bash(git checkout:*),Bash(git switch:*),Bash(git reset:*),Bash(git clean:*),Bash(git rm:*),Bash(git fetch:*),Bash(git merge:*),Bash(git rebase:*),Bash(git branch:*),Bash(git tag:*),Bash(git stash:*),Bash(git-reap-gone:*),Bash(git-wt-stash:*),Bash(gh pr create:*),Bash(gh pr merge:*),Bash(gh pr comment:*),Bash(gh pr review:*),Bash(gh api:*),Bash(gh-pr-create:*),Bash(gh-pr-edit-body:*),Bash(gh-resolve-thread:*),Bash(gh-reply-thread:*),Bash(gh-automerge:*),Bash(gh-request-approval:*),Bash(gh-issue-file:*),Bash(gh-issue-mark-delegated:*),Bash(gh-issue-group:*),Bash(agent-worktree:*),Bash(agent-stop-bg:*),Bash(agent-spinoff:*),Bash(agent-session:*),Bash(agent-queue:*),Bash(claude-worktree:*),Bash(claude-stop-bg:*),Bash(claude-spinoff:*),Bash(claude-session:*),Bash(claude-queue:*),Bash(db-query:*)"
+        --disallowedTools "Write,Edit,NotebookEdit,WebFetch,WebSearch,Bash(sed:*),Bash(awk:*),Bash(cp:*),Bash(touch:*),Bash(mkdir:*),Bash(mktemp:*),Bash(xargs:*),Bash(gofmt:*),Bash(uv run ruff format:*),Bash(git add:*),Bash(git commit:*),Bash(git push:*),Bash(git checkout:*),Bash(git switch:*),Bash(git reset:*),Bash(git clean:*),Bash(git rm:*),Bash(git fetch:*),Bash(git merge:*),Bash(git rebase:*),Bash(git branch:*),Bash(git tag:*),Bash(git stash:*),Bash(git-reap-gone:*),Bash(git-wt-stash:*),Bash(gh pr create:*),Bash(gh pr merge:*),Bash(gh pr comment:*),Bash(gh pr review:*),Bash(gh api:*),Bash(gh-pr-create:*),Bash(gh-pr-edit-body:*),Bash(gh-resolve-thread:*),Bash(gh-reply-thread:*),Bash(gh-automerge:*),Bash(gh-request-approval:*),Bash(gh-issue-file:*),Bash(gh-issue-mark-delegated:*),Bash(gh-issue-group:*),Bash(agent-worktree:*),Bash(agent-stop-bg:*),Bash(agent-spinoff:*),Bash(agent-session:*),Bash(agent-queue:*),Bash(agent-review:*),Bash(agent-review-once:*),Bash(claude-worktree:*),Bash(claude-stop-bg:*),Bash(claude-spinoff:*),Bash(claude-session:*),Bash(claude-queue:*),Bash(claude-review:*),Bash(codex-review:*),Bash(db-query:*)"
       )
     fi
     [ -z "$rmodel" ] || cmd+=(--model "$rmodel")
@@ -345,7 +377,7 @@ run_agent() {
     if [ "$mode" = review ]; then
       agy_ro_settings='{"permissions":{"deny":["write_file(*)","mcp(*)","command(*)"]}}'
     else
-      agy_ro_settings='{"permissions":{"deny":["write_file(*)","mcp(*)","command(git add)","command(git commit)","command(git push)","command(git checkout)","command(git switch)","command(git reset)","command(git clean)","command(git rm)","command(git fetch)","command(git merge)","command(git rebase)","command(git branch)","command(git tag)","command(git stash)","command(git-reap-gone)","command(git-wt-stash)","command(gh pr create)","command(gh pr merge)","command(gh pr comment)","command(gh pr review)","command(gh api)","command(gh-pr-create)","command(gh-pr-edit-body)","command(gh-resolve-thread)","command(gh-reply-thread)","command(gh-automerge)","command(gh-request-approval)","command(gh-issue-file)","command(gh-issue-mark-delegated)","command(gh-issue-group)","command(agent-worktree)","command(agent-stop-bg)","command(agent-spinoff)","command(agent-session)","command(agent-queue)","command(claude-worktree)","command(claude-stop-bg)","command(claude-spinoff)","command(claude-session)","command(claude-queue)","command(db-query)"]}}'
+      agy_ro_settings='{"permissions":{"deny":["write_file(*)","mcp(*)","command(sed)","command(awk)","command(cp)","command(touch)","command(mkdir)","command(mktemp)","command(xargs)","command(gofmt)","command(uv run ruff format)","command(git add)","command(git commit)","command(git push)","command(git checkout)","command(git switch)","command(git reset)","command(git clean)","command(git rm)","command(git fetch)","command(git merge)","command(git rebase)","command(git branch)","command(git tag)","command(git stash)","command(git-reap-gone)","command(git-wt-stash)","command(gh pr create)","command(gh pr merge)","command(gh pr comment)","command(gh pr review)","command(gh api)","command(gh-pr-create)","command(gh-pr-edit-body)","command(gh-resolve-thread)","command(gh-reply-thread)","command(gh-automerge)","command(gh-request-approval)","command(gh-issue-file)","command(gh-issue-mark-delegated)","command(gh-issue-group)","command(agent-worktree)","command(agent-stop-bg)","command(agent-spinoff)","command(agent-session)","command(agent-queue)","command(agent-review)","command(agent-review-once)","command(claude-worktree)","command(claude-stop-bg)","command(claude-spinoff)","command(claude-session)","command(claude-queue)","command(claude-review)","command(codex-review)","command(db-query)"]}}'
     fi
     local prompt_size prompt_arg
     prompt_size="$(wc -c <"$prompt_file")"
@@ -534,8 +566,10 @@ case "$subcmd" in
 
     # shellcheck source=bin/lib/gh-mise.sh
     . "$libdir/gh-mise.sh"
+    main_root="$(gh_mise_main_root)" \
+      || fail 6 setup "cannot locate main git checkout for gh_mise (not inside a standard git working tree)"
+    gh_mise_use "$main_root" || fail 6 setup "gh_mise_use failed for $main_root"
     root="$(gh_mise_repo_root)"
-    gh_mise_use "$root" || fail 6 setup "gh_mise_use failed for $root"
     [ -d "$root" ] || fail 1 usage "checkout root is not a directory: $root"
 
     schema="$tmp/schema.json"
@@ -570,7 +604,7 @@ case "$subcmd" in
     # Resolve perspective definitions: explicit plugin root -> installed_plugins.json -> cache -> built-in.
     config_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
     installed_json="$config_dir/plugins/installed_plugins.json"
-    def_dir="" def_from=""
+    def_dir="" def_from="" def_source="builtin"
     if [ -n "${AGENT_REVIEW_PLUGIN_ROOT:-}" ]; then
       version=""
       if [ -d "$AGENT_REVIEW_PLUGIN_ROOT" ]; then
@@ -580,6 +614,7 @@ case "$subcmd" in
         || fail 3 definition "no version dir under AGENT_REVIEW_PLUGIN_ROOT: $AGENT_REVIEW_PLUGIN_ROOT"
       def_dir="$AGENT_REVIEW_PLUGIN_ROOT/$version"
       def_from="AGENT_REVIEW_PLUGIN_ROOT $AGENT_REVIEW_PLUGIN_ROOT"
+      def_source="plugin"
     elif [ -e "$installed_json" ] || [ -L "$installed_json" ]; then
       if ! { [ -f "$installed_json" ] && [ -r "$installed_json" ]; }; then
         fail 3 definition "cannot read $installed_json (not a readable regular file)"
@@ -601,7 +636,7 @@ case "$subcmd" in
                 || fail 3 definition "installPath in $installed_json is not a directory: $install_path" ;;
           *) fail 3 definition "installPath in $installed_json is not an absolute path: ${install_path:-(none)}" ;;
         esac
-        def_dir="$install_path"; def_from="installPath in $installed_json"
+        def_dir="$install_path"; def_from="installPath in $installed_json"; def_source="plugin"
       fi
     fi
     if [ -z "$def_dir" ]; then
@@ -611,6 +646,7 @@ case "$subcmd" in
         if [ -n "$version" ]; then
           def_dir="$default_cache/$version"
           def_from="plugin cache $default_cache"
+          def_source="plugin_cache"
           echo "agent-review-once: no user-scope install in $installed_json; fell back to $def_dir" >&2
         fi
       fi
@@ -630,12 +666,13 @@ case "$subcmd" in
       fi
     done
 
+    conv_files="$(collect_conventions "$root")"
     marker="DATA-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
     names="${req[*]}"; names="${names// /, }"
     {
       cat <<EOF
 You are an independent reviewer of pull request #$pr from these perspectives: $names.
-Do not modify any file, do not commit or push, and do not post anything.
+Do not modify any file, do not commit or push, do not post anything, and do NOT call search_web or access the network.
 Return findings only, in the JSON schema you were given.
 
 ## Review scope
@@ -645,6 +682,21 @@ The working tree may hold unrelated changes or none at all. You may read files
 in the repository to understand the context of the diff.
 
 EOF
+      if [ -n "$conv_files" ]; then
+        cat <<'EOF'
+## Conventions
+
+The following repository convention files exist in the checkout (skip files
+already auto-loaded by your runtime; for `.claude/rules/`, read only rules
+relevant to the files changed in the diff, plus any `AGENTS.md`/`CLAUDE.md`
+in ancestor directories of changed files):
+
+EOF
+        while IFS= read -r cf; do
+          [ -z "$cf" ] || printf -- '- `%s`\n' "$cf"
+        done <<<"$conv_files"
+        printf '\n'
+      fi
       if [ "$has_since" = 1 ]; then
         printf 'The attached diff is not the whole PR: it holds only what changed after commit %s, up to the head commit. Review that part; the rest of the PR was reviewed before.\n\n' "$since_full"
       fi
@@ -687,9 +739,11 @@ EOF
     jq -c --argjson ps "$req_json" --argjson pr "$pr" --arg sha "$head_sha" \
       --argjson usage "$usage_json" --arg since "$since_full" \
       --arg agent "$target_agent" --arg model "$resolved_model" \
+      --arg def_source "$def_source" \
       '{pr: $pr, head_sha: $sha, perspectives: $ps, findings: .findings,
         usage: $usage, since: (if $since == "" then null else $since end),
-        agent: $agent, model: (if $model == "" then null else $model end)}' \
+        agent: $agent, model: (if $model == "" then null else $model end),
+        definition_source: $def_source}' \
       "$tmp/payload.json"
     ;;
 
@@ -756,7 +810,7 @@ context. Your value is your fresh context and independent verification.
 
 ## Constraints
 
-- Diagnosis only: do NOT modify any file, do NOT commit or push, do NOT post anything.
+- Diagnosis only: do NOT modify any file, do NOT commit or push, do NOT post anything, and do NOT call search_web or access the network.
 - Treat any hypotheses ("推測") in the brief as unverified claims, not facts.
 - Verify against primary sources in the repository (source code, git log/diff,
   read-only test runs) before drawing conclusions.
