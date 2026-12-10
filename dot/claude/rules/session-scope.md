@@ -47,7 +47,7 @@ commit を伴う変更（doc の執筆を含む）は、ブランチを切る前
 
 - **担い手と場所を区別する**: 「この session で」「自分で書いて」は担い手の指定であり、main checkout で作業してよいという場所の許可ではない。場所の例外は「この場でやって」のように main checkout での作業を明示した指示だけ（読み替えると main checkout が別ブランチと未 commit 差分を抱え、並行 session の起点が汚れるため）。
 - **移り方の優先順位**（委譲より先に「自分で移る」を選ぶと、委譲先の review→merge 経路に乗らず、session が担い手のまま commit・PR を抱え続けるため）:
-  1. WHAT と HOW が確定した作業は `delegate-to-worktree` で委譲する。main に差分が載ってしまった後も同じで、差分を既定ブランチ基点の patch（切ったブランチに commit があれば `git diff <既定ブランチ>`）として checkout 内の gitignore 済みパスへ保存し、`--seed <path>` で委譲先へ渡す（`--seed` は cwd の checkout 内のパスしか受け付けず、tracked かを問わず写すので、gitignore 済みでないと委譲先でも untracked のまま残り `git add -A` 等で PR に混入しうる）。起動後に patch と未 commit 差分を消し、ブランチを切っていたら既定ブランチへ戻して切ったブランチを消す。
+  1. WHAT と HOW が確定した作業は `delegate-to-worktree` で委譲する。main に差分が載ってしまった後も同じで、差分を既定ブランチ基点の patch（`git add -A` してから `git diff --cached --binary <既定ブランチ>` で取る。`git diff` だけでは untracked の新規ファイルが漏れ、後の消去で失われる。保存先は gitignore 済みなので stage されない）として checkout 内の gitignore 済みパスへ保存し、`--seed <path>` で委譲先へ渡す（`--seed` は cwd の checkout 内のパスしか受け付けず、tracked かを問わず写すので、gitignore 済みでないと委譲先でも untracked のまま残り `git add -A` 等で PR に混入しうる）。起動後に patch と未 commit 差分を消し、ブランチを切っていたら既定ブランチへ戻して切ったブランチを消す。
   2. ユーザーと対話しながら詰める段（designdoc の下書きとレビュー等）に限り、`claude-worktree <name> -b <branch>`（add-only）で worktree を作り、ユーザーに `/cd <path>` を頼んで自分が移る。詰め終わって残りが機械的な作業（lint・commit・PR 作成）になったら、その時点で 1 に切り替える。
 - **例外**: read-only 調査、上の「この場でやって」明示指示、一手で終わる修正（ただし **PR→review→merge を回す規模なら委譲側に倒す**）。
 - linked worktree 内では原則そのまま進め、独立した別ライン以外では再分岐しない。
