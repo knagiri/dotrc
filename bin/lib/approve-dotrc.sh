@@ -21,8 +21,9 @@
 #     of some dot/<dir>/ by name, so when a changed path is under dot/, the
 #     entry names of dot/ and of each dot/<dir>/ holding a changed path must be
 #     the same at the base and at <sha>
-# Each changed path is matched on both sides of a rename. Symlinks are not
-# judged here (grant-gate.sh's gg_scan sees them).
+# Each changed path is matched on both sides of a rename. That a changed path
+# is itself a symlink is not judged here (grant-gate.sh's gg_scan sees it); the
+# file a tracked symlink bin/<cmd> resolves to is a target, as listed above.
 #
 # Input, set by the caller before the call:
 #   aap_root     a checkout whose HEAD, index and working tree are the base
@@ -35,13 +36,18 @@
 #   aap_die      a function: aap_die <message> prints it and exits non-0
 #   gh_mise      a function that runs gh (the head's dot/ entries are read with
 #                `gh_mise api repos/<nwo>/contents/<dir>?ref=<sha>`)
+#   grant-gate.sh  sourced (gg_is_settings tells which files under dot/ are
+#                settings files)
+#   pipefail       enabled (a failing git ls-tree in aap_names_at_base is seen
+#                through its pipe)
 # Requires git, jq, realpath and readlink.
 #
 # Output: aap_check_dotrc fills aap_reasons (one line per reason; empty means
 # none of the targets is touched) and, index for index, aap_reason_paths (the
 # changed path the reason is about, or `<dir>/` for a link-map reason). It
-# returns 0 whatever it finds; what it cannot read or list stops it through
-# aap_die.
+# returns 0 whatever it finds. A dot/<dir> it cannot list at the base becomes a
+# reason (attributed to `<dir>/`); any other failure to read or list stops it
+# through aap_die.
 
 aap_reasons=()
 aap_reason_paths=()

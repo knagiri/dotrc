@@ -374,9 +374,9 @@ expect_broken() {  # expect_broken <name> <old literal> <new literal> <check>
   rm -f "$m"
 }
 # expect_broken_lib: the same for bin/lib/approve-dotrc.sh. The mutant replaces
-# the fixture's copy (a working-tree file: the index and HEAD the script reads
-# stay as they are) and is run through the unchanged script; the copy is put
-# back from the source afterwards.
+# only the fixture's working-tree copy of the lib, which nothing the script
+# judges reads, and is run through the unchanged script; the copy is put back
+# from the source afterwards.
 expect_broken_lib() {  # expect_broken_lib <name> <old literal> <new literal> <check>
   local lib="$repo/bin/lib/approve-dotrc.sh" lib_src="$src_root/bin/lib/approve-dotrc.sh" src rest
   src="$(cat "$lib_src")"
