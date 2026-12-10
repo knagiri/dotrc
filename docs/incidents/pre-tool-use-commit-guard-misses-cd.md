@@ -63,4 +63,4 @@ global な `core.hooksPath` に置く案は採らなかった。global に設定
 
 - `githooks/pre-commit` と `test/pre-commit-hook.test.sh`
 - `dot/claude/skills/repo-baseline/SKILL.md`（baseline の表、手順「6. pre-commit hook」）
-- `bin/claude-hook-git-guard`（commit の判定を削除し、stash の判定だけを残した）
+- `bin/claude-hook-git-guard`（現 `bin/claude-hook-main-branch-guard`。commit の判定を削除し、stash の判定だけを残した）

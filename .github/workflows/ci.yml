@@ -53,7 +53,7 @@ jobs:
             bin/agent-stop-bg \
             bin/agent-worktree \
             bin/claude-digest \
-            bin/claude-hook-git-guard \
+            bin/claude-hook-main-branch-guard \
             bin/claude-schedule \
             bin/claude-session \
             bin/codex-review \
@@ -96,7 +96,7 @@ jobs:
             test/agy-rules-sync.test.sh \
             test/approve-agent-pr.test.sh \
             test/claude-digest.test.sh \
-            test/claude-hook-git-guard.test.sh \
+            test/claude-hook-main-branch-guard.test.sh \
             test/claude-queue-db.test.sh \
             test/claude-review.test.sh \
             test/claude-schedule.test.sh \

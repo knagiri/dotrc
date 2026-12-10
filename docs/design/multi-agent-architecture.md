@@ -138,7 +138,7 @@ flowchart TB
 ### Git 安全ガードの両対応
 
 - `githooks/pre-commit`（main working tree の統合先 branch への直接 commit 拒否）: 現行は `CLAUDECODE` 環境変数のみを判定しているため、`agy` が設定する `ANTIGRAVITY_AGENT`（非空）も対象に加える。
-- worktree 共有 `git stash` の保護: `bin/git-wt-stash` による worktree 単位の分離（生の `git stash` を deny、`git-wt-stash` を allow）へ移行する方針のため、`PreToolUse` の git-guard スクリプトは持たない。`dot/agy-cli/settings.json` 側にも同じく `command(git stash)` の deny と `command(git-wt-stash)` の allow を置く。
+- worktree 共有 `git stash` の保護: `bin/git-wt-stash` による worktree 単位の分離（生の `git stash` を deny、`git-wt-stash` を allow）へ移行する方針のため、stash を判定する `PreToolUse` スクリプトは持たない。`dot/agy-cli/settings.json` 側にも同じく `command(git stash)` の deny と `command(git-wt-stash)` の allow を置く。
 
 ### Agent 固有の差異への対処
 

@@ -185,7 +185,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "claude-hook-git-guard",
+            "command": "claude-hook-main-branch-guard",
             "timeout": 10
           }
         ]
