@@ -31,12 +31,23 @@
 | 役割 | 設定キー | 既定の目安 | 狙い |
 |---|---|---|---|
 | 共通フォールバック | `AGENT_DEFAULT` | `claude` | 呼び出し元を判別できない非対話経路の既定値 |
-| 対話・設計・統括 | （起動コマンドで選択） | `claude` / `agy` を選択 | 大規模調査・並列進行は `agy`、厳密制約の伴走は `claude` |
-| 委譲実装（`agent-worktree`） | `AGENT_ROLE_DELEGATE` | `inherit` または `agy` | 最大の token 消費源。`--agent` 指定で案件難度ごとに上書き可 |
-| PR レビュー（`pr-review-loop`） | `AGENT_ROLE_REVIEW` | `opposite` | 実装側と逆の agent によるクロスレビューで token 分散と盲点検出を両立 |
-| セカンドオピニオン（`second-opinion`） | `AGENT_ROLE_SECOND_OPINION` | `opposite` | 行き詰まり診断を異種モデルへ外部化 |
+| 対話・設計・統括 | （起動コマンドで選択） | `claude` を基本窓口 | 対面 UI/UX は `claude` が優位。設計の壁打ち・レビューには Gemini 上位モデルや `fable` を併用 |
+| 委譲実装（`agent-worktree`） | `AGENT_ROLE_DELEGATE` | コード既定 `inherit`（推奨設定 `agy`） | 最大の token 消費源で実装品質の差は小さいため、`agy` へ逃がして Claude 枠を温存。`--agent` 指定で案件難度ごとに上書き可 |
+| PR レビュー（`pr-review-loop`） | `AGENT_ROLE_REVIEW` | `opposite` | `agy` の委譲実装に対して指摘の細かい `claude` 側へ戻すことで、token 分散とレビュー精度を両立 |
+| セカンドオピニオン（`second-opinion`） | `AGENT_ROLE_SECOND_OPINION` | `opposite` | `claude` 対話での設計レビュー・行き詰まり診断を `agy`（Gemini 上位モデル）へ外部化 |
 | 観測 issue 巡回（`issue-crawl`） | `AGENT_ROLE_CRAWL` | `agy` | 日次クラスタリングの固定消費を Gemini 側へ逃がす |
 | 切り出し（`agent-spinoff`） | `AGENT_ROLE_SPINOFF` | `inherit` | 呼び出し元と同じ UI を維持しつつ `--agent` で切替可 |
+
+Claude Code を対面窓口としつつ枠消費を抑える基本形（`~/.config/dotrc/config` の例）:
+
+```sh
+AGENT_ROLE_DELEGATE=agy
+AGENT_ROLE_REVIEW=opposite
+AGENT_ROLE_SECOND_OPINION=opposite
+AGENT_ROLE_CRAWL=agy
+```
+
+この配置では、対話と細かい PR レビューを Claude Code 側に残しつつ、消費量の大きい委譲実装・設計の異種レビュー／セカンドオピニオン・日次 issue 巡回を `agy`（Gemini）側へ逃がせる。Claude 側の枠が逼迫した進行中セッションは `agent-session handoff` で `agy` へ引き継ぐ。
 
 解決順はどのコマンドでも揃える。
 
