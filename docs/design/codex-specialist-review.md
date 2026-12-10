@@ -137,11 +137,11 @@ diff と変更ファイル一覧を書く）が toolkit 側へ渡す範囲が同
   orchestrator に分岐を増やさないため。版は出力の `variant` に載り、失敗した実行でも stderr の
   `codex-review: variant: <版>` 行に残る（失敗は stdout に何も出さないので、ここに残さないと
   枠切れのような失敗を版ごとに数えられない）
-- **独立性の不変条件は codex にも掛かる。** author の意図・HOW・担当領域は渡さない。禁止事項だけは
-  制約として原文で渡す（ファイル引数）。その中身は codex へ送られるので、allow 済みのコマンドが任意の
-  ローカルファイルを外部へ送る経路にならないよう、受け付けるのは一時ディレクトリ（`/tmp` と
-  `$HOME/.claude/jobs`）の下のファイルに限る。`TMPDIR` 等の env から基準を取らないのは、呼び出し側が
-  `~/.config` のような場所へ向けられるため
+- **独立性の不変条件は codex にも掛かる。** author の意図・HOW・担当領域は渡さず、例外は無い。
+  codex へ送る入力は PR の title・base・head・diff（`--since` 時は増分）と、
+  観点の定義・規約ファイルに限る。`--increment` の出力先 `<dir>` は書き出し先であり、受け付けるのは
+  一時ディレクトリ（`/tmp` と `$HOME/.claude/jobs`）の下に限る。`TMPDIR` 等の env から基準を取らないのは、
+  呼び出し側が `~/.config` のような場所へ向けられるため
 
 既知の限界: 読める範囲は絞ったが、checkout と規約は読める。PR の title や diff に仕込まれた指示で
 codex がそれらの中身を findings に書く経路は残り、findings はレビュー役を経て PR 上の記録へ写りうる。
@@ -151,15 +151,14 @@ codex の release dir は `~/.codex` 配下にありうるので、その dir �
 `auth.json` 等は読めない。codex 自身は sandbox の外で自分の認証情報を読むので、この絞り込みの対象ではない。
 `command -v codex` が codex 本体でなく wrapper script に解決され、実体の binary が readable root の外に
 ある環境では、sandbox が codex を起動できず preflight で止まる（黙って広げはしない）。
-禁止事項ファイルの置き場所の制限は硬い境界ではない。呼び出し側が秘密を一時ディレクトリへ
-写してから渡せば通るので、任意のパスをそのまま送れないようにする摩擦に留まる。`~/.claude/jobs` は
+`--increment` の出力先の制限は、任意のパスへ書かせない摩擦であって、硬い境界ではない。`~/.claude/jobs` は
 `CLAUDE_CONFIG_DIR` 未設定時の job の既定の置き場で、設定されていれば `/tmp` を使う。
 
 もう 1 つ、観点の定義を読む plugin ディレクトリは env の 2 入力で変えられる。`CODEX_REVIEW_PLUGIN_ROOT`
 を設定すると（`installed_plugins.json` が無いときに限る）`<dir>/<version>/agents/<観点>.md` が読まれる。`CLAUDE_CONFIG_DIR` を設定すると
 `<config>/plugins/installed_plugins.json` の user scope の `installPath`（任意の絶対パスを取れる）か、そのファイルが無ければ既定の cache が
 使われ、`<installPath>/agents/<観点>.md` が codex へ送られうる。環境を制御できる呼び出し側には、どちらの
-入力でも任意のファイルを送る経路が残る。禁止事項の基準を固定しても、これらの入力は塞がっていない。
+入力でも任意のファイルを送る経路が残る。一時ディレクトリの基準を固定しても、これらの入力は塞がっていない。
 同じ 2 入力は sandbox で読める dir（plugin dir と `<config>` の規約）も選べる。
 
 また、head と base が取得の前後で一致しても、diff がその版のものとは限らない。head が A→B→A と動く
@@ -177,18 +176,18 @@ install された環境では user scope が 0 件として止まる（exit 3）
 `installed_plugins.json` のエントリ自体が無い場合だけで、どの版へ落ちたかを stderr に出す（cache には旧版が
 残りうるので、toolkit 側と揃う保証は無い。`CODEX_REVIEW_PLUGIN_ROOT` の設定時も、このファイルが無い
 ときに限り同じ）。`codex-review-tally` は、集計対象になった出力については stderr を読まないので、
-成功した実行でこの fallback が起きたかは `compare.jsonl` から判別できない。既知の限界とする。禁止事項の
-基準は `$HOME/.claude/jobs` で、`CLAUDE_CONFIG_DIR`・`TMPDIR`・`CLAUDE_JOB_DIR` には追従しない
+成功した実行でこの fallback が起きたかは `compare.jsonl` から判別できない。既知の限界とする。一時ディレクトリの
+基準の 1 つは `$HOME/.claude/jobs` で、`CLAUDE_CONFIG_DIR`・`TMPDIR`・`CLAUDE_JOB_DIR` には追従しない
 （`$HOME` からは導かれる）。
 
 出力 dir（`<CODEX_DIR>`）の作成も `codex-review --new-dir` が持つ。手順に `printenv` / `mkdir` /
 `mktemp` / `rm` を置くと、allowlist に無いコマンドや変数展開を含むコマンドで人間不在の session が
 承認待ちで止まるため、allow 済みのラッパーへ寄せた。作成先は `<CLAUDE_JOB_DIR>/tmp` の下で、条件は
-「`<CLAUDE_JOB_DIR>/tmp` が作れて禁止事項の基準の下に解決され、その下に dir を作れること」である。
+「`<CLAUDE_JOB_DIR>/tmp` が作れて一時ディレクトリの基準の下に解決され、その下に dir を作れること」である。
 満たせば job の削除で消える（ただし `tmp/` の実体が基準の下でも job dir の外なら消えない）。
 `CLAUDE_JOB_DIR` が設定されているのに満たせないときは、理由（mkdir / mktemp 自身のメッセージを含む）を
 stderr に出して `/tmp` に作る。未設定なら黙って `/tmp` に作る。`/tmp` に作った dir は誰も消さない
-（残る）。どちらでも禁止事項ファイルをその dir に置けば基準を満たす。
+（残る）。どちらでも、その dir は `--increment` の出力先として基準を満たす。
 
 ## 比較の数え方
 

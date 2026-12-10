@@ -6,8 +6,7 @@ set -euo pipefail
 #
 # Usage:
 #   agent-review-once review [--agent claude|agy] [--model <tier|name>]
-#     [--since <sha>] [--prohibitions <file>]
-#     [--perspectives <p1>[,<p2>...]] <PR#>
+#     [--since <sha>] [--perspectives <p1>[,<p2>...]] <PR#>
 #   agent-review-once second-opinion [--agent claude|agy] [--model <tier|name>]
 #     <brief-file>
 #   agent-review-once --new-dir
@@ -16,7 +15,7 @@ set -euo pipefail
 #
 # Safety boundaries (modeled on bin/codex-review):
 # - Allowlist surface: callers only pass a numeric PR number or a file under
-#   /tmp or $HOME/.claude/jobs (--prohibitions, <brief-file>, --increment <dir>).
+#   /tmp or $HOME/.claude/jobs (<brief-file>, --increment <dir>).
 #   Caller files are opened once on fd 3 and checked via /proc/self/fd/3 before
 #   copying, preventing TOCTOU symlink swaps.
 # - PR body is never fetched or passed; untrusted PR data (title + diff) and
@@ -83,7 +82,7 @@ fail() {
 
 usage() {
   cat >&2 <<EOF
-usage: agent-review-once review [--agent claude|agy] [--model <tier|name>] [--since <sha>] [--prohibitions <file>] [--perspectives <p1>[,<p2>...]] <PR#>
+usage: agent-review-once review [--agent claude|agy] [--model <tier|name>] [--since <sha>] [--perspectives <p1>[,<p2>...]] <PR#>
        agent-review-once second-opinion [--agent claude|agy] [--model <tier|name>] <brief-file>
        agent-review-once --new-dir
        agent-review-once --resolve-role <REVIEW|SECOND_OPINION>
@@ -461,7 +460,6 @@ case "$subcmd" in
     explicit_agent="" has_agent=0
     model="" has_model=0
     since="" has_since=0
-    prohib="" has_prohib=0
     plist="" has_plist=0
     posargs=()
     while [ $# -gt 0 ]; do
@@ -481,10 +479,6 @@ case "$subcmd" in
           [ "$has_since" = 0 ] || fail 1 usage "--since given twice"
           [ $# -ge 2 ] || fail 1 usage "--since needs a commit"
           since="$2"; has_since=1; shift 2 ;;
-        --prohibitions)
-          [ "$has_prohib" = 0 ] || fail 1 usage "--prohibitions given twice"
-          [ $# -ge 2 ] || fail 1 usage "--prohibitions needs a file"
-          prohib="$2"; has_prohib=1; shift 2 ;;
         --perspectives)
           [ "$has_plist" = 0 ] || fail 1 usage "--perspectives given twice"
           [ $# -ge 2 ] || fail 1 usage "--perspectives needs a value"
@@ -519,17 +513,6 @@ case "$subcmd" in
 
     tmp="$(mktemp -d -p /tmp agent-review-once-tmp.XXXXXX)" || fail 6 setup "cannot create a scratch dir"
     trap 'rm -rf "$tmp"' EXIT
-
-    if [ "$has_prohib" = 1 ]; then
-      case "$prohib" in -*) fail 1 usage "flags are not accepted as prohibitions file (got: $prohib)" ;; esac
-      [ -f "$prohib" ] && [ -r "$prohib" ] \
-        || fail 1 usage "cannot read prohibitions file: $prohib"
-      exec 3<"$prohib" || fail 1 usage "cannot read prohibitions file: $prohib"
-      under_temp_root /proc/self/fd/3 \
-        || { exec 3<&-; fail 1 usage "prohibitions file must be under /tmp or ~/.claude/jobs (got: $prohib)"; }
-      cat <&3 >"$tmp/prohib" || { exec 3<&-; fail 6 setup "cannot read prohibitions file: $prohib"; }
-      exec 3<&-
-    fi
 
     command -v jq >/dev/null 2>&1 || fail 6 setup "jq is not installed"
     jq -n -L "$libdir" 'include "codex-review-findings"; empty' \
@@ -674,11 +657,6 @@ better; do not copy those ratings into severity_label -- write a priority
 instead, with 1 as the highest.
 
 EOF
-      if [ "$has_prohib" = 1 ]; then
-        printf '## Prohibitions\n\nThese are constraints you must keep, not information. Do not perform any operation listed here, not even to verify something.\n\n'
-        cat "$tmp/prohib"
-        printf '\n'
-      fi
       printf '## Perspectives\n\n'
       printf 'Review the PR from every perspective defined below, each as thoroughly as if it were the only one: do not let one perspective crowd out another. Set `perspective` in each finding to the name of the perspective it was found under. Report a problem once, under the perspective that fits it best. Where a definition says to look at unstaged changes or `git diff`, review the attached PR diff instead.\n\n'
       for p in "${req[@]}"; do
