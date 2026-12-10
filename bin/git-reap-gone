@@ -58,9 +58,9 @@ set -euo pipefail
 # worktree, whose ref must not move under it). Reaping never depends on it.
 #
 # Best-effort: exits 0 even when branches are skipped (1 only when the lock
-# above could not be taken). It sweeps every [gone]
-# branch by default, so it can run unattended (cron/loop, or a delegating agent
-# after its delegate finished).
+# above could not be taken). It sweeps every [gone] branch by default, so it
+# can run unattended (cron/loop, or a delegating agent after its delegate
+# finished).
 #
 # Known limits (deliberately not handled):
 #   * only "origin" is understood as the remote name. Repos whose default remote
