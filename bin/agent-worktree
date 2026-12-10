@@ -102,7 +102,7 @@ set -euo pipefail
 #                  beats a classifier's in that setting.
 #   --model <tier|name>
 #                  pass --model <resolved> to the launched agent. Tier names
-#                  (`heavy` | `standard` | `light`) resolve per target agent via
+#                  (`ultra` | `heavy` | `standard` | `light`) resolve per target agent via
 #                  `agent_resolve_model`; any other non-empty name is passed
 #                  through verbatim. Omitted means the agent keeps its inherited
 #                  default model; an empty value is rejected rather than silently

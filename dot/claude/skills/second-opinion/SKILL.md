@@ -8,10 +8,10 @@ allowed-tools: Bash(agent-review-once *), Read, Grep, Glob, Task, Write(~/.claud
 
 長時間の調査・修正でコンテキストが肥大化すると、誤った前提や hallucination が判断を
 汚染し、「修正した→動作確認で解決しない」の空回りが増える。この skill は診断だけを
-fresh context の別モデル（上位 tier `heavy`）へ外部化する。価値はモデルの賢さ以上に
+fresh context の別モデル（最上位 tier `ultra`）へ外部化する。価値はモデルの賢さ以上に
 **fresh context と異種モデル視点**にある — 親のコンテキスト汚染と単一モデルの盲点から
 独立した判断が得られる。既定は `agent-review-once second-opinion` でクロスレビューを実行し、
-失敗時のみ同一 agent の上位 tier fresh subagent へフォールバックする。
+失敗時のみ同一 agent の上位 tier（`heavy`）fresh subagent へフォールバックする。
 
 ## 不変条件（厳守）
 
@@ -50,16 +50,16 @@ fresh context の別モデル（上位 tier `heavy`）へ外部化する。価�
 
 1. **既定経路（`agent-review-once` クロスレビュー）**:
    - `agent-review-once --new-dir` で一時ディレクトリを作り、手順 1 のブリーフを `<dir>/brief.md` へ書き出す。
-   - 実行する（`AGENT_ROLE_SECOND_OPINION` 既定 `opposite` により、呼び出し元と逆の agent の上位 tier が read-only で診断し、構造化 JSON `root_cause` / `next_steps` / `session_health` を返す）:
+   - 実行する（`AGENT_ROLE_SECOND_OPINION` 既定 `opposite` により、呼び出し元と逆の agent の最上位 tier `ultra` が read-only で診断し、構造化 JSON `root_cause` / `next_steps` / `session_health` を返す）:
      ```
-     agent-review-once second-opinion --model heavy <dir>/brief.md
+     agent-review-once second-opinion --model ultra <dir>/brief.md
      ```
    - exit 0 なら、返却 JSON の全文を手順 3 へ渡す。
 
 2. **フォールバック（`agent-review-once` 失敗時のみ・同一 agent subagent）**:
    `agent-review-once` が非 0 で失敗したら、失敗理由（stderr の `agent-review-once: failure: ...` 行）を記録したうえで、
    同一 agent の上位 tier fresh subagent（`heavy`: Claude=`Task(subagent_type: "general-purpose", model: "opus")` /
-   agy=`invoke_subagent(TypeName: "research", Model: "pro")`）へ以下のテンプレートにブリーフを埋め込んで渡す。
+   agy=`invoke_subagent(TypeName: "research", Model: "pro")`）へ以下のテンプレートにブリーフを埋め込んで渡す（同一 agent subagent は `agy` の `Model` enum が `pro` 上限のため `heavy` を維持する）。
 
 ```
 あなたは行き詰まった調査・修正タスクの診断医である。依頼元 agent は長いセッションで
