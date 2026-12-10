@@ -4,12 +4,17 @@
 # script against it. No test framework; run with bash.
 #
 # Integration is judged against origin/HEAD, falling back to origin/main and then
-# the local main, so the reap must not depend on HEAD or on a stale local base: A (stale local base), B (HEAD off the base), C
-# (diverged local base, no fast-forward possible) and G (run from a linked
-# worktree) all reap. I covers branches still in use by another worktree
-# (checkout, rebase, bisect, rebase --update-refs), J-L use a git shim to fail
-# the worktree listing and to race the deletion, M covers slashed branch names,
-# N the local-main fallback base, O a same-named local ref shadowing the base.
+# the local main, so the reap must not depend on HEAD or on a stale local base:
+# A (stale local base), B (HEAD off the base), C (diverged local base, no
+# fast-forward possible) and G (run from a linked worktree) all reap. D-F and H
+# cover unintegrated commits, a dirty worktree, the protected base branch and a
+# hand-removed worktree directory. I covers branches still in use by another
+# worktree (checkout, rebase, bisect, rebase --update-refs), J-L2 use a git shim
+# to fail the worktree listing and to race the deletion, P-Q3 an admin dir or
+# state file that cannot be mapped or read (fail-closed), R the main working
+# tree rebasing/bisecting, S the origin/main fallback base, T stderr surviving
+# the scan, M slashed branch names, N the local-main fallback base, U no base
+# at all, O a same-named local ref shadowing the base.
 #
 # $GIT_REAP_GONE_BIN overrides the script under test, which is how the
 # discrimination check is run (point it at an older or mutated script).
@@ -56,9 +61,10 @@ new_case() {
   printf '%s %s' "$bare" "$work"
 }
 
-# merged_gone <work> -- create "feat" on top of the default branch, push it,
-# then advance the remote's default branch to feat's commit (the merge) and
-# delete the remote branch. The LOCAL default branch is deliberately left
+# merged_gone <work> [<default-branch>] [<branch>] -- create <branch> (default
+# "feat") on top of <default-branch> (default "main"), push it, then advance
+# the remote's default branch to its commit (the merge) and delete the remote
+# branch. The LOCAL default branch is deliberately left
 # stale: reaping must not depend on HEAD or on the local base being current.
 merged_gone() {
   local work="$1" defb="${2:-main}" br="${3:-feat}"
@@ -118,7 +124,8 @@ else
   bad "A: rc=$rc branch_left=$branch_left worktree=$([ -d "$tmp/caseA/wt" ] && echo kept || echo gone)"
   sed 's/^/  out| /' <<<"$out"
 fi
-# ...and the fast-forward is what made it possible: local main moved to origin/main.
+# ...and, HEAD being main, the best-effort fast-forward moved it to origin/main
+# (the reap itself does not depend on this; see B and C).
 if [ "$(git -C "$work" rev-parse main)" = "$(git -C "$work" rev-parse origin/main)" ] \
    && [ "$(git -C "$work" rev-parse main)" != "$stale_main" ]; then
   ok "A: local main was fast-forwarded to origin/main"
@@ -399,13 +406,14 @@ for g in "$(git -C "$work" rev-parse --path-format=absolute --git-common-dir)"/w
 done
 if [ "$rel_ok" = 0 ]; then
   echo "skip: I5r: this git does not write relative worktree gitdir paths (setup not met)"
-fi
-out="$(cd "$work" && "$src" --no-fetch 2>&1)"; rc=$?
-branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
-if [ "$rc" -eq 0 ] && [ "$branch_left" = no ]; then
-  ok "I5r: a relative-path worktree does not block reaping a merged branch"
 else
-  bad "I5r: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
+  out="$(cd "$work" && "$src" --no-fetch 2>&1)"; rc=$?
+  branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
+  if [ "$rc" -eq 0 ] && [ "$branch_left" = no ]; then
+    ok "I5r: a relative-path worktree does not block reaping a merged branch"
+  else
+    bad "I5r: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
+  fi
 fi
 read -r bare work < <(new_case caseI5s)
 merged_gone "$work"
@@ -413,18 +421,19 @@ git -C "$work" fetch -q --prune
 git -C "$work" -c worktree.useRelativePaths=true worktree add -q "$tmp/caseI5s/rb" feat
 case "$(cat "$(git -C "$work" rev-parse --path-format=absolute --git-common-dir)"/worktrees/rb/gitdir)" in
   /*) echo "skip: I5s: this git does not write relative worktree gitdir paths (setup not met)" ;;
+  *)
+    (cd "$tmp/caseI5s/rb" && GIT_SEQUENCE_EDITOR='sed -i 1s/^pick/edit/' \
+      git rebase -q -i HEAD~1 >/dev/null 2>&1)
+    mv "$tmp/caseI5s/rb" "$tmp/caseI5s/rb-moved"
+    out="$(cd "$work" && "$src" --no-fetch 2>&1)"; rc=$?
+    branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
+    if [ "$rc" -eq 0 ] && [ "$branch_left" = yes ] \
+       && grep -q "in use by worktree $tmp/caseI5s/rb" <<<"$out"; then
+      ok "I5s: a moved relative-path rebasing worktree still protects the branch"
+    else
+      bad "I5s: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
+    fi ;;
 esac
-(cd "$tmp/caseI5s/rb" && GIT_SEQUENCE_EDITOR='sed -i 1s/^pick/edit/' \
-  git rebase -q -i HEAD~1 >/dev/null 2>&1)
-mv "$tmp/caseI5s/rb" "$tmp/caseI5s/rb-moved"
-out="$(cd "$work" && "$src" --no-fetch 2>&1)"; rc=$?
-branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
-if [ "$rc" -eq 0 ] && [ "$branch_left" = yes ] \
-   && grep -q "in use by worktree $tmp/caseI5s/rb" <<<"$out"; then
-  ok "I5s: a moved relative-path rebasing worktree still protects the branch"
-else
-  bad "I5s: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
-fi
 
 # I6: `rebase --update-refs` lists branches it will move; one of them (feat) is
 # in use although no worktree has it checked out or as head-name.
@@ -573,6 +582,33 @@ else
   fi
 fi
 
+# --- Q3: unreadable rebase-merge/update-refs -> branch kept (fail-closed) -----
+# feat is only listed in update-refs (the rebasing worktree is on topic), so an
+# unreadable file that read as empty would leave feat looking unused.
+if [ "$(id -u)" = 0 ]; then
+  echo "skip: Q3: running as root, chmod 000 does not block reads"
+else
+  read -r bare work < <(new_case caseQ3)
+  merged_gone "$work"
+  git -C "$work" fetch -q --prune
+  git -C "$work" worktree add -q -b topic "$tmp/caseQ3/rb" feat
+  commit_in "$tmp/caseQ3/rb" topic.txt topic
+  (cd "$tmp/caseQ3/rb" && GIT_SEQUENCE_EDITOR='sed -i 1s/^pick/edit/' \
+    git rebase -q -i --update-refs HEAD~2 >/dev/null 2>&1)
+  ur="$(git -C "$tmp/caseQ3/rb" rev-parse --path-format=absolute --git-path rebase-merge/update-refs)"
+  if ! grep -q '^refs/heads/feat$' "$ur" 2>/dev/null; then bad "Q3: setup: update-refs does not list feat"; fi
+  chmod 000 "$ur"
+  if cat "$ur" >/dev/null 2>&1; then bad "Q3: setup: update-refs still readable"; fi
+  out="$(cd "$work" && "$src" --no-fetch feat 2>&1)"; rc=$?
+  chmod 600 "$ur"
+  branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
+  if [ "$rc" -eq 0 ] && [ "$branch_left" = yes ] && grep -q 'cannot read .*update-refs' <<<"$out"; then
+    ok "Q3: an unreadable rebase-merge/update-refs keeps the branch"
+  else
+    bad "Q3: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
+  fi
+fi
+
 # --- R: the main working tree rebases / bisects the branch -------------------
 # Run from a linked worktree; the main worktree's state lives in the common dir.
 read -r bare work < <(new_case caseR1)
@@ -690,8 +726,10 @@ git -C "$work" symbolic-ref --delete refs/remotes/origin/HEAD
 git -C "$work" update-ref -d refs/remotes/origin/main
 out="$(cd "$work" && "$src" --no-fetch 2>&1)"; rc=$?
 branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
-if [ "$rc" -eq 0 ] && [ "$branch_left" = no ] && grep -q 'reaped (1)' <<<"$out"; then
-  ok "N: with no origin base, a branch merged into local main is reaped"
+if [ "$rc" -eq 0 ] && [ "$branch_left" = no ] && grep -q 'reaped (1)' <<<"$out" \
+   && grep -q 'using the LOCAL main as the base' <<<"$out" \
+   && grep -q '^git-reap-gone: base: main$' <<<"$out"; then
+  ok "N: with no origin base, a branch merged into local main is reaped (warned, base: main)"
 else
   bad "N1: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
 fi
@@ -708,10 +746,32 @@ git -C "$work" update-ref -d refs/remotes/origin/main
 out="$(cd "$work" && "$src" --no-fetch 2>&1)"; rc=$?
 branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
 if [ "$rc" -eq 0 ] && [ "$branch_left" = yes ] \
-   && grep -q 'unintegrated commit(s) ahead of main' <<<"$out"; then
-  ok "N: with no origin base, an unmerged branch is skipped against local main"
+   && grep -q 'unintegrated commit(s) ahead of main' <<<"$out" \
+   && grep -q 'using the LOCAL main as the base' <<<"$out" \
+   && grep -q '^git-reap-gone: base: main$' <<<"$out"; then
+  ok "N: with no origin base, an unmerged branch is skipped against local main (warned, base: main)"
 else
   bad "N2: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
+fi
+
+# --- U: no base resolves at all -> every [gone] branch skipped ---------------
+# HEAD (other) contains feat, so a sweep that went on without a base (e.g. an
+# empty base turning `<base>..<sha>` into `..<sha>`, i.e. HEAD..<sha>) would
+# pass the gate and delete feat.
+read -r bare work < <(new_case caseU)
+merged_gone "$work"
+git -C "$work" fetch -q --prune
+git -C "$work" checkout -q -b other origin/main
+git -C "$work" symbolic-ref --delete refs/remotes/origin/HEAD
+git -C "$work" update-ref -d refs/remotes/origin/main
+git -C "$work" branch -q -D main
+out="$(cd "$work" && "$src" --no-fetch 2>&1)"; rc=$?
+branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
+if [ "$rc" -eq 0 ] && [ "$branch_left" = yes ] && grep -q 'reaped (0)' <<<"$out" \
+   && grep -q 'feat  -- cannot resolve integration base' <<<"$out"; then
+  ok "U: with no resolvable base, every [gone] branch is skipped"
+else
+  bad "U: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
 fi
 
 # --- O: a local branch named like the base must not shadow it ----------------
