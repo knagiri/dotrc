@@ -153,6 +153,11 @@ repo 側のワークフローであり、このラッパーは依頼前の事前
 書かない）・起動の引数・終了コード・前提とする repo 側の設定は `bin/gh-request-approval` のヘッダが
 正典である。
 
+dotrc 自身の approve 用ワークフローは `.github/workflows/approve-agent-pr.yml` である。このラッパーと同じ
+保護パスと grant 判定を自分で行い、加えて dotrc 固有の対象（allowlist 済みのラッパー本体、hook の実装、
+deploy の link map 等）に当たる PR を approve しない。ゲートの一覧は判定スクリプト
+`.github/scripts/approve-agent-pr.sh` のヘッダが正典である。
+
 ## fine-grained PAT では check runs を読めない
 
 `gh pr checks` は statusCheckRollup（check runs）を読むが、fine-grained token には check runs を
