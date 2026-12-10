@@ -1,13 +1,15 @@
 # shellcheck shell=bash
 #
-# gh-request-approval.sh -- gra_main <PR-number> <head-SHA> | --enabled
+# gh-request-approval.sh -- gra_main <PR-number> <head-SHA> | --enabled | --preview <head-SHA>
 #
 # For a PR whose head is <SHA>: check the gates, then start the repo's approve
 # workflow. It stops there: it neither waits for the approval nor merges.
 # --enabled only reports whether the repo's settings file exists and is usable.
+# --preview lists which changed paths of a pushed <SHA> need a human's approval
+# (see bin/gh-request-approval).
 #
-# Prerequisites: bin/lib/gh-mise.sh and bin/lib/grant-gate.sh are sourced; jq and
-# git are on PATH; the caller has set gra_config_root (a plain shell variable,
+# Prerequisites: bin/lib/gh-mise.sh, bin/lib/grant-gate.sh and
+# bin/lib/approve-dotrc.sh are sourced; jq and git are on PATH; the caller has set gra_config_root (a plain shell variable,
 # not read from the environment): the directory holding <OWNER>/<NAME>/workflow.
 # Defines gg_fetch_file for grant-gate.sh.
 #
@@ -34,6 +36,7 @@ gra_usage() {
   {
     echo "usage: $gra_me <PR-number> <head-SHA>"
     echo "       $gra_me --enabled"
+    echo "       $gra_me --preview <head-SHA>"
     echo "settings: ${gra_config_root:-<unset>}/<OWNER>/<NAME>/workflow"
   } >&2
   exit "${1:-1}"
@@ -94,15 +97,48 @@ gra_check_human_reviews() {  # <owner> <name> <pr>
   [ "$r" -eq 0 ] || gra_die 4 "#$3 has $r CHANGES_REQUESTED review(s)"
 }
 
-# gra_check_paths <nwo> <base branch> <sha> <scratch dir> -- at least one and
-# fewer than 100 files changed from the merge base of the base branch and <sha>
-# to <sha> (three-dot compare; both sides of a rename), and none is under the
-# root .github/, .codex/ or .githooks/, under a .claude/ or .agents/ at any
-# depth, is the root .mcp.json or a root or docs/ CODEOWNERS, or starts with ':'.
-# Dies with 4 on a refusal. Sets gra_base_sha and gra_nfiles.
+# gra_path_reason <path> -- prints why <path> is never approved this way (it is
+# under the root .github/, .codex/ or .githooks/, under a .claude/ or .agents/
+# at any depth, is the root .mcp.json or a root or docs/ CODEOWNERS, or starts
+# with ':'; all case-insensitive), or nothing.
+gra_path_reason() {
+  local p="$1"
+  case "${p,,}" in
+    :*) echo "$p starts with ':', which git would read as pathspec magic"; return ;;
+    codeowners|docs/codeowners) echo "$p is a CODEOWNERS file, which is never approved this way"; return ;;
+    .mcp.json) echo "$p is the root .mcp.json, which is never approved this way"; return ;;
+  esac
+  # The leading and trailing '/' make a directory match only at a path
+  # component boundary: */.claude/* catches a/b/.claude/x but not foo.claude/x.
+  case "/${p,,}/" in
+    /.github/*) echo "$p is under .github/, which is never approved this way" ;;
+    /.codex/*) echo "$p is under .codex/, which is never approved this way" ;;
+    /.githooks/*) echo "$p is under .githooks/, which is never approved this way" ;;
+    */.claude/*) echo "$p is under .claude/, which is never approved this way" ;;
+    # .claude/ may be a symlink into .agents/ (e.g. .claude/skills -> .agents/skills).
+    */.agents/*) echo "$p is under .agents/, which is never approved this way" ;;
+  esac
+}
+
+# gra_check_paths <nwo> <base branch> <sha> <scratch dir> -- gra_list_paths,
+# then no path has a gra_path_reason. Dies with 4 on a refusal.
 gra_check_paths() {
-  local nwo="$1" base="$2" sha="$3" scratch="$4"
-  local base_sha files_json nfiles p
+  local p r
+  gra_list_paths "$1" "$2" "$3" "$4" 4
+  while IFS= read -r -d '' p; do
+    r="$(gra_path_reason "$p")" || gra_die 1 "judging the path $p failed"
+    [ -z "$r" ] || gra_die 4 "$r"
+  done <"$4/paths"
+}
+
+# gra_list_paths <nwo> <base branch> <sha> <scratch dir> <rc> -- writes to
+# <scratch dir>/paths (NUL-separated) the files changed from the merge base of
+# the base branch and <sha> to <sha> (three-dot compare; both sides of a
+# rename). Dies with <rc> unless there are at least one and fewer than 100.
+# Sets gra_base_sha and gra_nfiles.
+gra_list_paths() {
+  local nwo="$1" base="$2" sha="$3" scratch="$4" limit_rc="$5"
+  local base_sha files_json nfiles
 
   # The base is resolved to a commit through the branches endpoint first: given
   # a bare name, compare would also resolve a tag of the same name.
@@ -123,48 +159,36 @@ gra_check_paths() {
     || gra_die 1 "unexpected compare/$base_sha...$sha response"
   # compare lists at most 300 files; refusing well below that means a list it
   # truncated can never pass unchecked.
-  [ "$nfiles" -lt 100 ] || gra_die 4 "$sha changes 100 or more files; refusing to judge a truncated list"
-  [ "$nfiles" -gt 0 ] || gra_die 4 "$sha changes no files"
+  [ "$nfiles" -lt 100 ] || gra_die "$limit_rc" "$sha changes 100 or more files; refusing to judge a truncated list"
+  [ "$nfiles" -gt 0 ] || gra_die "$limit_rc" "$sha changes no files"
 
   # NUL-separated so any byte in a path survives.
   jq -j '.files[] | (.filename, "\u0000"), (.previous_filename // empty | (., "\u0000"))' \
     <<<"$files_json" >"$scratch/paths" || gra_die 1 "unexpected compare/$base_sha...$sha response"
 
-  while IFS= read -r -d '' p; do
-    case "${p,,}" in
-      :*) gra_die 4 "$p starts with ':', which git would read as pathspec magic" ;;
-      codeowners|docs/codeowners) gra_die 4 "$p is a CODEOWNERS file, which is never approved this way" ;;
-      .mcp.json) gra_die 4 "$p is the root .mcp.json, which is never approved this way" ;;
-    esac
-    # The leading and trailing '/' make a directory match only at a path
-    # component boundary: */.claude/* catches a/b/.claude/x but not foo.claude/x.
-    case "/${p,,}/" in
-      /.github/*) gra_die 4 "$p is under .github/, which is never approved this way" ;;
-      /.codex/*) gra_die 4 "$p is under .codex/, which is never approved this way" ;;
-      /.githooks/*) gra_die 4 "$p is under .githooks/, which is never approved this way" ;;
-      */.claude/*) gra_die 4 "$p is under .claude/, which is never approved this way" ;;
-      # .claude/ may be a symlink into .agents/ (e.g. .claude/skills -> .agents/skills).
-      */.agents/*) gra_die 4 "$p is under .agents/, which is never approved this way" ;;
-    esac
-  done <"$scratch/paths"
-
   gra_base_sha="$base_sha"
   gra_nfiles="$nfiles"
 }
 
-# gra_check_content <nwo> <pr> <sha> <scratch dir> -- the diff of the range
-# gra_check_paths judged (same base commit, same <sha>) has no grant change by
-# grant-gate.sh, with the compare's file count as the expected count. A failed
-# diff read dies with 1 (as every failed gh read here); a grant change, or a
-# file the check could not fetch, with 4.
-gra_check_content() {
-  local nwo="$1" pr="$2" sha="$3" scratch="$4"
+# gra_scan_content <nwo> <subject> <sha> <scratch dir> -- runs grant-gate.sh's
+# gg_scan over the diff of the range gra_list_paths listed (same base commit,
+# same <sha>), with the compare's file count as the expected count; the verdict
+# is in gg_reasons. A failed diff read dies with 1 (as every failed gh read here).
+gra_scan_content() {
+  local nwo="$1" subject="$2" sha="$3" scratch="$4"
   gh_mise api "repos/$nwo/compare/$gra_base_sha...$sha" --hostname "$gra_host" \
     -H 'Accept: application/vnd.github.diff' >"$scratch/diff" \
     || gra_die 1 "gh api compare/$gra_base_sha...$sha (diff) failed"
   # shellcheck disable=SC2034  # read by gg_scan (grant-gate.sh)
-  gg_subject="#$pr"
+  gg_subject="$subject"
   gg_scan "$scratch/diff" "$gra_base_sha" "$sha" "$gra_nfiles" "$scratch"
+}
+
+# gra_check_content <nwo> <pr> <sha> <scratch dir> -- gra_scan_content finds no
+# grant change. A grant change, or a file the check could not fetch, dies with 4.
+gra_check_content() {
+  local nwo="$1" pr="$2" sha="$3" scratch="$4"
+  gra_scan_content "$nwo" "#$pr" "$sha" "$scratch"
   # shellcheck disable=SC2154  # gg_reasons is set by gg_scan (grant-gate.sh)
   if [ "${#gg_reasons[@]}" -ne 0 ]; then
     {
@@ -197,13 +221,110 @@ gra_check_pr_gate() {
   [ "$pr_head" = "$sha" ] || gra_die 5 "#$pr head is $pr_head, not $sha"
 }
 
+# gra_preview_add <path> <reason> -- records a reason for <path> (gra_preview).
+gra_preview_add() {
+  if [ -z "${gra_pv_why[$1]+set}" ]; then
+    gra_pv_order+=("$1"); gra_pv_why[$1]="$2"
+  else
+    gra_pv_why[$1]+="; $2"
+  fi
+}
+
+# gra_preview_attribute <reason> -- prints, NUL-separated, the changed paths
+# (from gra_pv_paths) a gg_scan reason names: "<path>: ...", "<old> -> <new>:
+# ..." (both) and "symlink (mode 120000): diff --git a/<old> b/<new>" (both).
+# A reason of another form names none.
+gra_preview_attribute() {
+  local r="$1" p sym="symlink (mode 120000): diff --git a/"
+  for p in "${gra_pv_paths[@]}"; do
+    if [[ "$r" == "$p: "* || "$r" == "$p -> "* || "$r" == *" -> $p: "* \
+          || "$r" == "$sym$p b/"* || ( "$r" == "$sym"* && "$r" == *" b/$p" ) ]]; then
+      printf '%s\0' "$p"
+    fi
+  done
+}
+
+# gra_preview <main root> <nwo> <default branch> <sha> -- the judgment of
+# --preview (see bin/gh-request-approval); exits 0, 4 or 1.
+gra_preview() {
+  local root="$1" nwo="$2" default_branch="$3" sha="$4"
+  local scratch p r i n unattributed=()
+  declare -gA gra_pv_why=()
+  gra_pv_order=() gra_pv_paths=()
+
+  scratch="$(mktemp -d)" || gra_die 1 "mktemp -d failed"
+  # shellcheck disable=SC2064  # expand now: $scratch is local
+  trap "rm -rf '$scratch'" EXIT
+  # A list it cannot judge in full (100 files or more, or none) is "cannot judge".
+  gra_list_paths "$nwo" "$default_branch" "$sha" "$scratch" 1
+  while IFS= read -r -d '' p; do
+    # one line per path on stdout, "<path><TAB><reasons>"
+    [[ "$p" != *[$'\t\n']* ]] || gra_die 1 "a changed path holds a tab or a newline; it cannot be listed one per line"
+    gra_pv_paths+=("$p")
+    r="$(gra_path_reason "$p")" || gra_die 1 "judging the path $p failed"
+    [ -z "$r" ] || gra_preview_add "$p" "$r"
+  done <"$scratch/paths"
+
+  gra_scan_content "$nwo" "$sha" "$sha" "$scratch"
+  for r in "${gg_reasons[@]}"; do
+    # an indented line continues the reason before it (an error excerpt)
+    [[ "$r" != "  "* ]] || continue
+    n=0
+    while IFS= read -r -d '' p; do
+      gra_preview_add "$p" "$r"; n=$((n + 1))
+    done < <(gra_preview_attribute "$r")
+    [ "$n" -gt 0 ] || unattributed+=("$r")
+  done
+
+  if [ "$nwo" = knagiri/dotrc ]; then
+    # The targets are read from the default branch's tip the range starts from
+    # (gra_base_sha), never from a working tree: a clone of the local repository
+    # at that commit, which has to be there already (fetched).
+    git -C "$root" cat-file -e "$gra_base_sha^{commit}" 2>/dev/null \
+      || gra_die 1 "$default_branch's tip $gra_base_sha is not in the local repository; run git fetch origin and try again"
+    git clone -q --shared --no-checkout "$root" "$scratch/base" \
+      && git -C "$scratch/base" reset -q "$gra_base_sha" \
+      && git -C "$scratch/base" checkout-index -a -f \
+      || gra_die 1 "cannot check out $gra_base_sha in a scratch clone"
+    # shellcheck disable=SC2034  # read by approve-dotrc.sh
+    aap_root="$scratch/base"
+    aap_scratch="$scratch/aap"
+    mkdir "$aap_scratch" && cp "$scratch/paths" "$aap_scratch/paths" || gra_die 1 "cannot prepare $aap_scratch"
+    aap_die() { gra_die 1 "$*"; }
+    aap_check_dotrc "$nwo" "$sha"
+    # shellcheck disable=SC2154  # set by aap_check_dotrc (approve-dotrc.sh)
+    for i in "${!aap_reasons[@]}"; do
+      gra_preview_add "${aap_reason_paths[$i]}" "${aap_reasons[$i]}"
+    done
+  fi
+
+  for p in "${gra_pv_order[@]}"; do
+    printf '%s\t%s\n' "$p" "${gra_pv_why[$p]}"
+  done
+  if [ "${#unattributed[@]}" -ne 0 ]; then
+    { echo "$gra_me: cannot judge $sha file by file:"; printf '  %s\n' "${unattributed[@]}"; } >&2
+    exit 1
+  fi
+  if [ "${#gra_pv_order[@]}" -ne 0 ]; then
+    echo "$gra_me: ${#gra_pv_order[@]} path(s) of $sha need a human's approval" >&2
+    exit 4
+  fi
+  echo "$gra_me: nothing in $sha needs a human's approval" >&2
+  exit 0
+}
+
 gra_main() {
-  local enabled_only=0 pr="" sha="" root repo_out nwo default_branch dir workflow
+  local enabled_only=0 preview=0 pr="" sha="" root repo_out nwo default_branch dir workflow
   local me_login head scratch url host rc p
 
   case "${1:-}" in
     -h|--help) [ $# -eq 1 ] || gra_usage 1; gra_usage 0 ;;
     --enabled) [ $# -eq 1 ] || gra_usage 1; enabled_only=1 ;;
+    --preview)
+      [ $# -eq 2 ] || gra_usage 1
+      sha="$2"; preview=1
+      [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || gra_die 1 "SHA must be 40 lower-case hex digits (got: $sha)"
+      ;;
     *)
       [ $# -eq 2 ] || gra_usage 1
       pr="$1"; sha="$2"
@@ -242,6 +363,9 @@ gra_main() {
   [ "$host" = github.com ] || gra_die 1 "$host is not github.com; only github.com repos are supported"
   gra_host="$host"
   gra_nwo="$nwo"
+  if [ "$preview" -eq 1 ]; then
+    gra_preview "$root" "$nwo" "$default_branch" "$sha"
+  fi
 
   # --- 2. settings ---------------------------------------------------------
   dir="$gra_config_root/$nwo"

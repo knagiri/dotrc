@@ -7,8 +7,10 @@ set -euo pipefail
 # gh-request-approval --enabled -- exit 0 if the cwd's repo has a usable
 #   settings file, 4 if it has none, 3 if it is unusable. Resolves the repo with
 #   `gh repo view`; touches no PR.
+# gh-request-approval --preview <SHA> -- which files of a pushed <SHA> need a
+#   human's approval: see "Preview" below.
 #
-# These two forms (and -h/--help, which prints the usage and exits 0) are all it
+# These three forms (and -h/--help, which prints the usage and exits 0) are all it
 # accepts: <PR#> is a number, <SHA> 40 lower-case hex digits, and no option is
 # passed through to gh. There is no option that skips a gate. It issues no merge
 # at all: the approval comes from the repo's own workflow (a GitHub App
@@ -105,11 +107,28 @@ set -euo pipefail
 #   5  the head is not <SHA>
 #   6  starting the workflow failed
 #
+# Preview (--preview <SHA>): needs no PR and reads no settings. It judges the
+# range of gates 3 and 4 (merge base of the default branch's tip and <SHA>, to
+# <SHA>, which must be pushed) by those gates, and for knagiri/dotrc also by the
+# targets of its approve workflow (aap_check_dotrc in bin/lib/approve-dotrc.sh),
+# read from the default branch's tip: a scratch clone of the local repository
+# at that commit, never a working tree (the commit has to be fetched already).
+# It looks at no PR gate (author, state, reviews, head) and starts nothing.
+# stdout: one line per path that needs a human's approval, "<path><TAB><reasons>"
+# (reasons joined by "; "; a path ending in '/' is a dot/ directory whose
+# entries change, i.e. the files added to or removed from it). It is advice,
+# not a gate: the approve workflow judges the PR on its own.
+# Exit codes: 0 no path needs a human, 4 some do (listed), 1 it cannot judge
+# (100 or more files or none, a reason that names no path, a path with a tab or
+# a newline, the base commit not fetched, any failure as above); 1 is meant to be
+# read as 4.
+#
 # Requires jq and git (see bin/list-install.sh). The logic lives in
 # bin/lib/gh-request-approval.sh; this file only clears the environment.
 #
 # Usage: gh-request-approval <PR-number> <head-SHA>
 #        gh-request-approval --enabled
+#        gh-request-approval --preview <head-SHA>
 
 marker=DOTRC_GH_REQUEST_APPROVAL_CLEAN
 
@@ -139,6 +158,8 @@ here="$(dirname "$self")"
 . "$here/lib/gh-mise.sh"
 # shellcheck source=bin/lib/grant-gate.sh
 . "$here/lib/grant-gate.sh"
+# shellcheck source=bin/lib/approve-dotrc.sh
+. "$here/lib/approve-dotrc.sh"
 # shellcheck source=bin/lib/gh-request-approval.sh
 . "$here/lib/gh-request-approval.sh"
 gra_config_root="$HOME/.config/dotrc/bot-approve"

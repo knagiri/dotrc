@@ -78,6 +78,7 @@ jobs:
             bin/lib/agent-env.sh \
             bin/lib/agent-role.sh \
             bin/lib/agy-rules-sync.sh \
+            bin/lib/approve-dotrc.sh \
             bin/lib/claude-queue-db.sh \
             bin/lib/dotrc-config.sh \
             bin/lib/gh-mise.sh \
@@ -112,6 +113,7 @@ jobs:
             test/gh-issue-read.test.sh \
             test/gh-mise.test.sh \
             test/gh-request-approval.test.sh \
+            test/gh-request-approval-preview.test.sh \
             test/gh-wrappers.test.sh \
             test/issue-crawl.test.sh \
             test/git-reap-gone.test.sh \

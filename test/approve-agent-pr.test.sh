@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Tests for .github/scripts/approve-agent-pr.sh (the judge of the approve
-# workflow), run with bin/lib/grant-gate.sh and bin/lib/gh-request-approval.sh.
+# workflow), run with bin/lib/grant-gate.sh, bin/lib/gh-request-approval.sh and
+# bin/lib/approve-dotrc.sh.
 #
 # The script judges against the checkout it sits in, so each run uses a fixture
 # repo built here (settings, wrappers, a symlink, a Makefile-built binary,
-# deploy.sh) with copies of the script and the two libs. gh is a stub that
+# deploy.sh) with copies of the script and the three libs. gh is a stub that
 # plays one PR from files under $state and appends every call to a log; it
 # never runs the real gh, so no test can post a review on a real repository.
 # No test framework; run with bash.
@@ -33,7 +34,8 @@ mkfile() { mkdir -p "$(dirname "$repo/$1")"; printf '%s\n' "${2:-x}" >"$repo/$1"
 git init -q -b main "$repo"
 mkdir -p "$repo/.github/scripts" "$repo/bin/lib"
 cp "$script_src" "$repo/.github/scripts/approve-agent-pr.sh"
-cp "$src_root/bin/lib/grant-gate.sh" "$src_root/bin/lib/gh-request-approval.sh" "$repo/bin/lib/"
+cp "$src_root/bin/lib/grant-gate.sh" "$src_root/bin/lib/gh-request-approval.sh" \
+  "$src_root/bin/lib/approve-dotrc.sh" "$repo/bin/lib/"
 mkfile dot/claude/settings.json '{"permissions":{"allow":["Bash(wrap *)","Bash(linked *)","Bash(qtool pin)",
   "Bash(colon:*)","Bash(git diff *)","Read(**)","Bash(../../escape *)"]},
   "hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"hookimpl --x","timeout":5}]}],
@@ -371,6 +373,24 @@ expect_broken() {  # expect_broken <name> <old literal> <new literal> <check>
   else echo "FAIL: mutant '$1' still passes $4"; fail=1; fi
   rm -f "$m"
 }
+# expect_broken_lib: the same for bin/lib/approve-dotrc.sh. The mutant replaces
+# the fixture's copy (a working-tree file: the index and HEAD the script reads
+# stay as they are) and is run through the unchanged script; the copy is put
+# back from the source afterwards.
+expect_broken_lib() {  # expect_broken_lib <name> <old literal> <new literal> <check>
+  local lib="$repo/bin/lib/approve-dotrc.sh" lib_src="$src_root/bin/lib/approve-dotrc.sh" src rest
+  src="$(cat "$lib_src")"
+  rest="${src#*"$2"}"
+  if [ "$rest" = "$src" ] || [ "${rest#*"$2"}" != "$rest" ]; then
+    echo "FAIL: lib mutant '$1': the string does not occur exactly once"; fail=1; return
+  fi
+  printf '%s\n' "${src/"$2"/"$3"}" >"$lib"
+  if ! bash -n "$lib"; then
+    echo "FAIL: lib mutant '$1' does not parse"; fail=1
+  elif ! "$4" "$repo/.github/scripts/approve-agent-pr.sh"; then echo "ok: lib mutant '$1' breaks $4"
+  else echo "FAIL: lib mutant '$1' still passes $4"; fail=1; fi
+  cp "$lib_src" "$lib"
+}
 expect_broken noprcheck '[[ "$pr" =~ ^[1-9][0-9]*$ ]]' 'true' ck_inputs
 expect_broken noshacheck '[[ "$sha" =~ ^[0-9a-f]{40}$ ]] || aap_die "head_sha' 'true || aap_die "head_sha' ck_inputs
 expect_broken nodotdot '*/./*|*/../*) aap_die' '*/.nothing/*) aap_die' ck_inputs
@@ -392,32 +412,33 @@ expect_broken noreviewcheck 'select(.state == "APPROVED" and .commit_id == $s) |
 expect_broken nopaths '  gra_check_paths "$nwo"' '  : gra_check_paths "$nwo"' ck_b_gates
 expect_broken nocontent '  gra_check_content "$nwo"' '  : gra_check_content "$nwo"' ck_b_gates
 expect_broken nobasecheck '[ "$gra_base_sha" = "$(git -C "$aap_root" rev-parse HEAD)" ]' 'true' ck_base_moved
-expect_broken nofixed "'prefix bin/lib/' 'prefix githooks/' 'exact bin/deploy.sh' \\" '\' ck_targets
-expect_broken noexecuted "'prefix rc/' 'prefix dot/git/' 'prefix dot/systemd-user/' 'exact dot/tmux.conf'" "'exact nothing'" ck_targets
-expect_broken nosystemd "grep -oE '/bin/[A-Za-z0-9_.-]+'" "grep -oE '/nothing/'" ck_targets
+expect_broken_lib nofixed "'prefix bin/lib/' 'prefix githooks/' 'exact bin/deploy.sh' \\" '\' ck_targets
+expect_broken_lib noexecuted "'prefix rc/' 'prefix dot/git/' 'prefix dot/systemd-user/' 'exact dot/tmux.conf'" "'exact nothing'" ck_targets
+expect_broken_lib nosystemd "grep -oE '/bin/[A-Za-z0-9_.-]+'" "grep -oE '/nothing/'" ck_targets
 expect_broken nohuman '  gra_check_human_reviews "${nwo%%/*}"' '  : gra_check_human_reviews "${nwo%%/*}"' ck_human
-expect_broken nofixedhooks "    'exact dot/gemini-config/hooks.json'" "    'exact nothing'" ck_targets
-expect_broken noallowlist 'capture("^(Bash|command)' 'capture("^(Nothing)' ck_targets
-expect_broken nocommandform 'capture("^(Bash|command)' 'capture("^(Bash)' ck_targets
-expect_broken nohooks '[(if $hooks_file == "1" then . else (.hooks // {}) end)' '[(empty)' ck_targets
-expect_broken nohooksjson '      hooks.json) ;;' '      hooks.json) continue ;;' ck_targets
-expect_broken nobasename '| (split("/") | last // "");' ';' ck_targets
-expect_broken nocolon '(split(":")[0] // "")' '.' ck_targets
-expect_broken nosymlink 'case "$real" in ../*|/*) ;; *) echo "exact $real" ;; esac' ':' ck_targets
-expect_broken nomakefile 'echo "prefix ${mk%/Makefile}/"' ':' ck_targets
-expect_broken nopathsread 'done <"$aap_scratch/paths"' 'done </dev/null' ck_targets
-expect_broken nolsdot '|| aap_die "git ls-files dot failed"' '|| true' ck_fail_closed
-expect_broken nolsservice '|| aap_die "git ls-files dot/*.service failed"' '|| true' ck_fail_closed
-expect_broken nolsmakefile '|| aap_die "git ls-files src/*/Makefile failed"' '|| true' ck_fail_closed
-expect_broken noexecrc '"$aap_root/$f" || [ $? -eq 1 ]' '"$aap_root/$f" || true' ck_fail_closed
-expect_broken nomakefilerc '*) aap_die "cannot read $mk" ;;' '*) ;;' ck_fail_closed
-expect_broken nonamedie '|| aap_die "unexpected command name' '|| continue; : "' ck_fail_closed
+expect_broken_lib nofixedhooks "    'exact dot/gemini-config/hooks.json'" "    'exact nothing'" ck_targets
+expect_broken_lib noallowlist 'capture("^(Bash|command)' 'capture("^(Nothing)' ck_targets
+expect_broken_lib nocommandform 'capture("^(Bash|command)' 'capture("^(Bash)' ck_targets
+expect_broken_lib nohooks '[(if $hooks_file == "1" then . else (.hooks // {}) end)' '[(empty)' ck_targets
+expect_broken_lib nohooksjson '      hooks.json) ;;' '      hooks.json) continue ;;' ck_targets
+expect_broken_lib nobasename '| (split("/") | last // "");' ';' ck_targets
+expect_broken_lib nocolon '(split(":")[0] // "")' '.' ck_targets
+expect_broken_lib nosymlink 'case "$real" in ../*|/*) ;; *) echo "exact $real" ;; esac' ':' ck_targets
+expect_broken_lib nomakefile 'echo "prefix ${mk%/Makefile}/"' ':' ck_targets
+expect_broken_lib nopathsread 'done <"$aap_scratch/paths"' 'done </dev/null' ck_targets
+expect_broken_lib nolsdot '|| aap_die "git ls-files dot failed"' '|| true' ck_fail_closed
+expect_broken_lib nolsservice '|| aap_die "git ls-files dot/*.service failed"' '|| true' ck_fail_closed
+expect_broken_lib nolsmakefile '|| aap_die "git ls-files src/*/Makefile failed"' '|| true' ck_fail_closed
+expect_broken_lib noexecrc '"$aap_root/$f" || [ $? -eq 1 ]' '"$aap_root/$f" || true' ck_fail_closed
+expect_broken_lib nomakefilerc '*) aap_die "cannot read $mk" ;;' '*) ;;' ck_fail_closed
+expect_broken_lib nonamedie '|| aap_die "unexpected command name' '|| continue; : "' ck_fail_closed
 expect_broken nodismissresp '&& aap_dismiss "$nwo" "$pr" "$review_id" "The review response' '&& false "' ck_review_response
 expect_broken nopostbyhand '; an approval may have been recorded: check #$pr and dismiss it by hand"' '"' ck_review_response
-expect_broken nolinkmap 'cmp -s "$aap_scratch/base-names" "$aap_scratch/head-names"' 'true' ck_linkmap
-expect_broken nosubdir 'dot/*/*) d="${p#dot/}"; dirs+=("dot/${d%%/*}") ;;' 'dot/*/*) ;;' ck_linkmap
-expect_broken notopdir 'case "$p" in dot/*) dirs+=(dot) ;; esac' ':' ck_linkmap
-expect_broken nodirsfile 'done <"$aap_scratch/dirs"' 'done </dev/null' ck_linkmap
-expect_broken nonamesuffix '([^A-Za-z0-9_.-]|$)' '' ck_happy
+expect_broken_lib nolinkmap 'cmp -s "$aap_scratch/base-names" "$aap_scratch/head-names"' 'true' ck_linkmap
+expect_broken_lib nosubdir 'dot/*/*) d="${p#dot/}"; dirs+=("dot/${d%%/*}") ;;' 'dot/*/*) ;;' ck_linkmap
+expect_broken_lib notopdir 'case "$p" in dot/*) dirs+=(dot) ;; esac' ':' ck_linkmap
+expect_broken_lib nodirsfile 'done <"$aap_scratch/dirs"' 'done </dev/null' ck_linkmap
+expect_broken_lib nonamesuffix '([^A-Za-z0-9_.-]|$)' '' ck_happy
+expect_broken nodotrcrefuse 'if [ "${#aap_reasons[@]}" -ne 0 ]; then' 'if false; then' ck_targets
 
 exit "$fail"
