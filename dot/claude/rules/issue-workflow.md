@@ -49,7 +49,7 @@ gh-issue-file --repo
 |---|---|
 | 人間が ready にして委譲指示 | `delegate-to-worktree` の別 worktree |
 | 人間が「#N やって」 | main working tree なら worktree 委譲（[session-scope.md](./session-scope.md) §5）、linked worktree ならその場 |
-| 人間が「#N をこの場でやって」 | その場で実装 |
+| 人間が「#N をこの場でやって」 | この session が実装（担い手の指定。main working tree なら add-only + `/cd` で worktree へ移ってから。session-scope.md §5） |
 
 - **名指しでも §3 ゲートは飛ばさない**（triage のままなら HOW を人間と確定してから着手）。
 - **同一ターンで「起票してから実装して」と頼まれた場合**: HOW を確定し、承認プロンプト経由で直接遷移する:
