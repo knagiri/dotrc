@@ -100,12 +100,13 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-# Report accumulators. Each entry is "<branch>\t<detail>".
 rl_errf="$(mktemp)"
 trap 'rm -f "$rl_errf"; wt_stash_lock_release' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 lock_failed=0
+
+# Report accumulators. Each entry is "<branch>\t<detail>".
 declare -a reaped=()
 declare -a skipped=()
 declare -a warnings=()
