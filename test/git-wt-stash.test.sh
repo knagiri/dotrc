@@ -10,7 +10,8 @@
 #   store      just before the wrapper's `update-ref --create-reflog`, i.e.
 #              before its pre-drop check of refs/stash, from another worktree;
 #   recheck    at the second `rev-parse refs/worktree/stash@{N}` of a pop/drop
-#              (the re-resolve before the delete), from the same worktree;
+#              (the re-resolve before the delete), from the same worktree, with
+#              raw git (outside the lock, which a second wrapper would wait for);
 #   gone       at the same second rev-parse, the entry is deleted from the same
 #              worktree's stash (someone else popped or dropped it);
 #   lastdrop   just before the `update-ref -d` that removes the emptied
@@ -204,12 +205,19 @@ case "\${RACE_ON:-}:\$1:\${2:-}" in
           "$real_git" -C "\$RACE_DIR" reflog delete --updateref --rewrite 'refs/worktree/stash@{1}'
         fi ;;
     esac ;;
+  lockcheck:stash:drop | lockcheck:reflog:delete)
+    # Records whether the wrapper (this stub's parent) holds the lock now.
+    p=\$(cat "\$RACE_LOCK/pid" 2>/dev/null)
+    if [ "\$p" = "\$PPID" ]; then echo held >>"\$RACE_CNT"; else echo "not held (\$p)" >>"\$RACE_CNT"; fi ;;
   recheck:rev-parse:*)
     case "\${!#}" in
       refs/worktree/stash@*)
         n=\$(cat "\$RACE_CNT" 2>/dev/null || echo 0); echo \$((n + 1)) >"\$RACE_CNT"
         if [ "\$n" -eq 1 ]; then
-          (cd "\$RACE_DIR" && echo z >>f && RACE_ON= "\$RACE_SRC" push -m intruder) >/dev/null
+          # Raw git, not the wrapper: the wrapper would wait for the lock.
+          echo z >>"\$RACE_DIR/f"
+          sha=\$("$real_git" -C "\$RACE_DIR" stash create) && "$real_git" -C "\$RACE_DIR" checkout -q -- f &&
+            "$real_git" -C "\$RACE_DIR" update-ref --create-reflog -m intruder refs/worktree/stash "\$sha"
         fi ;;
     esac ;;
 esac
@@ -566,6 +574,77 @@ echo x >>"$d/w1/f"; ws "$d/w1" push >/dev/null
 (cd "$d/w1" && "$src" drop '') >/dev/null 2>&1; rc=$?
 check "drop '' is a usage error" test "$rc" -eq 2
 check "drop '' leaves the entry" test "$(n_entries "$d/w1")" -eq 1
+
+# --- the lock -----------------------------------------------------------------
+# lockdir <dir>: the lock git-wt-stash and git-reap-gone take for fixture <dir>.
+lockdir() { printf '%s/r/.git/git-wt-stash.lock' "$1"; }
+no_lock_left() { [ ! -e "$(lockdir "$1")" ] && [ -z "$(cd "$1/r/.git" && ls -d git-wt-stash.lock.stale.* 2>/dev/null)" ]; }
+
+# The lock is held through the last step of push (the drop from the shared
+# stash) and of pop/drop (the reflog delete), and released afterwards.
+d="$tmp/lock-held"; fixture "$d"
+echo x >>"$d/w1/f"
+(cd "$d/w1" && PATH="$stub:$PATH" RACE_ON=lockcheck RACE_LOCK="$(lockdir "$d")" RACE_CNT="$d/cnt" "$src" push -m A) >/dev/null 2>&1
+echo y >>"$d/w1/f"; ws "$d/w1" push -m B >/dev/null 2>&1
+for op in pop drop; do
+  (cd "$d/w1" && PATH="$stub:$PATH" RACE_ON=lockcheck RACE_LOCK="$(lockdir "$d")" RACE_CNT="$d/cnt" "$src" "$op") >/dev/null 2>&1
+  git -C "$d/w1" checkout -q f
+done
+check "lock: push, pop and drop hold the lock at their last step" test "$(cat "$d/cnt")" = $'held\nheld\nheld'
+check "lock: released after push, pop and drop" no_lock_left "$d"
+(cd "$d/w1" && "$src" pop) >/dev/null 2>&1
+check "lock: released after a failing command (pop of nothing)" no_lock_left "$d"
+
+# A running holder: each locked command waits, then gives up doing nothing.
+sleep 60 & live=$!
+d="$tmp/lock-live"; fixture "$d"
+echo keep >>"$d/w1/f"; ws "$d/w1" push -m kept >/dev/null
+echo change >>"$d/w1/f"
+mkdir "$(lockdir "$d")"; echo "$live" >"$(lockdir "$d")/pid"
+for op in push pop drop; do
+  start=$SECONDS
+  err="$(cd "$d/w1" && "$src" "$op" 2>&1 >/dev/null)"; rc=$?
+  waited=$((SECONDS - start))
+  check "live lock: $op exits 1" test "$rc" -eq 1
+  check "live lock: $op waited before giving up ($waited s)" test "$waited" -ge 4
+  check "live lock: $op names the holder pid" bash -c "[[ \$1 == *\"pid $live\"* ]]" _ "$err"
+  check "live lock: $op left the lock with its holder" test "$(cat "$(lockdir "$d")/pid" 2>/dev/null)" = "$live"
+done
+check "live lock: the entry is untouched" test "$(ws "$d/w1" list)" = 'refs/worktree/stash@{0}: On b1: kept'
+check "live lock: the working tree change is still there" grep -qx change "$d/w1/f"
+check "live lock: nothing went to the shared stash" test "$(n_shared "$d/r")" -eq 0
+check "live lock: list and show do not wait for it" bash -c "cd '$d/w1' && timeout 2 '$src' list >/dev/null && timeout 2 '$src' show >/dev/null"
+kill "$live" 2>/dev/null; wait "$live" 2>/dev/null
+
+# A lock dir with no pid yet (its holder may be between mkdir and writing it)
+# is not taken over either.
+d="$tmp/lock-nopid"; fixture "$d"
+echo change >>"$d/w1/f"
+mkdir "$(lockdir "$d")"
+err="$(cd "$d/w1" && "$src" push 2>&1 >/dev/null)"; rc=$?
+check "pid-less lock: push exits 1" test "$rc" -eq 1
+check "pid-less lock: says it has no holder pid" bash -c "[[ \$1 == *'no readable holder pid'* ]]" _ "$err"
+check "pid-less lock: the lock dir is left alone" test -d "$(lockdir "$d")"
+check "pid-less lock: the change stays in the working tree" grep -qx change "$d/w1/f"
+
+# A holder that is no longer running: its lock is reclaimed.
+sh -c 'exit 0' & dead=$!; wait "$dead"
+d="$tmp/lock-stale"; fixture "$d"
+echo change >>"$d/w1/f"
+mkdir "$(lockdir "$d")"; echo "$dead" >"$(lockdir "$d")/pid"
+start=$SECONDS
+ws "$d/w1" push -m mine >/dev/null 2>&1; rc=$?
+check "stale lock: push succeeds" test "$rc" -eq 0
+check "stale lock: without waiting out the timeout" test $((SECONDS - start)) -lt 4
+check "stale lock: the entry is saved" test "$(n_entries "$d/w1")" -eq 1
+check "stale lock: no lock or moved-aside copy is left" no_lock_left "$d"
+
+# TERM during push releases the lock too.
+d="$tmp/lock-term"; fixture "$d"
+echo change >>"$d/w1/f"
+(cd "$d/w1" && PATH="$stub:$PATH" RACE_ON=sigterm "$src" push -m mine) >/dev/null 2>&1; rc=$?
+check "TERM during push: exits 143" test "$rc" -eq 143
+check "TERM during push: the lock is released" no_lock_left "$d"
 
 # --- permissions: raw git stash is denied, the wrapper is allowed -------------
 settings="$here/../dot/claude/settings.json"

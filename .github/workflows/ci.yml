@@ -86,6 +86,7 @@ jobs:
             bin/lib/gh-request-approval.sh \
             bin/lib/grant-gate.sh \
             bin/lib/issue-repo.sh \
+            bin/lib/wt-stash-lock.sh \
             githooks/post-merge \
             githooks/pre-commit \
             test/agent-quota.test.sh \

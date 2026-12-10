@@ -10,7 +10,8 @@
 # (checkout, rebase, bisect, rebase --update-refs), J-L use a git shim to fail
 # the worktree listing and to race the deletion, M covers slashed branch names,
 # N the local-main fallback base, O a same-named local ref shadowing the base.
-# U-W cover the refs/worktree/stash (git-wt-stash) guard.
+# U-W cover the refs/worktree/stash (git-wt-stash) guard, X-Z the lock it
+# shares with git-wt-stash.
 #
 # $GIT_REAP_GONE_BIN overrides the script under test, which is how the
 # discrimination check is run (point it at an older or mutated script).
@@ -792,6 +793,81 @@ if [ "$rc" -eq 0 ] && [ "$branch_left" = no ] && [ ! -d "$tmp/caseW/wt" ] && [ "
   ok "W: a stash only in the main working tree does not block reaping the target"
 else
   bad "W: rc=$rc branch_left=$branch_left main_stash=$main_stash worktree=$([ -d "$tmp/caseW/wt" ] && echo kept || echo gone)"
+  sed 's/^/  out| /' <<<"$out"
+fi
+
+# --- X-Z: the git-wt-stash lock ($common/git-wt-stash.lock) ------------------
+# X: a running holder -> reap waits, then stops with exit 1, nothing removed.
+read -r bare work < <(new_case caseX)
+merged_gone "$work"
+git -C "$work" worktree add -q "$tmp/caseX/wt" feat
+sleep 60 & live=$!
+mkdir "$work/.git/git-wt-stash.lock"; echo "$live" >"$work/.git/git-wt-stash.lock/pid"
+start=$SECONDS
+out="$(cd "$work" && "$src" feat 2>&1)"; rc=$?
+waited=$((SECONDS - start))
+branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
+holder=$(cat "$work/.git/git-wt-stash.lock/pid" 2>/dev/null)
+kill "$live" 2>/dev/null; wait "$live" 2>/dev/null
+if [ "$rc" -eq 1 ] && [ "$waited" -ge 4 ] && [ "$branch_left" = yes ] && [ -d "$tmp/caseX/wt" ] \
+   && [ "$holder" = "$live" ] \
+   && grep -q "pid $live" <<<"$out" \
+   && grep -q 'could not take the git-wt-stash lock' <<<"$out"; then
+  ok "X: a live git-wt-stash lock makes reap wait, then stop without removing anything"
+else
+  bad "X: rc=$rc waited=$waited branch_left=$branch_left holder=$holder worktree=$([ -d "$tmp/caseX/wt" ] && echo kept || echo gone)"
+  sed 's/^/  out| /' <<<"$out"
+fi
+
+# Y: the holder is no longer running -> the lock is reclaimed and reap proceeds.
+read -r bare work < <(new_case caseY)
+merged_gone "$work"
+git -C "$work" worktree add -q "$tmp/caseY/wt" feat
+sh -c 'exit 0' & dead=$!; wait "$dead"
+mkdir "$work/.git/git-wt-stash.lock"; echo "$dead" >"$work/.git/git-wt-stash.lock/pid"
+out="$(cd "$work" && "$src" feat 2>&1)"; rc=$?
+branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
+leftover=$(cd "$work/.git" && ls -d git-wt-stash.lock* 2>/dev/null)
+if [ "$rc" -eq 0 ] && [ "$branch_left" = no ] && [ ! -d "$tmp/caseY/wt" ] && [ -z "$leftover" ]; then
+  ok "Y: a stale git-wt-stash lock is reclaimed and the worktree is reaped"
+else
+  bad "Y: rc=$rc branch_left=$branch_left leftover=$leftover worktree=$([ -d "$tmp/caseY/wt" ] && echo kept || echo gone)"
+  sed 's/^/  out| /' <<<"$out"
+fi
+
+# Z: reap holds the lock at `git worktree remove` (the shim's parent is reap)
+# and releases it afterwards.
+read -r bare work < <(new_case caseZ)
+merged_gone "$work"
+git -C "$work" worktree add -q "$tmp/caseZ/wt" feat
+git -C "$work" fetch -q --prune
+# shellcheck disable=SC2016 # expanded by the shim
+out="$(cd "$work" && SHIM_HOOK='[ "$(cat "$(git rev-parse --git-common-dir)/git-wt-stash.lock/pid" 2>/dev/null)" = "$PPID" ] && echo held >"'"$tmp/caseZ/seen"'"' \
+  PATH="$tmp/shim:$PATH" "$src" --no-fetch feat 2>&1)"; rc=$?
+if [ "$rc" -eq 0 ] && [ "$(cat "$tmp/caseZ/seen" 2>/dev/null)" = held ] && [ ! -d "$tmp/caseZ/wt" ] \
+   && [ ! -e "$work/.git/git-wt-stash.lock" ]; then
+  ok "Z: the lock is held at git worktree remove and released afterwards"
+else
+  bad "Z: rc=$rc seen=$(cat "$tmp/caseZ/seen" 2>/dev/null) lock=$([ -e "$work/.git/git-wt-stash.lock" ] && echo left || echo gone)"
+  sed 's/^/  out| /' <<<"$out"
+fi
+
+# Z2: one sweep reaps two worktrees: the lock taken for the first is released
+# before the second takes it (holding it would wait on itself and stop).
+read -r bare work < <(new_case caseZ2)
+merged_gone "$work"
+# feat2 sits on the already merged commit, so it is [gone] and integrated too.
+git -C "$work" branch feat2 feat
+git -C "$work" push -q -u origin feat2
+git -C "$work" push -q origin --delete feat2
+git -C "$work" worktree add -q "$tmp/caseZ2/wt1" feat
+git -C "$work" worktree add -q "$tmp/caseZ2/wt2" feat2
+out="$(cd "$work" && "$src" 2>&1)"; rc=$?
+if [ "$rc" -eq 0 ] && [ ! -d "$tmp/caseZ2/wt1" ] && [ ! -d "$tmp/caseZ2/wt2" ] \
+   && grep -q 'reaped (2)' <<<"$out"; then
+  ok "Z2: one sweep reaps two worktrees, taking the lock for each in turn"
+else
+  bad "Z2: rc=$rc wt1=$([ -d "$tmp/caseZ2/wt1" ] && echo kept || echo gone) wt2=$([ -d "$tmp/caseZ2/wt2" ] && echo kept || echo gone)"
   sed 's/^/  out| /' <<<"$out"
 fi
 

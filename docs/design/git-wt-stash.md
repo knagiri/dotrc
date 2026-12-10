@@ -73,6 +73,38 @@ entry を ref ごと消さないためで、旧値が合わなければ git が�
 先に引くので、素の名前が `refs/heads/refs/worktree/stash` に解決されるのは worktree の ref が
 無いときに限るが、その場合に別の ref の reflog を stash として扱ってしまうため。reflog の読み取り失敗は 0 件として扱わず、失敗として止める。
 
+## 排他 lock
+
+push の照合から `drop` まで、pop / drop の再解決から削除まで、`git-reap-gone` の stash 確認から
+`git worktree remove` までは、それぞれ別々の git コマンドの並びである。間に別の session が
+入ると、push は相手の entry を drop し、pop / drop は index のずれた entry を消し、
+`git-reap-gone` は確認後に積まれた entry を worktree ごと消す。どれも検出されず exit 0 になる。
+これを塞ぐため、3 つの区間を同じ排他 lock の下で走らせる。
+
+lock は `$(git rev-parse --git-common-dir)/git-wt-stash.lock` のディレクトリで、`mkdir` の
+成否で取る（実装は `bin/lib/wt-stash-lock.sh`）。`flock` は util-linux にしか無く macOS で
+動かないので使わない。common git dir に置くのは、stash を共有する範囲（main checkout と全
+linked worktree）と lock の及ぶ範囲を揃えるため。
+
+- 取ったら中に自分の pid を書き、EXIT / INT / TERM の trap で消す
+- 取れなければ 0.1 秒間隔で 5 秒まで取り直す。それでも取れなければ何もせず exit 1 で、
+  holder の pid を stderr に出す
+- holder の pid が動いていない（`kill -0` でも `ps -p` でも見つからない）lock は stale として
+  回収する。lock dir を一意な名前へ `mv` で退避してから消し、取り直す。退避は 1 回の rename
+  なので、2 者が同時に回収しても動かせるのは片方だけになる。退避したものが、その間に別の
+  holder が取り直した lock だった場合は元へ戻す。`kill -0` だけで判定しないのは、他ユーザーの
+  プロセスには EPERM で失敗し、生きている holder を死んだと読むため
+- 生きている holder の lock と、pid がまだ書かれていない lock（`mkdir` から pid を書くまでの
+  間でありうる）は奪わない
+
+範囲は、push は全工程、pop / drop は対象の解決から削除まで、`git-reap-gone` は worktree ごとに
+stash 確認から `git worktree remove` まで。`list` / `show` / `apply` は ref を書き換えないので
+lock を取らない。
+
+この lock は `git-wt-stash` と `git-reap-gone` の間の取り決めで、git 自体は見ていない。人が素の
+`git stash` を使う場合や、`git update-ref` 等で ref を直接触る場合は lock の外である。push の
+`drop` 前の照合と pop / drop の再解決は、そうした変更を検出するためにそのまま残している。
+
 ## reflog の期限切れ
 
 reflog は既定で `gc.reflogExpire`（90 日）と `gc.reflogExpireUnreachable`（30 日）で期限切れになり、
@@ -91,7 +123,8 @@ repo の config が黙って書き換わる副作用になるので採らない�
 手で消した worktree に対する `git worktree prune` も、登録を消すときに `.git/worktrees/<id>` ごと
 `refs/worktree/stash` を消す。
 `bin/git-reap-gone` はそのため `refs/worktree/stash` が残る worktree を skip する
-（`docs/design/claude-tmux-worktree.md`「委譲 worktree の後片付け」の条件⑤）。作業 dir が無い
+（`docs/design/claude-tmux-worktree.md`「委譲 worktree の後片付け」の条件⑤）。確認から
+`git worktree remove` までは上の排他 lock を取るので、その間に `git-wt-stash push` は入らない。作業 dir が無い
 worktree も skip するが、その skip 理由は prune の前に
 `git reflog show worktrees/<id>/refs/worktree/stash` で中身を確かめるよう案内する。`<id>` は
 `$(git rev-parse --git-common-dir)/worktrees/` 下で、`gitdir` ファイルが作業 dir の `.git` を指す
@@ -112,18 +145,19 @@ worktree も skip するが、その skip 理由は prune の前に
   判定になる。`sh -c 'git stash …'` や git alias も一致しない。共有スタックに entry が常駐
   しないのは正常終了した push の一時 entry に限る。人が生の `git stash` で積んだ entry と、race・
   失敗で残ったコピーは共有されたまま残る。
-- push の手順 2 の照合から 4 の `drop` までと、pop / drop の再解決から削除までは別々の git
-  コマンドで、その間に別 session が積む窓が残る。push では窓に入られると、相手の entry を drop
-  しうる。pop / drop では index がずれた entry を消しうる。「drop しない」「消さない」は照合した
-  時点の保証であり、窓は閉じない（直列化は範囲外）。stderr で回収できるのは照合で検出した不一致
-  に限り、窓の中で起きた取り違えは検出されず exit 0 になる。push が出す `git stash drop` の行は
-  落とした commit を示すので、自分の entry でなければ手がかりになる。それ以外で窓で失われた
-  ものは `git fsck --unreachable` 等で探すしかない。
+- 排他 lock が除外するのは `git-wt-stash` と `git-reap-gone` 同士だけである。人が素の
+  `git stash` を使う場合（deny の外の経路を含む）は lock の外で、push の照合から `drop` まで、
+  pop / drop の再解決から削除まで、`git-reap-gone` の stash 確認から `git worktree remove` までの
+  間に入られうる。照合で検出できた不一致は stderr に出るが、間に入った変更の取り違えは検出されず
+  exit 0 になりうる。push が出す `git stash drop` の行は落とした commit を示すので、自分の entry
+  でなければ手がかりになる。それ以外で失われたものは `git fsck --unreachable` 等で探すしかない。
+- lock の holder が死んだと判定できるのは pid が動いていないときだけである。pid が別のプロセスに
+  再利用されていると stale として回収できず、5 秒待って exit 1 になる。holder が `mkdir` と pid の
+  書き込みの間で死んだ lock も同じで、どちらも stderr に lock dir のパスが出るので、動いている
+  `git-wt-stash` / `git-reap-gone` が無いことを確かめて手で消す。
 - reflog の期限切れ対策は global git config に依る。`dot/git/config` が展開されていない環境
   （別マシン・CI・HOME の違う実行環境）では効かず、期限を過ぎた entry は `git gc` で黙って
   消える。`git reflog expire --expire=<time>` のように期限を明示すると config は上書きされる。
-- `git-reap-gone` の条件⑤は確認した時点の状態である。確認と `git worktree remove` の間に完了した
-  push は守らないので、後片付けと stash 操作は並行させない前提になる。
 - entry が守られるのは `git-reap-gone` を通る経路だけである。それ以外の削除経路（手作業の
   `git worktree remove` / `prune`、ツールによる自動片付け等）は条件⑤を通らないので、消す前に
   `git-wt-stash list` で残りを確認する。
