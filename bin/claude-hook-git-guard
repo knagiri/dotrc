@@ -23,8 +23,9 @@
 #     `git stash` pass. An entry that does not resolve passes too: git fails on
 #     its own and nothing is taken.
 #
-#   git switch -c|-C|--create|--force-create <name>, git checkout -b|-B <name>
-#     (also the glued forms -c<name> / --create=<name> / -b<name>)
+#   git switch -c|-C|--create|--force-create|--orphan <name>,
+#   git checkout -b|-B|--orphan <name>
+#     (also the glued forms -c<name> / --create=<name> / --orphan=<name> / -b<name>)
 #     Creating a branch in the main working tree leaves the main checkout on
 #     another branch with the changes that follow. The target dir is a main
 #     working tree when `git rev-parse --path-format=absolute --git-common-dir
@@ -41,7 +42,7 @@
 #     editing straight on the main working tree's branch without creating one
 #     is not caught here.
 #
-# Decisions: when one call has both, deny wins over ask, and the reasons shown
+# Decisions: when one call has both a deny and an ask, deny wins over ask, and the reasons shown
 # are those of the winning decision only.
 #
 # Detection is deliberately naive: the aim is catching accidental calls, not an
@@ -59,18 +60,24 @@
 # wrapper's `env -C <dir>`: the target stays the cwd moved by git's own -C.
 # Also not seen: `sh -c`, git aliases, wrappers such as make, shell keywords
 # (if, !, {) before git, a git after a single & or |&, a git right after an
-# opening ( , an option between stash and its subcommand (`git stash --quiet
-# pop`), and a subcommand with a & glued to it (`pop&`).
+# opening ( , and, for stash, an option between stash and its subcommand
+# (`git stash --quiet pop`) and a subcommand with a & glued to it (`pop&`).
 # Text inside quotes can be seen (a commit message line reading
-# `git stash pop`). That is accepted: nothing is taken in that case, and a hit
-# is denied only when git says the target entry belongs to another branch or
-# cannot say who owns it (or the target dir cannot be resolved).
+# `git stash pop`). That is accepted. For stash, nothing is taken in that case,
+# and a hit is denied only when git says the target entry belongs to another
+# branch or cannot say who owns it (or the target dir cannot be resolved). For
+# branch creation, a line inside quotes (`git commit -m "x<newline>git switch
+# -c foo"`) in a main working tree is asked about unconditionally; a false hit
+# only costs an approval prompt and takes nothing, so it is accepted.
 #
 # Output: a PreToolUse hookSpecificOutput JSON object on stdout when a call is
-# denied or asked about, nothing otherwise, exit 0. A missing prerequisite (jq or git) prints
-# one line to stderr and exits 1 (a non-blocking error, so the call proceeds but the
-# transcript shows it). An unreadable input or a case that cannot be judged
-# otherwise passes silently; set -u aborts exit non-zero.
+# denied or asked about, nothing otherwise, exit 0. A deny reason is shown to
+# Claude; an ask reason is shown to the user in the permission prompt (Claude
+# reads it only when a -p run rejects the prompt, as a tool result). A missing
+# prerequisite (jq or git) prints one line to stderr and exits 1 (a
+# non-blocking error, so the call proceeds but the transcript shows it). An
+# unreadable input or a case that cannot be judged otherwise passes silently;
+# set -u aborts exit non-zero.
 set -u
 
 decision=""
@@ -178,7 +185,7 @@ check_stash_clear() { # <dir>
   fi
 }
 
-hint_branch='main working tree でブランチを作ろうとしている。commit を伴う変更（doc を含む）は既定で worktree へ委譲する: WHAT/HOW が確定していれば delegate-to-worktree、ユーザーと対話しながら詰める段なら `claude-worktree <name> -b <branch>`（add-only）で作りユーザーに /cd を頼む。ユーザーが「この場でやって」と明示したときだけ承認して進める（session-scope.md §5）。'
+hint_branch='main working tree でブランチを作ろうとしている。commit を伴う変更（doc を含む）は既定で worktree へ委譲する（WHAT/HOW が確定していれば delegate-to-worktree、詰める段なら claude-worktree <name> -b <branch> で作って /cd）。この場で進めると明示した作業でなければ拒否して委譲を指示する（session-scope.md §5）。'
 
 check_branch_create() { # <dir> <switch|checkout> <args...>
   local dir="$1" cmd="$2" a hit="" common gitdir
@@ -187,6 +194,7 @@ check_branch_create() { # <dir> <switch|checkout> <args...>
     [ "$a" = -- ] && break
     case "$cmd:$a" in
       switch:-[cC]|switch:--create|switch:--force-create|switch:-[cC]?*|switch:--create=*|switch:--force-create=*|\
+      switch:--orphan|switch:--orphan=*|checkout:--orphan|checkout:--orphan=*|\
       checkout:-[bB]|checkout:-[bB]?*) hit="$a"; break ;;
     esac
   done
