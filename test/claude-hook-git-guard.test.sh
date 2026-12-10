@@ -313,7 +313,7 @@ expect "branch: submodule checkout -> ask" ask "$bm/smod" "git switch -c foo"
 reason="$(jq -n --arg c "git switch -c foo" --arg d "$bm" '{tool_name:"Bash",tool_input:{command:$c},cwd:$d}' \
   | "$src" | jq -r '.hookSpecificOutput.permissionDecisionReason')"
 case "$reason" in
-  *"main working tree"*delegate-to-worktree*claude-worktree*"main checkout での作業を名指ししたときだけ"*) echo "ok: branch: ask reason names delegation first" ;;
+  *"main working tree"*"一手の修正"*delegate-to-worktree*claude-worktree*"main checkout での作業を名指ししたときだけ"*"この場で"*"場所の許可ではない"*"worktree へ移らせる"*) echo "ok: branch: ask reason names delegation and main-only approval" ;;
   *) echo "FAIL: branch: ask reason: $reason"; fail=1 ;;
 esac
 
@@ -322,13 +322,13 @@ echo x >>"$bw/init.txt"; git -C "$bw" stash push -q -m featb-entry
 out="$(jq -n --arg c "git switch -c foo; git stash pop" --arg d "$bm" '{tool_name:"Bash",tool_input:{command:$c},cwd:$d}' | "$src")"
 d="$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")"
 r="$(jq -r '.hookSpecificOutput.permissionDecisionReason' <<<"$out")"
-if [ "$d" = deny ] && [[ $r == *"git stash pop を止めた"* ]] && [[ $r != *"main checkout での作業を名指ししたときだけ"* ]]; then
+if [ "$d" = deny ] && [[ $r == *"git stash pop を止めた"* ]] && [[ $r != *"を確認する:"* ]]; then
   echo "ok: branch: ask then deny in one call -> deny only"
 else echo "FAIL: branch: ask+deny (got $d / $r)"; fail=1; fi
 out="$(jq -n --arg c "git stash pop; git checkout -b foo" --arg d "$bm" '{tool_name:"Bash",tool_input:{command:$c},cwd:$d}' | "$src")"
 d="$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out")"
 r="$(jq -r '.hookSpecificOutput.permissionDecisionReason' <<<"$out")"
-if [ "$d" = deny ] && [[ $r == *"git stash pop を止めた"* ]] && [[ $r != *"main checkout での作業を名指ししたときだけ"* ]]; then
+if [ "$d" = deny ] && [[ $r == *"git stash pop を止めた"* ]] && [[ $r != *"を確認する:"* ]]; then
   echo "ok: branch: deny then ask in one call -> deny only"
 else echo "FAIL: branch: deny+ask (got $d / $r)"; fail=1; fi
 
