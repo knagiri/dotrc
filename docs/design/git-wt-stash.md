@@ -47,8 +47,10 @@ push はこの状態を検出したら何も積まず exit 1 で、commit を st
 N を取る `show` / `pop` / `apply` / `drop` も同じ commit を stderr に出す。
 
 `git stash push` の後から entry を per-worktree ref へ写し終えるまでの間に INT / TERM を受けると、
-変更は共有スタックにだけ残る。push はその区間に trap を張り、印と「共有スタックに残っている」旨を
-stderr に出して 130 / 143 で終わる。
+区間のどこで止まったかにより、変更は共有スタックにだけ、または per-worktree ref にもある
+（`update-ref` の後は両方にあり、`git stash drop` の後は per-worktree ref にだけある）。push は
+その区間に trap を張り、印と「共有スタックに残っている可能性がある」旨を stderr に出して
+130 / 143 で終わる。
 
 ## pop / drop
 
