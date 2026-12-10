@@ -138,10 +138,8 @@ diff と変更ファイル一覧を書く）が toolkit 側へ渡す範囲が同
   `codex-review: variant: <版>` 行に残る（失敗は stdout に何も出さないので、ここに残さないと
   枠切れのような失敗を版ごとに数えられない）
 - **独立性の不変条件は codex にも掛かる。** author の意図・HOW・担当領域は渡さず、例外は無い。
-  codex へ送る入力は PR の title・base・head・diff（`--since` 時は増分）と、
-  観点の定義・規約ファイルに限る。`--increment` の出力先 `<dir>` は書き出し先であり、受け付けるのは
-  一時ディレクトリ（`/tmp` と `$HOME/.claude/jobs`）の下に限る。`TMPDIR` 等の env から基準を取らないのは、
-  呼び出し側が `~/.config` のような場所へ向けられるため
+  codex へ渡す入力（送るか読ませるか）は PR の title・base・head・diff（`--since` 時は増分）と、
+  観点の定義・規約ファイルに限る。
 
 既知の限界: 読める範囲は絞ったが、checkout と規約は読める。PR の title や diff に仕込まれた指示で
 codex がそれらの中身を findings に書く経路は残り、findings はレビュー役を経て PR 上の記録へ写りうる。
@@ -151,15 +149,16 @@ codex の release dir は `~/.codex` 配下にありうるので、その dir �
 `auth.json` 等は読めない。codex 自身は sandbox の外で自分の認証情報を読むので、この絞り込みの対象ではない。
 `command -v codex` が codex 本体でなく wrapper script に解決され、実体の binary が readable root の外に
 ある環境では、sandbox が codex を起動できず preflight で止まる（黙って広げはしない）。
-`--increment` の出力先の制限は、任意のパスへ書かせない摩擦であって、硬い境界ではない。`~/.claude/jobs` は
+`--increment` の出力先 `<dir>` は書き出し先であり、受け付けるのは一時ディレクトリ（`/tmp` と
+`$HOME/.claude/jobs`）の下に限る。`TMPDIR` 等の env から基準を取らないのは、呼び出し側が `~/.config`
+のような場所へ向けられるため。この制限は、任意のパスへ書かせない摩擦であって、硬い境界ではない。`~/.claude/jobs` は
 `CLAUDE_CONFIG_DIR` 未設定時の job の既定の置き場で、設定されていれば `/tmp` を使う。
 
 もう 1 つ、観点の定義を読む plugin ディレクトリは env の 2 入力で変えられる。`CODEX_REVIEW_PLUGIN_ROOT`
 を設定すると（`installed_plugins.json` が無いときに限る）`<dir>/<version>/agents/<観点>.md` が読まれる。`CLAUDE_CONFIG_DIR` を設定すると
 `<config>/plugins/installed_plugins.json` の user scope の `installPath`（任意の絶対パスを取れる）か、そのファイルが無ければ既定の cache が
 使われ、`<installPath>/agents/<観点>.md` が codex へ送られうる。環境を制御できる呼び出し側には、どちらの
-入力でも任意のファイルを送る経路が残る。一時ディレクトリの基準を固定しても、これらの入力は塞がっていない。
-同じ 2 入力は sandbox で読める dir（plugin dir と `<config>` の規約）も選べる。
+入力でも任意のファイルを送る経路が残る。同じ 2 入力は sandbox で読める dir（plugin dir と `<config>` の規約）も選べる。
 
 また、head と base が取得の前後で一致しても、diff がその版のものとは限らない。head が A→B→A と動く
 場合や、GitHub が push の後で diff を非同期に再計算する間は、前後の値が同じまま diff が別の版でありうる。

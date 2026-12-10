@@ -14,10 +14,12 @@ set -euo pipefail
 #   agent-review-once --increment <PR#> <sha> <dir>
 #
 # Safety boundaries (modeled on bin/codex-review):
-# - Allowlist surface: callers only pass a numeric PR number or a file under
-#   /tmp or $HOME/.claude/jobs (<brief-file>, --increment <dir>).
-#   Caller files are opened once on fd 3 and checked via /proc/self/fd/3 before
-#   copying, preventing TOCTOU symlink swaps.
+# - Allowlist surface: callers only pass a numeric PR number, a <brief-file>
+#   under /tmp or $HOME/.claude/jobs, and an --increment <dir> output dir
+#   under the same roots.
+#   <brief-file> is opened once on fd 3 and checked via /proc/self/fd/3 before
+#   copying, preventing TOCTOU symlink swaps. --increment <dir> is a write
+#   target (nothing is copied): its resolved path is checked with under_temp_root.
 # - PR body is never fetched or passed; untrusted PR data (title + diff) and
 #   briefs are wrapped in per-run random BEGIN/END markers.
 # - Target agent runs isolated from caller session env and agent-queue tracking

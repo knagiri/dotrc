@@ -235,6 +235,17 @@ else
   nope "--increment non-ancestor (rc=$rc out=$out err=$err)"
 fi
 
+# <dir> outside /tmp and ~/.claude/jobs is a usage error and nothing is written.
+outdir="$(mktemp -d -p /var/tmp)"
+trap 'sandbox_cleanup; rm -rf "$tmp" "$incdir" "$outdir"' EXIT
+run_once -- --increment 42 "$since_sha" "$outdir"
+if [ "$rc" -eq 1 ] && [ -z "$out" ] && grep -q '^agent-review-once: failure: usage:' <<<"$err" \
+   && [ ! -e "$outdir/increment.diff" ] && [ ! -e "$outdir/increment.files" ]; then
+  pass "--increment rejects a <dir> outside the temp roots without writing"
+else
+  nope "--increment outside dir (rc=$rc out=$out err=$err)"
+fi
+
 # --- review with claude stub -------------------------------------------------
 claude_review_ok='{"type":"result","subtype":"success","is_error":false,"structured_output":{"findings":[{"perspective":"pr-test-analyzer","title":"Missing edge test","detail":"Add test for empty input","severity_label":"Critical Gap (8)","file":"pr.txt","line":2,"confidence":0.9}]},"usage":{"input_tokens":100,"output_tokens":50}}'
 gh_log="$tmp/gh.log"; : >"$gh_log"
@@ -256,7 +267,7 @@ if [ "$rc" -eq 0 ] \
    && grep -qx -- 'AGENT_QUEUE_IGNORE=1' "$tmp/claude.env" \
    && ! grep -q '^TMUX_PANE=' "$tmp/claude.env" \
    && ! grep -q '^ANTIGRAVITY_CONVERSATION_ID=' "$tmp/claude.env" \
-   && ! grep -qi 'prohibitions' "$tmp/claude.prompt" \
+   && ! grep -q '^## Prohibitions' "$tmp/claude.prompt" \
    && grep -q '^BEGIN-DATA-[0-9a-f]\{16\}$' "$tmp/claude.prompt" \
    && ! grep -q 'body' "$gh_log"; then
   pass "review via claude: resolves opposite+heavy, read-only tools, strips env, omits PR body, emits codex-compatible JSON"

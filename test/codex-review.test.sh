@@ -185,7 +185,7 @@ CODEX_STUB_OUT="$good" run 42 code-reviewer "$work/extra-arg"
 # --new-dir and --increment <dir> tests below.
 outhome="$(mktemp -d -p /var/tmp)"
 trap 'sandbox_cleanup; rm -rf "$work" "$outhome"' EXIT
-mkdir -p "$outhome/.claude/jobs/j1/tmp" "$outhome/.claude/jobs-x" "$outhome/cfg/jobs/x"
+mkdir -p "$outhome/.claude/jobs/j1/tmp"
 
 GH_FAIL=1 CODEX_STUB_OUT="$good" run 42 code-reviewer
 [ "$rc" = 2 ] && ! codex_ran && [ ! -s "$out" ] && ok "gh failure exits 2 without running codex" || ng "gh failure"
@@ -804,6 +804,7 @@ new_dir CLAUDE_JOB_DIR="$outhome/.claude/jobs/j2"
 jobtmp="$(readlink -f "$outhome/.claude/jobs/j2")/tmp"
 [ "$rc" = 0 ] && [ "$(wc -l <"$out")" = 1 ] && nd_made_in "$jobtmp" && ! codex_ran && [ ! -s "$work/stderr" ] \
   && ok "--new-dir creates the dir under <CLAUDE_JOB_DIR>/tmp" || ng "new-dir job dir: $nd"
+nd_inc="$nd"  # reused as an --increment <dir> in the --increment section
 nd1="$nd"; new_dir CLAUDE_JOB_DIR="$outhome/.claude/jobs/j2"
 [ "$rc" = 0 ] && nd_made_in "$jobtmp" && [ "$nd" != "$nd1" ] && ok "--new-dir makes a new dir each run" || ng "new-dir fresh"
 # A CLAUDE_JOB_DIR reached through a symlink: the printed path is the resolved one.
@@ -1126,12 +1127,9 @@ git -C "$srepo" config diff.noprefix true
 GH_FAIL_DIFF=1 run_since 42 code-reviewer --since "$c1"
 git -C "$srepo" config --unset diff.noprefix
 [ "$rc" = 0 ] && has INC_BODY && ok "--since does not call gh pr diff and ignores diff.noprefix" || ng "local diff"
-# Argument placement: before the positionals, and after them.
+# Argument placement: before the positionals (after them is the cases above).
 run_since --since "$c1" 42 code-reviewer
 [ "$rc" = 0 ] && jq -e '.since != null and .pr == 42' "$out" >/dev/null && ok "--since may come before the positionals" || ng "since first"
-run_since 42 code-reviewer --since "$c1"
-[ "$rc" = 0 ] && jq -e '.since != null' "$out" >/dev/null \
-  && ok "--since may come after the positionals" || ng "since last"
 pushd "$srepo" >/dev/null || exit 1
 CODEX_STUB_OUT="$good" run --new-dir
 popd >/dev/null || exit 1
@@ -1207,22 +1205,31 @@ for bad in "42 $side $inc:7" "42 zzzzzzz $inc:1" "42 $c1 $work/nodir:1" "42 $c1 
   [ "$rc" = "${bad##*:}" ] && [ ! -e "$inc/increment.diff" ] && ! codex_ran && ok "--increment ${bad%:*} exits ${bad##*:}" || ng "--increment $bad"
 done
 # <dir> must be under /tmp or $HOME/.claude/jobs (HOME here is outside /tmp so
-# the jobs root is tested on its own). A readable dir in the checkout is refused.
-git_c update-ref refs/remotes/origin/main "$base2"
-run_inc 42 "$c1" "$here"
-[ "$rc" = 1 ] && [ ! -e "$here/increment.diff" ] && ok "--increment <dir> outside the temp roots is rejected" || ng "inc outside"
-TMPDIR="$here" CLAUDE_JOB_DIR="$here" run_inc 42 "$c1" "$here"
-[ "$rc" = 1 ] && [ ! -e "$here/increment.diff" ] && ok "TMPDIR / CLAUDE_JOB_DIR do not widen the --increment roots" || ng "inc env roots"
+# the jobs root is tested on its own). The rejected dirs are outside the
+# checkout, so a broken guard cannot write into tracked files.
+outside="$outhome/outside"; mkdir -p "$outside"
+mkdir -p "$outhome/.claude/jobs-x" "$outhome/cfg/jobs/x"
+# rejected_inc <name> <dir>: the last run_inc was refused as usage and wrote nothing into <dir>.
+rejected_inc() {
+  [ "$rc" = 1 ] && kind_is usage && [ ! -e "$2/increment.diff" ] && ok "$1" || ng "$1"
+}
+run_inc 42 "$c1" "$outside"
+rejected_inc "--increment <dir> outside the temp roots is rejected" "$outside"
+# The env roots are the dir's parent: widening the roots by TMPDIR / CLAUDE_JOB_DIR would accept it.
+TMPDIR="$outhome" CLAUDE_JOB_DIR="$outhome" run_inc 42 "$c1" "$outside"
+rejected_inc "TMPDIR / CLAUDE_JOB_DIR do not widen the --increment roots" "$outside"
 HOME="$outhome" run_inc 42 "$c1" "$outhome/.claude/jobs/j1/tmp"
 [ "$rc" = 0 ] && [ -s "$outhome/.claude/jobs/j1/tmp/increment.diff" ] && ok "--increment <dir> under ~/.claude/jobs is accepted" || ng "inc jobs root"
+# A dir made by --new-dir is accepted as the --increment <dir>.
+HOME="$outhome" run_inc 42 "$c1" "$nd_inc"
+[ "$rc" = 0 ] && [ -s "$nd_inc/increment.diff" ] && ok "a --new-dir dir is accepted as the --increment <dir>" || ng "inc new-dir dir"
 HOME="$outhome" run_inc 42 "$c1" "$outhome/.claude/jobs-x"
-[ "$rc" = 1 ] && ok "a sibling sharing the jobs root as a name prefix is rejected" || ng "prefix sibling"
+rejected_inc "a sibling sharing the jobs root as a name prefix is rejected" "$outhome/.claude/jobs-x"
 HOME="$outhome" CLAUDE_CONFIG_DIR="$outhome/cfg" run_inc 42 "$c1" "$outhome/cfg/jobs/x"
-[ "$rc" = 1 ] && ok "<CLAUDE_CONFIG_DIR>/jobs is not an accepted root" || ng "config-dir jobs root"
-ln -s "$here" "$work/link-out"
+rejected_inc "<CLAUDE_CONFIG_DIR>/jobs is not an accepted root" "$outhome/cfg/jobs/x"
+ln -s "$outside" "$work/link-out"
 run_inc 42 "$c1" "$work/link-out"
-[ "$rc" = 1 ] && [ ! -e "$here/increment.diff" ] && ok "--increment <dir> symlinked outside the temp roots is rejected" || ng "inc symlink escape"
-git_c update-ref refs/remotes/origin/main "$c1"
+rejected_inc "--increment <dir> symlinked outside the temp roots is rejected" "$outside"
 run_inc 42 "$c1" "$inc" extra
 [ "$rc" = 1 ] && ok "--increment with a fifth argument is bad arguments" || ng "--increment extra"
 # The base branch must be known to the checkout (nothing is fetched).

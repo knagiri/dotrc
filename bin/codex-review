@@ -72,7 +72,8 @@ set -euo pipefail
 # --increment <PR#> <sha> <dir> computes that increment and writes it, without
 # running codex: <dir>/increment.diff (the diff) and <dir>/increment.files (its
 # changed paths, one per line, `git diff --name-only`). <dir> must be an existing
-# directory under /tmp or ~/.claude/jobs (a dir made by --new-dir always is). It
+# directory under /tmp or ~/.claude/jobs (a dir made by --new-dir always is; the
+# roots are not read from TMPDIR / CLAUDE_JOB_DIR / CLAUDE_CONFIG_DIR). It
 # resolves <sha> like --since and prints nothing on stdout. Exit 0: the increment
 # is non-empty and both files are written. Exit 8: the increment is empty (not a
 # failure; stderr ends with `codex-review: increment: empty`, and neither file
@@ -274,9 +275,7 @@ set -euo pipefail
 # through either. The scoped variant also sends local files: only convention
 # files under the checkout root and rules under <config>/rules/ (see "Prompt
 # variant"), so CLAUDE_CONFIG_DIR can also choose which rules go. For the same
-# reason those two inputs choose dirs the sandbox may read (see "Sandbox"). The
-# temp roots (/tmp, $HOME/.claude/jobs) are not read from the environment, but
-# that is not the same as being unaffected by it (see CLAUDE_CONFIG_DIR below).
+# reason those two inputs choose dirs the sandbox may read (see "Sandbox").
 #
 # Environment:
 #   CODEX_REVIEW_PLUGIN_ROOT  directory holding the plugin's version dirs; used
