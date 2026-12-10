@@ -775,18 +775,27 @@ fi
 # pass the gate and delete feat.
 read -r bare work < <(new_case caseN3)
 merged_gone "$work"
+# A second merged [gone] branch, so "every branch" is checked, not just the first.
+git -C "$work" branch feat2 feat
+git -C "$work" push -q -u origin feat2
+git -C "$work" push -q origin --delete feat2
 git -C "$work" fetch -q --prune
-git -C "$work" checkout -q -b other origin/main
+# --no-track: an upstream of origin/main would make other [gone] too.
+git -C "$work" checkout -q --no-track -b other origin/main
 git -C "$work" symbolic-ref --delete refs/remotes/origin/HEAD
 git -C "$work" update-ref -d refs/remotes/origin/main
 git -C "$work" branch -q -D main
 out="$(cd "$work" && "$src" --no-fetch 2>&1)"; rc=$?
 branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
-if [ "$rc" -eq 0 ] && [ "$branch_left" = yes ] && grep -q 'reaped (0)' <<<"$out" \
-   && grep -q 'feat  -- cannot resolve integration base' <<<"$out"; then
+branch2_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat2 >/dev/null && echo yes || echo no)
+if [ "$rc" -eq 0 ] && [ "$branch_left" = yes ] && [ "$branch2_left" = yes ] \
+   && grep -q 'reaped (0)' <<<"$out" && grep -q '^skipped (2):' <<<"$out" \
+   && grep -q '^  feat  -- cannot resolve integration base' <<<"$out" \
+   && grep -q '^  feat2  -- cannot resolve integration base' <<<"$out" \
+   && ! grep -q '^git-reap-gone: base:' <<<"$out"; then
   ok "N3: with no resolvable base, every [gone] branch is skipped"
 else
-  bad "N3: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
+  bad "N3: rc=$rc branch_left=$branch_left branch2_left=$branch2_left"; sed 's/^/  out| /' <<<"$out"
 fi
 
 # --- O: a local branch named like the base must not shadow it ----------------
