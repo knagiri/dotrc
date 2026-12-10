@@ -12,6 +12,12 @@
 #   AGENT_ROLE_SECOND_OPINION   default: opposite
 #   AGENT_ROLE_CRAWL            default: agy
 #   AGENT_ROLE_SPINOFF          default: inherit
+#   AGENT_MODEL_CLAUDE_HEAVY    default: opus
+#   AGENT_MODEL_CLAUDE_STANDARD default: sonnet
+#   AGENT_MODEL_CLAUDE_LIGHT    default: haiku
+#   AGENT_MODEL_AGY_HEAVY       default: gemini-4-neon-high
+#   AGENT_MODEL_AGY_STANDARD    default: gemini-4-carbon-high
+#   AGENT_MODEL_AGY_LIGHT       default: gemini-4-carbon-low
 #
 # Allowed values for AGENT_ROLE_<ROLE>: claude | agy | inherit | opposite.
 # Allowed values for AGENT_DEFAULT and an explicit --agent override: claude | agy.
@@ -25,8 +31,15 @@
 #      - opposite: inverse of caller, else AGENT_DEFAULT
 #   3. AGENT_DEFAULT (default: claude).
 #
-# Any unrecognized role name, agent value, or config read error prints a
-# diagnostic to stderr and returns 2.
+# Resolution in `agent_resolve_model <agent> <tier-or-name>`:
+#   - <agent> must be claude or agy; <tier-or-name> must be non-empty.
+#   - Tier names (`heavy` | `standard` | `light`) resolve via
+#     `dotrc_config AGENT_MODEL_<AGENT>_<TIER> <builtin-default>`.
+#   - Any other non-empty string is treated as a concrete model name / alias
+#     and returned verbatim.
+#
+# Any unrecognized role name, agent value, empty model, or config read error
+# prints a diagnostic to stderr and returns 2.
 
 # shellcheck source=bin/lib/dotrc-config.sh
 . "$(dirname "${BASH_SOURCE[0]}")/dotrc-config.sh"
@@ -124,4 +137,29 @@ agent_resolve_role() {
       return 2
       ;;
   esac
+}
+
+agent_resolve_model() {
+  local agent="${1-}" spec="${2-}" key def
+  if ! agent_is_valid "$agent"; then
+    echo "agent_resolve_model: invalid agent (want claude or agy): $agent" >&2
+    return 2
+  fi
+  if [ -z "$spec" ]; then
+    echo "agent_resolve_model: model tier or name must be non-empty" >&2
+    return 2
+  fi
+  case "${agent}:${spec}" in
+    claude:heavy)    key="AGENT_MODEL_CLAUDE_HEAVY";    def="opus" ;;
+    claude:standard) key="AGENT_MODEL_CLAUDE_STANDARD"; def="sonnet" ;;
+    claude:light)    key="AGENT_MODEL_CLAUDE_LIGHT";    def="haiku" ;;
+    agy:heavy)       key="AGENT_MODEL_AGY_HEAVY";       def="gemini-4-neon-high" ;;
+    agy:standard)    key="AGENT_MODEL_AGY_STANDARD";    def="gemini-4-carbon-high" ;;
+    agy:light)       key="AGENT_MODEL_AGY_LIGHT";       def="gemini-4-carbon-low" ;;
+    *)
+      printf '%s\n' "$spec"
+      return 0
+      ;;
+  esac
+  dotrc_config "$key" "$def"
 }

@@ -1681,4 +1681,36 @@ else
   echo "FAIL: nameless Claude -> agy rc=$rc out=$out"; sed 's/^/  argv| /' "$nameless_agy_log" 2>/dev/null; fail=1
 fi
 
+# Model tier resolution: --model heavy resolves per target agent.
+tier_bin="$tmp/tier-bin"
+mkdir -p "$tier_bin"
+cat >"$tier_bin/claude" <<'EOF'
+#!/usr/bin/env bash
+if [ "$1" = agents ]; then printf '[]\n'; exit 0; fi
+printf '%s\n' "$@" >"$TIER_CLAUDE_LOG"
+printf 'backgrounded · abcd1234\n'
+EOF
+chmod +x "$tier_bin/claude"
+tier_claude_log="$tmp/tier-claude.log"
+out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE AGENT_MODEL_CLAUDE_HEAVY
+  export PATH="$tier_bin:$stubbin:$PATH" TIER_CLAUDE_LOG="$tier_claude_log" CLAUDE_STUB_ROSTER="$emptyroster"
+  "$wt" --agent claude --model heavy tierclaude -- "task"; } 2>&1)"; rc=$?
+if [ "$rc" -eq 0 ] && grep -A1 -Fx -- '--model' "$tier_claude_log" | grep -Fxq 'opus' \
+   && grep -q '^model    : opus$' <<<"$out"; then
+  echo "ok: --agent claude --model heavy resolves to opus"
+else
+  echo "FAIL: claude tier resolution rc=$rc out=$out"; sed 's/^/  argv| /' "$tier_claude_log" 2>/dev/null; fail=1
+fi
+
+tier_agy_log="$tmp/tier-agy.log"
+out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE AGENT_MODEL_AGY_HEAVY
+  export PATH="$stubbin:$PATH" TMUX_STUB_LOG="$tier_agy_log" CLAUDE_STUB_ROSTER="$emptyroster"
+  "$wt" --agent agy --model heavy tieragy -- "task"; } 2>&1)"; rc=$?
+if [ "$rc" -eq 0 ] && grep -A1 -Fx -- '--model' "$tier_agy_log" | grep -Fxq 'gemini-4-neon-high' \
+   && grep -q '^model    : gemini-4-neon-high$' <<<"$out"; then
+  echo "ok: --agent agy --model heavy resolves to gemini-4-neon-high"
+else
+  echo "FAIL: agy tier resolution rc=$rc out=$out"; sed 's/^/  argv| /' "$tier_agy_log" 2>/dev/null; fail=1
+fi
+
 exit "$fail"
