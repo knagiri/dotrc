@@ -41,6 +41,7 @@ out="$(TMUX_ARGS_FILE="$stubdir/args" TMUX_ENV_FILE="$stubdir/outer.env" \
   CLAUDE_CODE_SESSION_ID="" ANTIGRAVITY_CONVERSATION_ID="" \
   PATH="$stubdir:$PATH" "$script" 42 2>&1)"; rc=$?
 launchcmd="$(sed -n '/^\[-c\]$/{n;s/^\[\(.*\)\]$/\1/p;}' "$stubdir/args" | tail -n1)"
+case1_launchcmd="$launchcmd"
 logarg="$(sed -n '/^\[bash\]$/{n;s/^\[\(.*\)\]$/\1/p;}' "$stubdir/args" | tail -n1)"
 promptarg="$(sed -n 's/^\[\(.*\)\]$/\1/p' "$stubdir/args" | tail -n1)"
 if [ "$rc" -eq 0 ] \
@@ -48,7 +49,7 @@ if [ "$rc" -eq 0 ] \
   && grep -qxF '[review-pr42]' "$stubdir/args" \
   && grep -qxF '[bash]' "$stubdir/args" \
   && grep -qxF '[-c]' "$stubdir/args" \
-  && [ "$launchcmd" = 'set -o pipefail; log="$1"; shift; "$@" 2>&1 | tee -- "$log"' ] \
+  && [ "$launchcmd" = 'set -o pipefail; log="$1"; shift; rc=0; "$@" 2>&1 | tee -- "$log" || rc=$?; if [ "$rc" -ne 0 ]; then printf "[agent-review] exited with status %s\n" "$rc" >>"$log" 2>/dev/null || true; fi; exit "$rc"' ] \
   && grep -qxF '[env]' "$stubdir/args" \
   && grep -qxF '[MISE_ENV]' "$stubdir/args" \
   && grep -qxF '[TMUX_PANE]' "$stubdir/args" \
@@ -147,12 +148,17 @@ fi
 TMUX="fake" PATH="$stubdir:$PATH" "$agentscript" --agent bogus 42 >/dev/null 2>&1; [ $? -ne 0 ] \
   && echo "ok: invalid --agent fails" || { echo "FAIL: invalid --agent should exit non-zero"; fail=1; }
 
-# Case 10: actual inner bash -c propagates non-zero exit code via pipefail and tees stderr to log.
+# Case 10: actual inner bash -c captured from Case 1 propagates non-zero exit
+# code via pipefail, tees stderr to log, and appends the exit status line.
 test_log="$stubdir/pipefail.log"
-bash -c 'set -o pipefail; log="$1"; shift; "$@" 2>&1 | tee -- "$log"' \
-  bash "$test_log" bash -c 'echo "boom stderr" >&2; exit 7' >/dev/null; pf_rc=$?
-if [ "$pf_rc" -eq 7 ] && grep -qF 'boom stderr' "$test_log"; then
-  echo "ok: inner bash -c preserves non-zero exit status and captures stderr in log"
+if [ -n "$case1_launchcmd" ]; then
+  bash -c "$case1_launchcmd" \
+    bash "$test_log" bash -c 'echo "boom stderr" >&2; exit 7' >/dev/null; pf_rc=$?
+else
+  pf_rc=0
+fi
+if [ "$pf_rc" -eq 7 ] && grep -qF 'boom stderr' "$test_log" && grep -qF '[agent-review] exited with status 7' "$test_log"; then
+  echo "ok: inner bash -c preserves non-zero exit status, captures stderr, and logs exit status"
 else
   echo "FAIL: case 10 pipefail; rc=$pf_rc log=$(cat "$test_log" 2>/dev/null)"; fail=1
 fi

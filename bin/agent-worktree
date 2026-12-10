@@ -671,9 +671,12 @@ else
 fi
 
 # Inject delegator metadata into the prompt. Claude-to-Claude delegations keep
-# the existing bare `報告先 name:` datum (for SendMessage); agy or cross-agent
-# delegations inject the shared `.delegate/report.md` + `agent-queue memo`
-# return channel (docs/design/multi-agent-architecture.md §3).
+# the existing bare `報告先 name:` datum (for SendMessage). For `agy` or
+# cross-agent delegations, metadata (`報告先 name` / `delegator session`) is
+# always injected, while the `.delegate/report.md` + `agent-queue memo` (and
+# `agent-queue send` when `delegator_sid` is known) completion protocol is
+# injected ONLY for unattended launches (`use_tmux=0`): `--tmux` human-attended
+# sessions keep only the delegator datum (docs/design/multi-agent-architecture.md §3).
 if [ "$target_agent" = claude ] && [ "$caller_agent" != agy ]; then
   if [ -n "$delegator" ]; then
     prompt="${prompt}
@@ -830,7 +833,11 @@ if [ "$target_agent" = agy ]; then
   if [ -n "$delegator" ]; then
     echo "report-to: $delegator"
   elif [ -n "$delegator_sid" ]; then
-    echo "report-to: $delegator_sid (.delegate/report.md)"
+    if [ "$use_tmux" = 0 ]; then
+      echo "report-to: $delegator_sid (.delegate/report.md)"
+    else
+      echo "report-to: $delegator_sid"
+    fi
   fi
   echo "attach   : $attach"
   exit 0

@@ -58,6 +58,9 @@ set -eu
 if [ -n "${GH_STUB_LOG:-}" ]; then
   printf '%s\n' "$*" >>"$GH_STUB_LOG"
 fi
+if [ -n "${GH_STUB_CWD_FILE:-}" ]; then
+  pwd -P >>"$GH_STUB_CWD_FILE"
+fi
 if [ "${1:-}" = "pr" ] && [ "${2:-}" = "view" ]; then
   if [ -n "${GH_STUB_MOVE_FILE:-}" ]; then
     if [ ! -e "$GH_STUB_MOVE_FILE" ]; then
@@ -438,7 +441,9 @@ mkdir -p "$cache_cfg/plugins/cache/claude-plugins-official/pr-review-toolkit/2.0
 printf '%s\n' 'CACHE-DEF-MARKER' >"$cache_cfg/plugins/cache/claude-plugins-official/pr-review-toolkit/2.0.0/agents/pr-test-analyzer.md"
 run_once CLAUDE_CONFIG_DIR="$cache_cfg" AGENT_STUB_STDIN="$tmp/cache.prompt" AGENT_STUB_OUT="$claude_review_ok" \
   -- review --agent claude --perspectives pr-test-analyzer 42
-if [ "$rc" -eq 0 ] && grep -q 'CACHE-DEF-MARKER' "$tmp/cache.prompt"; then
+if [ "$rc" -eq 0 ] \
+   && jq -e '.definition_source == "plugin_cache"' <<<"$out" >/dev/null \
+   && grep -q 'CACHE-DEF-MARKER' "$tmp/cache.prompt"; then
   pass "review falls back to plugin cache when installed_plugins.json is absent"
 else
   nope "review cache fallback (rc=$rc err=$err)"
@@ -499,7 +504,8 @@ if [ "$rc" -eq 0 ] \
    && grep -q 'command(uv run ruff format)' "$tmp/so-agy.argv" \
    && grep -q 'command(agent-review-once)' "$tmp/so-agy.argv" \
    && grep -q 'command(db-query)' "$tmp/so-agy.argv" \
-   && grep -q 'command(git-reap-gone)' "$tmp/so-agy.argv"; then
+   && grep -q 'command(git-reap-gone)' "$tmp/so-agy.argv" \
+   && grep -q 'do NOT call search_web' "$tmp/so-agy.argv"; then
   pass "second-opinion via agy returns validated structured JSON with tightened deny settings"
 else
   nope "second-opinion via agy failed (rc=$rc out=$out err=$err)"
@@ -655,12 +661,14 @@ else
   nope "builtin definition_source check (rc=$rc out=$out err=$err)"
 fi
 
-# Conventions section lists safe repo files and excludes symlinks escaping checkout.
+# Conventions section lists safe repo files, excludes symlinks escaping
+# checkout and broken symlinks silently, and warns on real find errors.
 mkdir -p "$repo/.claude/rules"
 printf '# Repo AGENTS\n' >"$repo/AGENTS.md"
 printf '# Safe rule\n' >"$repo/.claude/rules/safe-rule.md"
 printf '# Outside secret\n' >"$tmp/outside-rule.md"
 ln -sf "$tmp/outside-rule.md" "$repo/.claude/rules/escape-link.md"
+ln -sf "$repo/.claude/rules/nonexistent.md" "$repo/.claude/rules/broken-link.md"
 run_once \
   AGENT_REVIEW_PLUGIN_ROOT="$proot" \
   AGENT_STUB_OUT="$review_ok_agy" \
@@ -671,18 +679,40 @@ if [ "$rc" -eq 0 ] \
    && grep -q '## Conventions' "$tmp/conv-agy.argv" \
    && grep -q '`AGENTS.md`' "$tmp/conv-agy.argv" \
    && grep -q '`.claude/rules/safe-rule.md`' "$tmp/conv-agy.argv" \
-   && ! grep -q 'escape-link.md' "$tmp/conv-agy.argv"; then
-  pass "review includes safe ## Conventions paths and excludes escaping symlinks"
+   && ! grep -q 'escape-link.md' "$tmp/conv-agy.argv" \
+   && ! grep -q 'broken-link.md' "$tmp/conv-agy.argv" \
+   && ! grep -q 'collect_conventions:' <<<"$err"; then
+  pass "review includes safe ## Conventions paths and silently excludes escaping/broken symlinks"
 else
   nope "Conventions check (rc=$rc out=$out err=$err)"
 fi
-rm -f "$repo/AGENTS.md" "$repo/.claude/rules/safe-rule.md" "$repo/.claude/rules/escape-link.md"
+if [ "$(id -u)" -ne 0 ]; then
+  mkdir -p "$repo/.claude/rules/unreadable"
+  chmod 000 "$repo/.claude/rules/unreadable"
+  run_once \
+    AGENT_REVIEW_PLUGIN_ROOT="$proot" \
+    AGENT_STUB_OUT="$review_ok_agy" \
+    AGENT_STUB_ARGV="$tmp/conv-warn.argv" \
+    -- review --agent agy --perspectives pr-test-analyzer 42
+  chmod 755 "$repo/.claude/rules/unreadable"
+  rmdir "$repo/.claude/rules/unreadable"
+  if [ "$rc" -eq 0 ] \
+     && grep -q '`.claude/rules/safe-rule.md`' "$tmp/conv-warn.argv" \
+     && grep -q '^agent-review-once: collect_conventions: find warning' <<<"$err"; then
+    pass "collect_conventions warns on stderr when find encounters an error"
+  else
+    nope "collect_conventions find warning (rc=$rc err=$err)"
+  fi
+fi
+rm -f "$repo/AGENTS.md" "$repo/.claude/rules/safe-rule.md" "$repo/.claude/rules/escape-link.md" "$repo/.claude/rules/broken-link.md"
 
 # Linked worktree: run_agent runs in the linked worktree (not main checkout) while gh_mise anchors to main.
 wt_rev="$tmp/wt-review"
 git -C "$repo" worktree add -q -b feat/wt-rev "$wt_rev"
 printf '# Worktree-only rule\n' >"$wt_rev/AGENTS.md"
 wt_cwd_file="$tmp/wt-agent.cwd"
+wt_gh_cwd="$tmp/wt-gh.cwd"
+: >"$wt_gh_cwd"
 wt_stub_bin="$tmp/wt-stub-bin"
 mkdir -p "$wt_stub_bin"
 cp -a "$stubs"/* "$wt_stub_bin/"
@@ -693,18 +723,41 @@ printf '%s\n' "$@" >"$AGENT_STUB_ARGV"
 printf '%s\n' "$AGENT_STUB_OUT"
 STUB
 chmod +x "$wt_stub_bin/agy"
+repo_real="$(readlink -f "$repo")"
+wt_real="$(readlink -f "$wt_rev")"
 out="$(cd "$wt_rev" && env -u CLAUDE_CODE_SESSION_ID -u ANTIGRAVITY_CONVERSATION_ID \
-  PATH="$wt_stub_bin:$PATH" GH_STUB_HEAD="$head_sha" AGENT_REVIEW_PLUGIN_ROOT="$proot" \
-  WT_CWD_FILE="$wt_cwd_file" AGENT_STUB_ARGV="$tmp/wt-agy.argv" AGENT_STUB_OUT="$review_ok_agy" \
+  PATH="$wt_stub_bin:$PATH" GH_STUB_HEAD="$head_sha" GH_STUB_CWD_FILE="$wt_gh_cwd" \
+  AGENT_REVIEW_PLUGIN_ROOT="$proot" WT_CWD_FILE="$wt_cwd_file" \
+  AGENT_STUB_ARGV="$tmp/wt-agy.argv" AGENT_STUB_OUT="$review_ok_agy" \
   "$bin" review --agent agy --perspectives pr-test-analyzer 42 2>"$tmp/wt.err")"; rc=$?
 if [ "$rc" -eq 0 ] \
-   && [ "$(cat "$wt_cwd_file" 2>/dev/null)" = "$(readlink -f "$wt_rev")" ] \
+   && [ "$(cat "$wt_cwd_file" 2>/dev/null)" = "$wt_real" ] \
+   && [ -s "$wt_gh_cwd" ] \
+   && grep -qxF "$repo_real" "$wt_gh_cwd" \
+   && ! grep -qxF "$wt_real" "$wt_gh_cwd" \
    && grep -q '`AGENTS.md`' "$tmp/wt-agy.argv"; then
   pass "linked worktree review runs agent and Conventions lookup in worktree while gh_mise anchors to main"
 else
-  nope "linked worktree review check (rc=$rc cwd=$(cat "$wt_cwd_file" 2>/dev/null) out=$out err=$(cat "$tmp/wt.err"))"
+  nope "linked worktree review check (rc=$rc cwd=$(cat "$wt_cwd_file" 2>/dev/null) gh_cwd=$(tr '\n' ',' <"$wt_gh_cwd" 2>/dev/null) out=$out err=$(cat "$tmp/wt.err"))"
 fi
-git -C "$repo" worktree remove --force "$wt_rev" >/dev/null 2>&1 || true
+
+# Linked worktree --increment also anchors gh_mise to main checkout.
+wt_incdir="$tmp/wt-inc"
+mkdir -p "$wt_incdir"
+wt_inc_gh_cwd="$tmp/wt-inc-gh.cwd"
+: >"$wt_inc_gh_cwd"
+out="$(cd "$wt_rev" && env -u CLAUDE_CODE_SESSION_ID -u ANTIGRAVITY_CONVERSATION_ID \
+  PATH="$wt_stub_bin:$PATH" GH_STUB_HEAD="$head_sha" GH_STUB_CWD_FILE="$wt_inc_gh_cwd" \
+  "$bin" --increment 42 "$since_sha" "$wt_incdir" 2>"$tmp/wt-inc.err")"; rc=$?
+if [ "$rc" -eq 0 ] \
+   && [ -s "$wt_incdir/increment.diff" ] \
+   && [ -s "$wt_inc_gh_cwd" ] \
+   && grep -qxF "$repo_real" "$wt_inc_gh_cwd" \
+   && ! grep -qxF "$wt_real" "$wt_inc_gh_cwd"; then
+  pass "linked worktree --increment anchors gh_mise to main checkout"
+else
+  nope "linked worktree --increment check (rc=$rc gh_cwd=$(tr '\n' ',' <"$wt_inc_gh_cwd" 2>/dev/null) err=$(cat "$tmp/wt-inc.err"))"
+fi
 
 # --- discrimination controls -------------------------------------------------
 # Copy bin/ into a temp dir, mutate key security/schema guards, and confirm the
@@ -743,6 +796,30 @@ else
     nope "control: valid_findings mutant did not pass bad_review (rc=$mut_rc)"
   fi
 fi
+
+# Control: reverting gh_mise_use "$main_root" to gh_mise_use "$root" runs gh in the worktree (both review and --increment).
+sed 's|gh_mise_use "$main_root"|gh_mise_use "$(gh_mise_repo_root)"|g' "$bin" >"$mut_dir/agent-review-once"
+chmod +x "$mut_dir/agent-review-once"
+if cmp -s "$bin" "$mut_dir/agent-review-once"; then
+  nope "control: gh_mise_use mutant identical to original"
+else
+  mut_rev_gh="$tmp/mut-rev-gh.cwd"; : >"$mut_rev_gh"
+  mut_inc_gh="$tmp/mut-inc-gh.cwd"; : >"$mut_inc_gh"
+  (cd "$wt_rev" && env -u CLAUDE_CODE_SESSION_ID -u ANTIGRAVITY_CONVERSATION_ID \
+    PATH="$wt_stub_bin:$PATH" GH_STUB_HEAD="$head_sha" GH_STUB_CWD_FILE="$mut_rev_gh" \
+    AGENT_REVIEW_PLUGIN_ROOT="$proot" WT_CWD_FILE="$wt_cwd_file" \
+    AGENT_STUB_ARGV="$tmp/mut-wt-agy.argv" AGENT_STUB_OUT="$review_ok_agy" \
+    "$mut_dir/agent-review-once" review --agent agy --perspectives pr-test-analyzer 42 >/dev/null 2>&1) || true
+  (cd "$wt_rev" && env -u CLAUDE_CODE_SESSION_ID -u ANTIGRAVITY_CONVERSATION_ID \
+    PATH="$wt_stub_bin:$PATH" GH_STUB_HEAD="$head_sha" GH_STUB_CWD_FILE="$mut_inc_gh" \
+    "$mut_dir/agent-review-once" --increment 42 "$since_sha" "$wt_incdir" >/dev/null 2>&1) || true
+  if grep -qxF "$wt_real" "$mut_rev_gh" && grep -qxF "$wt_real" "$mut_inc_gh"; then
+    pass "control: reverting gh_mise_use to repo_root runs gh in worktree for review and --increment (proving tests discriminate)"
+  else
+    nope "control: gh_mise_use mutant did not run gh in worktree (rev=$(tr '\n' ',' <"$mut_rev_gh") inc=$(tr '\n' ',' <"$mut_inc_gh"))"
+  fi
+fi
+git -C "$repo" worktree remove --force "$wt_rev" >/dev/null 2>&1 || true
 
 # Keep unused base_sha / new_base_sha quiet for shellcheck.
 : "$base_sha" "$new_base_sha"

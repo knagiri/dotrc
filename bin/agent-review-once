@@ -35,10 +35,10 @@ set -euo pipefail
 #                            mutating or side-effecting commands
 #     agy review:            --sandbox --disable-slash-commands --settings
 #                            denying write_file(*), mcp(*), command(*)
-#                            (on agy 1.5.28, write_file(*) also blocks edit_file;
-#                            search_web is not blockable via permissions.deny so
-#                            web access is prohibited at prompt level only --
-#                            residual exfiltration risk)
+#                            (measured on agy 1.5.28: write_file(*) also blocks
+#                            edit_file; search_web is not blockable via
+#                            permissions.deny so web access is prohibited at
+#                            prompt level only -- residual exfiltration risk)
 #     agy second-opinion:    --sandbox --disable-slash-commands --settings
 #                            denying write_file(*), mcp(*), and mutating or
 #                            side-effecting commands (same search_web caveat)
@@ -275,23 +275,37 @@ EOF
 # whose real targets stay strictly inside <work_dir> (preventing symlink escapes
 # and control-character injection).
 collect_conventions() {
-  local base="$1" base_real rel full real f
-  base_real="$(readlink -f "$base" 2>/dev/null)" || return 0
-  [ -n "$base_real" ] || return 0
+  local base="$1" base_real rel full real f find_out find_err find_rc=0
+  if ! base_real="$(readlink -f "$base" 2>"$tmp/conv.err")" || [ -z "$base_real" ]; then
+    echo "agent-review-once: collect_conventions: cannot resolve work dir $base: $(tr '\n' ' ' <"$tmp/conv.err")" >&2
+    return 0
+  fi
   for rel in AGENTS.md CLAUDE.md CLAUDE.local.md; do
     full="$base/$rel"
     [ -f "$full" ] && [ -r "$full" ] || continue
-    real="$(readlink -f "$full" 2>/dev/null)" || continue
+    if ! real="$(readlink -f "$full" 2>"$tmp/conv.err")" || [ -z "$real" ]; then
+      echo "agent-review-once: collect_conventions: readlink failed for $rel: $(tr '\n' ' ' <"$tmp/conv.err")" >&2
+      continue
+    fi
     case "$real" in "$base_real"/*) printf '%s\n' "$rel" ;; esac
   done
   if [ -d "$base/.claude/rules" ]; then
+    find_out="$tmp/conv.find"
+    find_err="$tmp/conv.find.err"
+    find "$base/.claude/rules" -maxdepth 4 \( -type f -o -type l \) -name '*.md' -print0 >"$find_out" 2>"$find_err" || find_rc=$?
+    if [ "$find_rc" -ne 0 ] || [ -s "$find_err" ]; then
+      echo "agent-review-once: collect_conventions: find warning in $base/.claude/rules (rc=$find_rc): $(tr '\n' ' ' <"$find_err")" >&2
+    fi
     while IFS= read -r -d '' f; do
       [ -f "$f" ] && [ -r "$f" ] || continue
       rel="${f#"$base"/}"
       [[ "$rel" =~ ^[A-Za-z0-9._/-]+$ ]] || continue
-      real="$(readlink -f "$f" 2>/dev/null)" || continue
+      if ! real="$(readlink -f "$f" 2>"$tmp/conv.err")" || [ -z "$real" ]; then
+        echo "agent-review-once: collect_conventions: readlink failed for $rel: $(tr '\n' ' ' <"$tmp/conv.err")" >&2
+        continue
+      fi
       case "$real" in "$base_real"/*) printf '%s\n' "$rel" ;; esac
-    done < <(find "$base/.claude/rules" -maxdepth 4 \( -type f -o -type l \) -name '*.md' -print0 2>/dev/null | LC_ALL=C sort -z)
+    done < <(LC_ALL=C sort -z <"$find_out")
   fi
 }
 

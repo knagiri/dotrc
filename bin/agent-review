@@ -14,8 +14,10 @@ set -euo pipefail
 # the ephemeral print-mode run neither misidentifies its caller/opposite role,
 # nor inherits a personal PAT from `MISE_ENV=gh`, nor pollutes agent-queue.
 #
-# stdout and stderr are tee'd to a per-run log file under
-# ${XDG_STATE_HOME:-$HOME/.local/state}/agent-review/<repo>/.
+# The pane command's (agent and mise exec wrapper) stdout and stderr are tee'd
+# to a per-run log file under
+# ${XDG_STATE_HOME:-$HOME/.local/state}/agent-review/<repo>/ (script-level
+# argument/tmux errors still go to the caller's stderr).
 #
 # Run from inside the tmux session of the worktree holding the PR branch.
 #
@@ -75,8 +77,9 @@ review_prompt="PR ${pr}: /pr-review-loop ${pr} を実行し、収束したら /p
 
 # Strip caller session markers and MISE_ENV INSIDE the pane (the outer tmux
 # server can carry stale env, and tmux injects a fresh TMUX_PANE into the pane).
-# Keep mise exec inside bash -c and redirect 2>&1 into tee with pipefail so
-# startup/mise errors land in the durable log and propagate exit status.
+# Keep mise exec inside bash -c and redirect 2>&1 into tee with pipefail; the
+# tmux window has no remain-on-exit, so when the pane closes we append any
+# non-zero exit status to the durable log alongside stderr before exiting rc.
 agent_populate_strip_env
 inner_cmd=("${AGENT_STRIP_ENV[@]}" -u MISE_ENV -u TMUX_PANE AGENT_QUEUE_IGNORE=1)
 if command -v mise >/dev/null 2>&1; then
@@ -89,5 +92,5 @@ else
 fi
 
 "${AGENT_STRIP_ENV[@]}" tmux new-window -c "$PWD" -n "review-pr${pr}" \
-  bash -c 'set -o pipefail; log="$1"; shift; "$@" 2>&1 | tee -- "$log"' \
+  bash -c 'set -o pipefail; log="$1"; shift; rc=0; "$@" 2>&1 | tee -- "$log" || rc=$?; if [ "$rc" -ne 0 ]; then printf "[agent-review] exited with status %s\n" "$rc" >>"$log" 2>/dev/null || true; fi; exit "$rc"' \
   bash "$logfile" "${inner_cmd[@]}"
