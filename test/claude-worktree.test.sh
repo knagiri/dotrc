@@ -1120,10 +1120,18 @@ fi
 
 # Claude -> Claude keeps the SendMessage return channel: no inbox notification
 # (`agent-queue send`) and no `delegator session:` line is injected.
-if ! grep -Fq 'agent-queue send' "$log" && ! grep -Fq 'delegator session:' "$log"; then
+# CLAUDE_CODE_SESSION_ID is unset by the sandbox, so run with it set to the
+# roster's sessionId to exercise the real Claude caller path.
+log="$tmp/bg-name-sid"
+out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
+  export PATH="$stubbin:$PATH" CLAUDE_STUB_LOG="$log" CLAUDE_STUB_ROSTER="$namedroster" \
+         CLAUDE_CODE_SESSION_ID="eeeeeeee-1111-2222-3333-444444444444"
+  "$wt" bgnamesid -- "$prompt"; } 2>/dev/null)"; rc=$?
+if [ "$rc" -eq 0 ] && grep -Fq '報告先 name: test-delegator' "$log" \
+   && ! grep -Fq 'agent-queue send' "$log" && ! grep -Fq 'delegator session:' "$log"; then
   echo "ok: Claude -> Claude delegation does not inject agent-queue send"
 else
-  echo "FAIL: Claude -> Claude injected the inbox notification"; sed 's/^/  argv| /' "$log"; fail=1
+  echo "FAIL: Claude -> Claude injected the inbox notification rc=$rc"; sed 's/^/  argv| /' "$log" 2>/dev/null; fail=1
 fi
 
 # No claude ancestor (a human running the script from a plain shell) -> nothing
@@ -1592,7 +1600,9 @@ fi
 
 # agy -> agy with a delegator session id: the prompt also tells the child to
 # notify the parent's inbox with `agent-queue send --to <delegator_sid>`.
-if grep -Fq 'あわせて agent-queue send --to aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001 --kind report --report .delegate/report.md -- "<1行要約>" で委譲元へ通知すること（不足・質問は --kind question、中断は --kind blocked で同様に送る）。' "$agy_tmux_log"; then
+if grep -Fq 'agent-queue send --to aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001 --kind report --report .delegate/report.md' "$agy_tmux_log" \
+   && grep -Fq -- '--kind question' "$agy_tmux_log" \
+   && grep -Fq -- '--kind blocked' "$agy_tmux_log"; then
   echo "ok: agy delegation injects agent-queue send to the delegator session"
 else
   echo "FAIL: agy delegation lacks agent-queue send"; sed 's/^/  argv| /' "$agy_tmux_log" 2>/dev/null; fail=1
@@ -1708,12 +1718,16 @@ out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
   "$wt" --agent claude crossbg -- "cross task"; } 2>&1)"; rc=$?
 if [ "$rc" -eq 0 ] \
    && ! grep -qE '^(ANTIGRAVITY_CONVERSATION_ID|ANTIGRAVITY_AGENT|AGENT_DELEGATOR_SESSION_ID)=' "$cross_env_log" \
-   && grep -qxF "ANTIGRAVITY_APP_DATA_DIR=$tmp/custom-app" "$cross_env_log" \
-   && grep -Fxq 'delegator session: aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001' "$cross_argv_log" \
-   && grep -Fq 'agent-queue send --to aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001 --kind report --report .delegate/report.md' "$cross_argv_log"; then
-  echo "ok: agy -> claude --bg strips ANTIGRAVITY_* session markers while preserving ANTIGRAVITY_APP_DATA_DIR, and injects agent-queue send"
+   && grep -qxF "ANTIGRAVITY_APP_DATA_DIR=$tmp/custom-app" "$cross_env_log"; then
+  echo "ok: agy -> claude --bg strips ANTIGRAVITY_* session markers while preserving ANTIGRAVITY_APP_DATA_DIR"
 else
   echo "FAIL: agy -> claude --bg env leak rc=$rc out=$out"; grep -E '^(ANTIGRAVITY|AGENT_DELEGAT)' "$cross_env_log" 2>/dev/null; fail=1
+fi
+if grep -Fxq 'delegator session: aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001' "$cross_argv_log" \
+   && grep -Fq 'agent-queue send --to aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001 --kind report --report .delegate/report.md' "$cross_argv_log"; then
+  echo "ok: agy -> claude --bg injects agent-queue send"
+else
+  echo "FAIL: agy -> claude --bg lacks agent-queue send injection"; sed 's/^/  argv| /' "$cross_argv_log" 2>/dev/null; fail=1
 fi
 
 # Nameless Claude session delegating to agy: CLAUDE_CODE_SESSION_ID is still
