@@ -76,6 +76,7 @@ jobs:
             bin/gh-resolve-thread \
             bin/git-reap-gone \
             bin/git-set-commit-sign \
+            bin/git-wt-stash \
             bin/lib/agent-env.sh \
             bin/lib/agent-role.sh \
             bin/lib/agy-rules-sync.sh \
@@ -86,6 +87,7 @@ jobs:
             bin/lib/gh-request-approval.sh \
             bin/lib/grant-gate.sh \
             bin/lib/issue-repo.sh \
+            bin/lib/wt-stash-lock.sh \
             githooks/post-merge \
             githooks/pre-commit \
             test/agent-quota.test.sh \
@@ -119,8 +121,10 @@ jobs:
             test/gh-wrappers.test.sh \
             test/issue-crawl.test.sh \
             test/git-reap-gone.test.sh \
+            test/git-wt-stash.test.sh \
             test/post-merge-hook.test.sh \
             test/pre-commit-hook.test.sh \
             test/lib/sandbox.sh \
             test/sandbox-usage.test.sh \
-            test/skill-permissions.test.sh
+            test/skill-permissions.test.sh \
+            test/wt-stash-lock.test.sh

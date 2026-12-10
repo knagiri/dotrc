@@ -491,9 +491,9 @@ for key in "${!branch_repo[@]}"; do
     case "$tip" in *"$pat"*) : ;; *) continue ;; esac
   fi
   # Without a base there is nothing to measure the branch against, so landing
-  # cannot be shown. Fall to OPEN: LANDED feeds REAP_CANDIDATES, git-reap-gone
-  # resolves origin/HEAD itself, and a repo where that fails is one where the
-  # advice could not be carried out even if the branch really had landed.
+  # cannot be shown. Fall to OPEN: LANDED feeds REAP_CANDIDATES, and although
+  # git-reap-gone may fall back to a local main if one exists, the digest does not take a
+  # local integration branch as proof of landing, so no reap advice is given.
   if [ -z "$base" ]; then
     branch_state[$key]="OPEN"; branch_detail[$key]="base=unknown"
     continue
