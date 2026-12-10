@@ -21,7 +21,18 @@ repo をまたぐ親子関係は管理しづらいので避けたいと指摘さ
 基準 repo を切り替える `--global` も参照しない。
 
 ```
-rg -n 'resolve_delegator|anchor_global' bin/agent-worktree
+git show 5ec4664:bin/agent-worktree | rg -n 'resolve_delegator|anchor_global'
+```
+
+出力（5ec4664 時点）:
+
+```
+170:anchor_global=0
+206:    --global) anchor_global=1; shift ;;
+212:      anchor_global=1; shift ;;
+268:if [ "$anchor_global" = 1 ]; then
+616:resolve_delegator() {
+650:  resolve_delegator
 ```
 
 `anchor_global` は worktree を作る repo の決定にだけ使われ、`resolve_delegator` の呼び出しは
