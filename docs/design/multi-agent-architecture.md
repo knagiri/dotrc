@@ -205,7 +205,7 @@ worktree 作成（`<main-top>/.worktrees/<name>`）・`git fetch`・base 解決�
 
 `agy` の `-p` と `-i` はプロンプト文字列をフラグ値として取るため、常に `-i "<prompt>"` / `-p "<prompt>"` の形で渡す。
 
-完了報告は Claude 同士の委譲では引き続き `SendMessage` も併用しつつ、`agy` 委譲および異種エージェント委譲（Claude ↔ `agy`）では `.delegate/report.md`（構造化報告）＋ `agent-queue memo`（要約・PR URL）を共通プロトコルとする。
+完了報告は Claude 同士の委譲では引き続き `SendMessage` も併用しつつ、`agy` 委譲および異種エージェント委譲（Claude ↔ `agy`）では `.delegate/report.md`（構造化報告）＋ `agent-queue memo`（要約・PR URL）を共通プロトコルとする。親への完了・質問・中断の通知と親の自動起床は、統一受信トレイ（`agent-queue send` / `inbox` / `wait` と `agent-queue watch` の自動配送）が担う（[agent-queue-inbox.md](agent-queue-inbox.md)）。
 
 ### クロスレビュー・セカンドオピニオン（`bin/agent-review-once`）
 

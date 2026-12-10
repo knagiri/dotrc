@@ -50,12 +50,12 @@ hooks docs（https://code.claude.com/docs/en/hooks）には、settings 由来の
 
 ## git-wt-stash への置き換え
 
-hook は持ち主を共有スタック上の entry の message から推測する。branch を読めない entry を
+hook の stash guard は持ち主を共有スタック上の entry の message から推測する。branch を読めない entry を
 deny に倒すのは過剰拒否（正当な操作を止める）であり、漏れではない。漏れは、コマンド文字列の素朴な
 解析が `sh -c 'git stash …'` や git alias 経由の呼び出しを見落とす側にある。
 
-そこで、entry の置き場所を worktree ごとの ref に分ける `bin/git-wt-stash` に置き換え、hook は撤去
-した。保存先を隔離すれば他 worktree の entry はそもそも見えず、持ち主の判定もコマンドの解析も
+そこで、entry の置き場所を worktree ごとの ref に分ける `bin/git-wt-stash` に置き換え、stash guard を
+hook から外した（hook 自体は main working tree での branch 作成の確認を担うので残る）。保存先を隔離すれば他 worktree の entry はそもそも見えず、持ち主の判定もコマンドの解析も
 要らない。生の `git stash` は permission で deny する。現行の設計と既知の限界は
 `docs/design/git-wt-stash.md`。
 
@@ -98,6 +98,7 @@ git rev-parse refs/worktree/stash          # sha を返す（最後の 1 件を�
 - `bin/git-wt-stash`、`test/git-wt-stash.test.sh`、`docs/design/git-wt-stash.md`
 - `dot/git/config` の `gc.<pattern>.reflogExpire(Unreachable)`
 - `bin/git-reap-gone`、`test/git-reap-gone.test.sh`、`docs/design/claude-tmux-worktree.md`「委譲 worktree の後片付け」
-- `dot/claude/settings.json` の `permissions.deny`（`git stash`）と `permissions.allow`（`git-wt-stash`）。
-  `hooks.PreToolUse` の `claude-hook-git-guard`、`test/claude-hook-git-guard.test.sh` は削除
+- `dot/claude/settings.json` の `permissions.deny`（`git stash`）と `permissions.allow`（`git-wt-stash`）
+- `bin/claude-hook-git-guard`、`test/claude-hook-git-guard.test.sh` から stash guard とその
+  テストを外した（hook の登録と branch 作成の確認は残る）
 - `dot/claude/rules/session-scope.md` §6（stash は `git-wt-stash` を使う）

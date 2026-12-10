@@ -520,7 +520,6 @@ check "settings: Bash(git stash) is denied" has '.permissions.deny | index("Bash
 check "settings: Bash(git stash *) is denied" has '.permissions.deny | index("Bash(git stash *)")'
 check "settings: Bash(git-wt-stash) is allowed" has '.permissions.allow | index("Bash(git-wt-stash)")'
 check "settings: Bash(git-wt-stash *) is allowed" has '.permissions.allow | index("Bash(git-wt-stash *)")'
-check "settings: no PreToolUse hook runs claude-hook-git-guard" has '[.hooks.PreToolUse[]?.hooks[]?.command] | all(. != "claude-hook-git-guard")'
 check "settings: git stash is not in the allow list" has '[.permissions.allow[] | select(startswith("Bash(git stash"))] | length == 0'
 
 [ "$fail" -eq 0 ] && echo "all ok" || echo "some FAILED"

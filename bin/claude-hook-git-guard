@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# claude-hook-git-guard -- Claude Code PreToolUse hook (matcher "Bash") that
+# inspects the git invocations in tool_input.command and asks for one case:
+#
+#   git switch -c|-C|--create|--force-create|--orphan <name>,
+#   git checkout -b|-B|--orphan <name>
+#     (also the glued forms -c<name> / --create=<name> / --orphan=<name> /
+#     -b<name>)
+#     Creating a branch in the main working tree leaves the main checkout on
+#     another branch with the changes that follow. The target dir is a main
+#     working tree when `git rev-parse --path-format=absolute --git-common-dir
+#     --git-dir` prints the same path twice -> ask. A linked worktree (the two
+#     differ), a dir that is not in a git repo, or a target dir that cannot be
+#     resolved (a -C value with $ or a backquote, or a missing dir) ->
+#     nothing: creating a branch takes nothing from another session, so a case
+#     that cannot be judged passes. A submodule's checkout has its git dir
+#     under the superproject's .git/modules/ as both paths, so it counts as a
+#     main working tree and is asked about.
+#     `git branch <name>` does not move the checkout and is not judged. Known
+#     limits: `cd` is not followed (`cd .worktrees/x && git switch -c y` run
+#     from the main working tree is asked about; the reverse passes), short
+#     options bundled before the flag (`checkout -qb x`) are not seen, and
+#     editing straight on the main working tree's branch without creating one
+#     is not caught here.
+#
+# Detection is deliberately naive: the aim is catching accidental calls, not an
+# adversary. The command string is cut into parts on ; && || | and newlines,
+# without reading quotes, here-documents, comments, ( ) or $( ). A part counts
+# when, after leading env assignments and the wrappers timeout / nice / nohup /
+# stdbuf / time / command / env / xargs, it starts with git (or a path ending
+# in /git); global options (-C, -c, --git-dir, --work-tree, --no-pager, -P, ...)
+# may come before the subcommand. A git that is not at the start of a part
+# (`rg "git commit" docs`, `echo git switch -c x`) is not seen.
+# The target dir is the hook input's cwd, moved by the part's -C values in
+# order. `cd` is not followed. A -C value is read as one token, so a value with
+# a space in it (`-C "/a b"`) is not seen and the whole call passes. --git-dir
+# and --work-tree are skipped, not applied, and neither is the dir of a
+# wrapper's `env -C <dir>`: the target stays the cwd moved by git's own -C.
+# Also not seen: `sh -c`, git aliases, wrappers such as make, shell keywords
+# (if, !, {) before git, a git after a single & or |&, and a git right after
+# an opening ( .
+# Text inside quotes can be seen: a line inside quotes (`git commit -m
+# "x<newline>git switch -c foo"`) in a main working tree is asked about
+# unconditionally. A false hit only costs an approval prompt and takes
+# nothing, so it is accepted.
+#
+# Output: a PreToolUse hookSpecificOutput JSON object on stdout when a call is
+# asked about, nothing otherwise, exit 0. The ask reason is shown to the user
+# in the permission prompt (Claude reads it only when a -p run rejects the
+# prompt, as a tool result). A missing prerequisite (jq or git) prints one line
+# to stderr and exits 1 (a non-blocking error, so the call proceeds but the
+# transcript shows it). An unreadable input or a case that cannot be judged
+# otherwise passes silently; set -u aborts exit non-zero.
+set -u
+
+reasons=()
+
+resolve_path() { # <base> <path>
+  case "$2" in
+    /*) printf '%s' "$2" ;;
+    \~) printf '%s' "$HOME" ;;
+    \~/*) printf '%s/%s' "$HOME" "${2#\~/}" ;;
+    *) printf '%s/%s' "$1" "$2" ;;
+  esac
+}
+
+hint_branch='main working tree でブランチを作ろうとしている。commit を伴う変更（doc・一手の修正を含む）は worktree で行う（WHAT/HOW が確定していれば delegate-to-worktree、詰める段なら claude-worktree <name> -b <branch> で作って /cd）。承認するのは「main でやって」のように main checkout での作業を名指ししたときだけ。「この場で」「この session で」は場所の許可ではないので、それ以外は拒否して worktree へ移らせる（session-scope.md §5）。'
+
+check_branch_create() { # <dir> <switch|checkout> <args...>
+  local dir="$1" cmd="$2" a hit="" common gitdir
+  shift 2
+  for a in "$@"; do
+    [ "$a" = -- ] && break
+    case "$cmd:$a" in
+      switch:-[cC]|switch:--create|switch:--force-create|switch:-[cC]?*|switch:--create=*|switch:--force-create=*|\
+      switch:--orphan|switch:--orphan=*|checkout:--orphan|checkout:--orphan=*|\
+      checkout:-[bB]|checkout:-[bB]?*) hit="$a"; break ;;
+    esac
+  done
+  [ -n "$hit" ] || return 0
+  [ "$dir_unknown" = 1 ] && return 0
+  { read -r common; read -r gitdir; } < <(git -C "$dir" rev-parse --path-format=absolute --git-common-dir --git-dir 2>/dev/null)
+  [ -n "${common:-}" ] && [ "$common" = "${gitdir:-}" ] || return 0
+  reasons+=("git $cmd $hit を確認する: $hint_branch")
+}
+
+dir_unknown=0   # the target dir of the git call being checked is unknown
+
+# git_re captures: 11 = the global options, 15 = the subcommand (switch /
+# checkout), 17 = the arguments after it. Renumber when a group is added
+# before them.
+ws='[[:space:]]+'
+arg='[^[:space:]]+'
+name='[A-Za-z_][A-Za-z0-9_]*'
+wrapper="($name=$arg|timeout($ws-[ks]$ws$arg|$ws-$arg)*$ws$arg|nice($ws-n$ws$arg|$ws-$arg)?|nohup|stdbuf($ws-$arg)*|time($ws-p)?|command($ws-p)?|env($ws-[uCS]$ws$arg|$ws-$arg|$ws$name=$arg)*|xargs($ws-[nPILsdEa]$ws$arg|$ws-$arg)*)$ws"
+gopt="(-[Cc]$ws$arg|--(git-dir|work-tree|namespace|config-env|super-prefix)$ws$arg|-$arg)$ws"
+git_re="^[[:space:]]*($wrapper)*([^[:space:]]*/)?git$ws(($gopt)*)(switch|checkout)([[:space:]]+(.*))?$"
+
+check_part() { # <cwd> <part>
+  [[ $2 =~ $git_re ]] || return 0
+  local opts="${BASH_REMATCH[11]}" sub="${BASH_REMATCH[15]}" rest="${BASH_REMATCH[17]}"
+  local dir="$1" i skip=0 a
+  local -a o r args=()
+  dir_unknown=0
+  read -ra o <<<"$opts"
+  for ((i = 0; i < ${#o[@]}; i++)); do
+    [ "${o[i]}" = -C ] || continue
+    a="${o[i+1]-}"; a="${a//[\"\']/}"
+    if [[ $a == *[\$\`]* ]]; then dir_unknown=1; else dir="$(resolve_path "$dir" "$a")"; fi
+  done
+  [ -d "$dir" ] || dir_unknown=1
+  # Drop redirections (2>&1, >/dev/null, > file, &>file) and a trailing &.
+  read -ra r <<<"$rest"
+  for a in "${r[@]}"; do
+    if [ "$skip" = 1 ]; then skip=0; continue; fi
+    [[ $a =~ ^(\&|[0-9]*)[\<\>]+\&?$ ]] && { skip=1; continue; }
+    [[ $a =~ ^(\&|[0-9]*)[\<\>] || $a = '&' ]] && continue
+    args+=("${a//[\"\']/}")   # quotes are not read by git here: "-b" -> -b
+  done
+  check_branch_create "$dir" "$sub" "${args[@]}"
+}
+
+main() {
+  local input cmd cwd t part
+  for t in jq git; do
+    command -v "$t" >/dev/null 2>&1 || { echo "claude-hook-git-guard: $t not found; the git guard is not running" >&2; exit 1; }
+  done
+  input="$(cat)"
+  [ "$(jq -r '.tool_name // empty' <<<"$input" 2>/dev/null)" = Bash ] || return 0
+  cmd="$(jq -r '.tool_input.command // empty' <<<"$input" 2>/dev/null)"
+  cwd="$(jq -r '.cwd // empty' <<<"$input" 2>/dev/null)"
+  [ -n "$cwd" ] || cwd="$PWD"
+  case "$cmd" in *git*) ;; *) return 0 ;; esac
+  cmd="${cmd//&&/$'\n'}"
+  cmd="${cmd//[;|]/$'\n'}"
+  while IFS= read -r part; do
+    check_part "$cwd" "$part"
+  done <<<"$cmd"
+  [ ${#reasons[@]} -gt 0 ] || return 0
+  local reason
+  reason="$(printf '%s\n' "${reasons[@]}")"
+  jq -n --arg r "${reason%$'\n'}" \
+    '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: $r}}'
+}
+
+main || true
+exit 0

@@ -139,6 +139,32 @@ CREATE TABLE IF NOT EXISTS session_links (
   pr                INTEGER
 );
 
+-- The inbox: messages one session leaves for another (` + "`agent-queue send`" + `),
+-- read by the recipient (` + "`agent-queue inbox`" + ` / ` + "`wait`" + `) or delivered to it by the
+-- watch pass (package inboxwatch). No FK to sessions, like session_links: the
+-- recipient's or sender's row can be GC'd first. kind is one of report,
+-- question, blocked, note (checked by db.SendInbox, not by a CHECK: CREATE
+-- TABLE IF NOT EXISTS would not add one to an existing database). summary is
+-- flattened to one line like memo. read_at is when the recipient read it, NULL while unread.
+-- delivered_at is when the watch pass resumed the recipient with it, NULL when
+-- no delivery awaits confirmation; failures counts the deliveries in a row no
+-- prompt of the recipient confirmed (see inboxwatch).
+CREATE TABLE IF NOT EXISTS inbox_messages (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  to_session_id   TEXT NOT NULL,
+  from_session_id TEXT,
+  kind            TEXT NOT NULL DEFAULT 'report',
+  summary         TEXT NOT NULL,
+  report_path     TEXT,
+  created_at      INTEGER NOT NULL DEFAULT (unixepoch()),
+  delivered_at    INTEGER,
+  read_at         INTEGER,
+  failures        INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_inbox_unread
+  ON inbox_messages(to_session_id, id) WHERE read_at IS NULL;
+
 -- The picker's jump history, which ` + "`claude-queue nav back|forward`" + ` walks like
 -- a browser's. One history for the whole host, not one per tmux client. Holds
 -- session ids rather than panes: a pane id is re-derived when it is walked to,
