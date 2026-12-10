@@ -54,18 +54,13 @@ group 番号だけ。それ以外の文脈は無い。作業する worktree と 
      書かない。観測の本文は写さず、勤務先由来の具体名（組織名・repo 名・サービス名など）を
      PR の title・本文・commit message・差分のどこにも書かない（repo の `CLAUDE.md`）
 
-   ## 禁止事項
-   - pr-automerge を呼ばない。merge は人間が行う
-   - 観測・グループの issue を作成・変更しない（起票・label・親子の付け替え・close）
+   ## 進め方
    - 末尾の自己内省（harness-from-retrospective）はスキップする
    ```
 
    自己内省を省くのは、構造的な改善の作業から次の観測を拾う再帰でノイズが増えるため。
-   issue を動かさないのは、グループの状態遷移を crawler だけが持つことで、委譲先と crawler の
-   書き込みが食い違わないようにするため。
 
 ## 不変条件
 
 - 入力は group 番号だけで、材料は issue repo の観測だけ
-- `pr-review-loop` までは回し、`pr-automerge` は呼ばない
-- issue の状態は変えない
+- issue の状態は変えない（`dot/claude/rules/issue-workflow.md` §7）

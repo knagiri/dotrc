@@ -84,10 +84,8 @@ bot の指摘で `issue-workflow.md` §5 の粒度を満たすなら `defer` で
 実例: dotrc/docs/incidents/review-doc-pr-scope-misjudged.md
 実例: dotrc/docs/incidents/delegate-escalates-derivable-decisions.md
 
-### 禁止事項・一時ファイル・専門レビュー・過去修正指示
+### 一時ファイル・専門レビュー・過去修正指示
 
-- **禁止事項（`<PROHIBITIONS>`）**: 呼び出し元から渡された、破壊的・不可逆・外向きの操作の制約（無ければ「なし」）。
-  これは情報ではなく守る制約である。検証のためであっても、ここに挙がった操作は実行しない。
 - **一時ファイル**（diff のコピー・変異前の退避コピー等）は `/tmp` ではなく `$CLAUDE_JOB_DIR/tmp`
   の下に作る。`/tmp` は並行する job と共有され、後始末の `rm` が通らず残骸になりうるため。
   `$CLAUDE_JOB_DIR` が未定義（interactive session 等）なら、`$CLAUDE_JOB_DIR/tmp` は空展開で
