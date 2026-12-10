@@ -681,7 +681,7 @@ func run(args []string, stdout io.Writer, sweep func(*sql.DB), fzf func(input st
 	}
 
 	self := selfPath()
-	selected, err := fzf(input, fzfArgs(tabBind(self, f), memoBind(self, f), pinNoteBind(self, f), doneBind(self, f), modeBind(self, f)))
+	selected, err := fzf(input, fzfArgs(tabBind(self, f), memoBind(self, f), pinNoteBind(self, f), handoffBind(self, f), doneBind(self, f), modeBind(self, f)))
 	if err != nil || selected == "" {
 		return
 	}
@@ -1105,8 +1105,8 @@ func isDir(path string) bool {
 // keysHeader is the one-line key list fzf shows above the open list, and
 // doneKeysHeader the one above the done list (modeBind swaps them).
 const (
-	keysHeader     = "tab: pin  ctrl-t: pin note  ctrl-e: memo  ctrl-x: done  ctrl-r: done list"
-	doneKeysHeader = "ctrl-x: reopen  ctrl-r: open list  (done list: enter, tab, ctrl-t, ctrl-e are off)"
+	keysHeader     = "tab: pin  ctrl-t: pin note  ctrl-e: memo  ctrl-s: handoff  ctrl-x: done  ctrl-r: done list"
+	doneKeysHeader = "ctrl-x: reopen  ctrl-r: open list  (done list: enter, tab, ctrl-t, ctrl-e, ctrl-s are off)"
 )
 
 // The prompts of the two lists. The prompt is also the picker's record of
@@ -1122,7 +1122,7 @@ const (
 // doneListOff are the keys the done list unbinds: what they do -- pin, the
 // two edits, resume -- does not apply to a done session, and an unbound key
 // does nothing rather than act on a session the list says is finished.
-const doneListOff = "tab,ctrl-t,ctrl-e,enter"
+const doneListOff = "tab,ctrl-t,ctrl-e,ctrl-s,enter"
 
 // fzfArgs is the fzf invocation, split out of runFzf so the visible-column
 // list and the key binds can be asserted without running fzf.
@@ -1244,6 +1244,46 @@ func memoBind(self string, f pickerFlags) string {
 // session if it was not pinned (db.SetPin).
 func pinNoteBind(self string, f pickerFlags) string {
 	return scriptBind("ctrl-t", editScript(self, "pin note> ", `pin --session "$1" --note "$line"`), reloadCmd(self, f), colSessionID, colPinNote)
+}
+
+// handoffBind is the --bind value for ctrl-s on the open list: asks to confirm,
+// then runs `agent-session handoff --launch <session-id>` to start a fresh
+// session of the opposite agent with a structured summary. Turned off on the
+// done list (doneListOff).
+func handoffBind(self string, f pickerFlags) string {
+	return scriptBind("ctrl-s", handoffScript(self), reloadCmd(self, f), colSessionID, colTitle)
+}
+
+// handoffScript is the bash script behind ctrl-s, run with the session id as
+// $1 and the title column (carrying the "[C]" / "[G]" agent tag) as $2.
+// Anything but y/Y leaves the session alone. Runs without --mark-done so the
+// source session stays open until the user verifies the handoff and marks it
+// done with ctrl-x. Both stderr warnings (e.g. fallback diagnostics) and stdout
+// handoff summary lines are preserved and displayed, waiting for a key on
+// /dev/tty whenever handoff fails or emits output so fzf does not redraw over them.
+func handoffScript(self string) string {
+	cmdInit := `cmd=agent-session; `
+	if filepath.IsAbs(self) {
+		sibling := shellQuote(filepath.Join(filepath.Dir(self), "agent-session"))
+		cmdInit = `cmd=agent-session; [ -x ` + sibling + ` ] && cmd=` + sibling + `; `
+	}
+	return `t="$2"; t="${t#'▶ '}"; t="${t#'> '}"; ` +
+		`while :; do case "$t" in ` +
+		`'│  '*) t="${t#'│  '}" ;; '   '*) t="${t#'   '}" ;; '|  '*) t="${t#'|  '}" ;; ` +
+		`'├─ '*) t="${t#'├─ '}" ;; '└─ '*) t="${t#'└─ '}" ;; '|- '*) t="${t#'|- '}" ;; ` +
+		"'`- '*) t=${t#'`- '} ;; " +
+		`'↑ '*) t="${t#'↑ '}" ;; '✂ '*) t="${t#'✂ '}" ;; '^ '*) t="${t#'^ '}" ;; 'x '*) t="${t#'x '}" ;; ` +
+		`*) break ;; esac; done; ` +
+		`case "$t" in '[G] '*) dir="agy -> claude" ;; *) dir="claude -> agy" ;; esac; ` +
+		`printf '%s' "handoff ${1:0:8} ($dir)? [y/N] "; IFS= read -r -n 1 ans || exit 0; echo; ` +
+		`case $ans in y|Y) ;; *) exit 0 ;; esac; ` +
+		cmdInit +
+		`d=$(mktemp -d) || exit 1; trap 'rm -rf "$d"' EXIT; rc=0; ` +
+		`"$cmd" handoff --launch "$1" >"$d/out" 2>"$d/err" || rc=$?; ` +
+		`[ ! -s "$d/err" ] || cat "$d/err" >&2; ` +
+		`[ ! -s "$d/out" ] || cat "$d/out"; ` +
+		`if [ "$rc" -ne 0 ] || [ -s "$d/err" ] || [ -s "$d/out" ]; then ` +
+		`IFS= read -r -n 1 -s -p 'press any key' _ </dev/tty || true; fi`
 }
 
 // editScript is the bash script behind the edit keys, run with the session id

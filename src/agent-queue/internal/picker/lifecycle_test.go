@@ -192,7 +192,7 @@ func TestFzfArgs_DoneBind(t *testing.T) {
 			binds = append(binds, strings.SplitN(argv[i+1], ":", 2)[0])
 		}
 	}
-	if !slices.Equal(binds, []string{"tab", "ctrl-e", "ctrl-t", "ctrl-x", "ctrl-r"}) {
-		t.Errorf("fzf binds = %v, want [tab ctrl-e ctrl-t ctrl-x ctrl-r]", binds)
+	if !slices.Equal(binds, []string{"tab", "ctrl-e", "ctrl-t", "ctrl-s", "ctrl-x", "ctrl-r"}) {
+		t.Errorf("fzf binds = %v, want [tab ctrl-e ctrl-t ctrl-s ctrl-x ctrl-r]", binds)
 	}
 }
