@@ -555,24 +555,25 @@ expect_broken nocross 's|\[ "\$cross" = false \]|true|' ck_pr_gate
 expect_broken nobase 's|\[ "\$base" = "\$default_branch" \]|true|' ck_pr_gate
 expect_broken nothreads 's|\[ "\$n" -eq 0 \] \|\||true \|\||' ck_human
 expect_broken noreviews 's|\[ "\$r" -eq 0 \] \|\||true \|\||' ck_human
-expect_broken nodotgithub 's|/.github/\*) gra_die 4|/.nothing/*) gra_die 4|' ck_paths
-expect_broken nodotclaude 's|\*/.claude/\*) gra_die 4|*/.nothing/*) gra_die 4|' ck_paths
+expect_broken nodotgithub 's|/.github/\*) echo|/.nothing/*) echo|' ck_paths
+expect_broken nodotclaude 's|\*/.claude/\*) echo|*/.nothing/*) echo|' ck_paths
 expect_broken noprevname 's|, (.previous_filename // empty \| (., "\\u0000"))||' ck_paths
 expect_broken nocap 's|\[ "\$nfiles" -lt 100 \]|true|' ck_paths
 expect_broken nohead 's|\[ "\$head" = "\$sha" \] \|\| gra_die 5 "#\$pr head is|true \|\| gra_die 5 "#$pr head is|' ck_head
 expect_broken noworkflowrc 's|\|\| gra_die 6|\|\| true|' ck_workflow_fail
-expect_broken nocolon 's|^      :\*) gra_die 4|      :nothing*) gra_die 4|' ck_paths
-expect_broken nodotcodex 's|/.codex/\*) gra_die 4|/.nothing/*) gra_die 4|' ck_paths
-expect_broken nodotgithooks 's|/.githooks/\*) gra_die 4|/.nothing/*) gra_die 4|' ck_paths
-expect_broken nomcpjson 's|^      .mcp.json) gra_die 4|      .nothing) gra_die 4|' ck_paths
-expect_broken nodotagents 's|\*/.agents/\*) gra_die 4|*/.nothing/*) gra_die 4|' ck_paths
-expect_broken agentssuffix 's|\*/.agents/\*) gra_die 4|*.agents/*) gra_die 4|' ck_paths
-expect_broken claudesuffix 's|\*/.claude/\*) gra_die 4|*.claude/*) gra_die 4|' ck_paths
-expect_broken codexanydepth 's|/.codex/\*) gra_die 4|*/.codex/*) gra_die 4|' ck_paths
-expect_broken mcpanydepth 's|^      .mcp.json) gra_die 4|      .mcp.json\|*/.mcp.json) gra_die 4|' ck_paths
-expect_broken nocodeowners 's/^      codeowners|docs\/codeowners) gra_die 4/      codeowners-nothing) gra_die 4/' ck_paths
-expect_broken nodocscodeowners 's/codeowners|docs\/codeowners) gra_die 4/codeowners) gra_die 4/' ck_paths
+expect_broken nocolon 's|^    :\*) echo|    :nothing*) echo|' ck_paths
+expect_broken nodotcodex 's|/.codex/\*) echo|/.nothing/*) echo|' ck_paths
+expect_broken nodotgithooks 's|/.githooks/\*) echo|/.nothing/*) echo|' ck_paths
+expect_broken nomcpjson 's|^    .mcp.json) echo|    .nothing) echo|' ck_paths
+expect_broken nodotagents 's|\*/.agents/\*) echo|*/.nothing/*) echo|' ck_paths
+expect_broken agentssuffix 's|\*/.agents/\*) echo|*.agents/*) echo|' ck_paths
+expect_broken claudesuffix 's|\*/.claude/\*) echo|*.claude/*) echo|' ck_paths
+expect_broken codexanydepth 's|/.codex/\*) echo|*/.codex/*) echo|' ck_paths
+expect_broken mcpanydepth 's|^    .mcp.json) echo|    .mcp.json\|*/.mcp.json) echo|' ck_paths
+expect_broken nocodeowners 's/^    codeowners|docs\/codeowners) echo/    codeowners-nothing) echo/' ck_paths
+expect_broken nodocscodeowners 's/codeowners|docs\/codeowners) echo/codeowners) echo/' ck_paths
 expect_broken nozerofiles 's|\[ "\$nfiles" -gt 0 \]|true|' ck_paths
+expect_broken nopathrefuse 's|\[ -z "\$r" \] \|\| gra_die 4|true \|\| gra_die 4|' ck_paths
 expect_broken nobotcr 's|select(.state == "CHANGES_REQUESTED")\]|select(.state == "CHANGES_REQUESTED" and .author.__typename != "Bot")]|' ck_human
 expect_broken nocompareban 's|api "repos/\$nwo/compare/\$base_sha\.\.\.\$sha"|api "repos/$nwo/compare/$base...$sha"|' ck_compare_pin
 expect_broken nobasehex 's|\[\[ "\$base_sha" =~ ^\[0-9a-f\]{40}\$ \]\] \|\||true \|\||' ck_compare_pin

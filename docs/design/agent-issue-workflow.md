@@ -79,14 +79,15 @@ issue に autolink され、誤った誘導になるため。issue の template 
    branch `group-<N>-<stamp>`）を起こす。委譲先は `design-from-observations` skill で観測を全部読んで構造的な改善策を設計し、
    `implement-and-review` で実装して PR（label `auto/structural`）を出す。PR 本文の冒頭に、束ねた
    観測の要旨・共通する根本原因・この策にした理由を、issue 番号も観測本文も写さずに書く。
-   `pr-review-loop` までは回し、`pr-automerge` は呼ばない
-4. **確認（人）**: merge すれば、次の crawler が最新 branch の PR の merge を見て `group/delegated` を外し、
+   `pr-review-loop` で review し、merge してよければ `pr-automerge` で merge する（grant 変更を含む PR は
+   auto-merge させず人の merge を待つ。`pr-automerge` の規約）
+4. **merge 後**: merge されれば、次の crawler が最新 branch の PR の merge を見て `group/delegated` を外し、
    グループを close する（completed。外してから閉じるのは、外すのに失敗したら閉じないため。
    label が付いたまま閉じたグループは、再発で reopen されたときに次の pass で再び close される。
    閉じるのに失敗しても label の無い open なグループが残るだけで、merge 以降の観測を数える
    候補になる）。PR 本文は issue 番号を持たないので、`Closes` による
-   自動 close は無い。残った観測は、グループの close 後に crawler が閉じる。方針が違えば理由を
-   コメントして PR を close する。crawler はグループを `group/rejected` にし、次に委譲するとき
+   自動 close は無い。残った観測は、グループの close 後に crawler が閉じる。merge されていない PR の
+   方針が違えば、人が理由をコメントして PR を close する。crawler はグループを `group/rejected` にし、次に委譲するとき
    委譲先がその理由を dotrc の closed PR から読む
 5. **期限切れ**: 作成から 30 日経った観測は close する（事例として残る）。直近 30 日の観測が
    0 件になったグループも close する。close 後の再発は 2 つの経路で reopen される。振り分けが close 済みの
@@ -142,8 +143,6 @@ crawler が見ないので、人が close する。close の成立条件の限�
   （`docs/incidents/issue-read-token-cannot-reach-issue-repo.md`）。振り分けの session も、PATH 上の `gh-issue-read` が
   同じ dotrc checkout の mise 設定（`MISE_ENV=gh`）で読む。振り分けの session が使える書き込みは `create` / `attach` / `detach` / `set-body` / `close` だけ
   で、`close-task`・`reopen`・`mark` は crawler の手順であり session には許さない
-- **merge は人。** 全 PR が人の merge なので、grant 変更を含む PR の規約（`pr-automerge` skill）も
-  自然に満たす
 - **crawler は claude の daemon を起動しない。** timer から起こすと systemd service の env が以後の
   委譲先に配られる（`claude-tmux-worktree.md`「委譲先の env と token」）。委譲は `claude-queue daemon-running` が稼働中を返す
   ときだけ行い、居なければ次回へ回す。振り分けの `claude -p` は daemon を起動しない（空の
@@ -153,9 +152,9 @@ crawler が見ないので、人が close する。close の成立条件の限�
 - **勤務先由来の具体名が public に出る経路は、委譲先の PR だけ。** 観測を読んだ委譲先が内容を
   PR 本文・title・commit message・差分・branch 名へ写すと、public に載る。`task-<N>-<slug>` の
   slug は issue の title から作られやすい。issue repo の名前と issue の URL も public に出さない。
-  守りは 3 つある。dotrc の `CLAUDE.md` の規約、`pr-review-loop` のレビュー役が PR 本文・title・
+  守りは 2 つある。dotrc の `CLAUDE.md` の規約と、`pr-review-loop` のレビュー役が PR 本文・title・
   branch 名・commit message・差分に具体名・issue 番号・issue repo の名前・issue の URL が無いかを
-  見ること、人の merge。issue 側は private なので、観測の title と本文は具体名を含んでよいが、
+  見ること。issue 側は private なので、観測の title と本文は具体名を含んでよいが、
   機構で書く習慣は残す
 
 ## 一次情報 — 非対話起票に issue template は効かない
@@ -217,7 +216,7 @@ form を正典にすると本文骨格をラッパーへ再実装することに
   事前承認を足すだけで制限しない。手順から外れて素の gh で読むと、`-R` を付け忘れた場合に cwd の
   public な dotrc の同番号 issue を読みうる（読むだけで書けない）。振り分けの `claude -p` は
   `GH_REPO` を issue repo に向けて、この読み取りが public repo に落ちないようにしている
-- 委譲先が観測の内容を PR へ写す経路は、規約・レビュー役の観点・人の merge で守るだけで、機械的な
+- 委譲先が観測の内容を PR へ写す経路は、規約・レビュー役の観点で守るだけで、機械的な
   歯止めが無い
 
 ## setup（人間が 1 回実行する）

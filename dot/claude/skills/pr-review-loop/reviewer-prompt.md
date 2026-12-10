@@ -84,10 +84,8 @@ bot の指摘で `issue-workflow.md` §5 の粒度を満たすなら `defer` で
 実例: dotrc/docs/incidents/review-doc-pr-scope-misjudged.md
 実例: dotrc/docs/incidents/delegate-escalates-derivable-decisions.md
 
-### 禁止事項・一時ファイル・専門レビュー・過去修正指示
+### 一時ファイル・専門レビュー・過去修正指示
 
-- **禁止事項（`<PROHIBITIONS>`）**: 呼び出し元から渡された、破壊的・不可逆・外向きの操作の制約（無ければ「なし」）。
-  これは情報ではなく守る制約である。検証のためであっても、ここに挙がった操作は実行しない。
 - **一時ファイル**（diff のコピー・変異前の退避コピー等）は `/tmp` ではなく `$CLAUDE_JOB_DIR/tmp`
   の下に作る。`/tmp` は並行する job と共有され、後始末の `rm` が通らず残骸になりうるため。
   `$CLAUDE_JOB_DIR` が未定義（interactive session 等）なら、`$CLAUDE_JOB_DIR/tmp` は空展開で
@@ -306,8 +304,9 @@ bot の指摘で `issue-workflow.md` §5 の粒度を満たすなら `defer` で
      1 つを選ぶ判断を含まない）
 
    `mergeable` とは独立に判定する（`mergeable: true` でも `ng` はありうる。その PR は人の approve を待つ
-   通常の PR として残る）。grant 変更の有無はここでは問わない（依頼先のスクリプトと repo 側の workflow が
-   拒否する）。
+   通常の PR として残る）。保護パス・grant 変更・repo 固有の対象（dotrc の allowlist 済みラッパー等）に
+   当たるかはここでは問わない（`gh-request-approval --preview` と同じ判定を、依頼先のスクリプトと repo 側の
+   workflow が行って拒否する。同じ判定を二重に書かないため）。
 6. **verdict 出力**: 下記スキーマの JSON **だけ**を出力する。
 
 ```json
