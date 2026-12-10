@@ -932,6 +932,18 @@ if [ "$rc" -eq 0 ] && [ "$(cat "$cwdlog" 2>/dev/null)" = "${cwdrepo}/.worktrees/
   echo "ok: bg launch runs with the worktree as cwd"
 else echo "FAIL: bg cwd rc=$rc got=$(cat "$cwdlog" 2>/dev/null) want=${cwdrepo}/.worktrees/bgcwd"; fail=1; fi
 
+# A `--global` inside the prompt (after `--`) is prompt text, not a flag: the
+# parser must stop at `--`, or a delegation that merely mentions the removed
+# flag would be rejected before launch.
+log="$tmp/bg-promptflag"
+out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
+  export PATH="$stubbin:$PATH" CLAUDE_STUB_LOG="$log" CLAUDE_STUB_CWDLOG="$tmp/x" \
+         CLAUDE_STUB_ROSTER="$emptyroster"
+  "$wt" promptflag -- "mention --global here"; } 2>/dev/null)"; rc=$?
+if [ "$rc" -eq 0 ] && grep -Fq -- '--global' "$log"; then
+  echo "ok: --global in the prompt after -- is not rejected and reaches the launch"
+else echo "FAIL: prompt --global rc=$rc"; sed 's/^/  argv| /' "$log" 2>/dev/null; fail=1; fi
+
 # --model rides through to the bg launch as two adjacent argv elements. The
 # launch has a separate branch per --model, so the mode is re-asserted here:
 # otherwise one branch could keep acceptEdits unnoticed.

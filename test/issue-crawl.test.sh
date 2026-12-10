@@ -86,6 +86,7 @@ STUB
 cat >"$stubdir/claude-worktree" <<'STUB'
 #!/usr/bin/env bash
 printf 'claude-worktree %s\n' "$*" >>"$CALLS"
+printf '%s\n' "$PWD" >>"$CALLS.pwd"
 exit "${WT_RC:-0}"
 STUB
 # Only the branch listing is faked; every other git call is the real git.
@@ -296,6 +297,20 @@ else echo "FAIL: rejected group delegated"; fail=1; fi
 if ! grep '^claude-worktree ' "$calls" | grep -q "$secret"; then
   echo "ok: the delegation prompt carries no observation body"
 else echo "FAIL: observation body leaked into the delegation prompt"; fail=1; fi
+
+# The delegated worktree is anchored to claude-worktree's cwd, and since
+# agent-worktree lost --global that cwd (the `cd "$root"` in issue-crawl) is the
+# only thing keeping it on this repo. Run from an unrelated directory: every
+# claude-worktree call must still start in the repo root. The main run is
+# repeated afterwards so the checks below see its calls again.
+rm -f "$calls.pwd"
+( cd "$tmp" && run )
+want_root="$(git -C "$here/.." rev-parse --show-toplevel)"
+if [ "$rc" -eq 0 ] && [ -s "$calls.pwd" ] \
+  && [ "$(sort -u "$calls.pwd")" = "$want_root" ]; then
+  echo "ok: claude-worktree starts in the repo root even when issue-crawl runs from elsewhere"
+else echo "FAIL: delegation cwd rc=$rc want=$want_root got=$(cat "$calls.pwd" 2>/dev/null)"; fail=1; fi
+run
 
 # Clustering. The prompt is fixed; only the window start and a work dir are
 # appended.

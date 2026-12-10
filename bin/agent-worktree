@@ -90,9 +90,11 @@ set -euo pipefail
 #   --global, --self
 #                  removed; rejected with exit 1 before anything is created.
 #                  The worktree is always anchored to cwd's repo, so a delegate
-#                  never becomes the child of a session in another repo. Carve
-#                  work for another repo out with `agent-spinoff --global`
-#                  (an independent root session) instead.
+#                  never becomes the child of a session in another repo. To carve
+#                  work for the repo this script lives in (the global layer) out
+#                  of a session in another repo, use `agent-spinoff --global`
+#                  (an independent root session). Work for any other repo is
+#                  started from that repo.
 #   --tmux         launch the delegate in a detached tmux session running an
 #                  INTERACTIVE claude instead of a background agent. Use when a
 #                  human is meant to sit with it (working a design out together);
@@ -205,7 +207,7 @@ while [ $# -gt 0 ]; do
     # parent/child pair. Fail before creating anything rather than ignore the
     # flag, which would quietly anchor to the wrong repo.
     --global|--self)
-      echo "$prog: $1 was removed: the worktree is always anchored to cwd's repo. For work in another repo, carve out an independent session with \`agent-spinoff --global\`." >&2
+      echo "$prog: $1 was removed: the worktree is always anchored to cwd's repo. To carve work for the repo this script lives in out of another repo, use \`agent-spinoff --global\`; work for any other repo is started from that repo." >&2
       exit 1 ;;
     --tmux) use_tmux=1; shift ;;
     --) shift; prompt="$*"; break ;;
