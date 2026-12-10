@@ -304,8 +304,9 @@ bot の指摘で `issue-workflow.md` §5 の粒度を満たすなら `defer` で
      1 つを選ぶ判断を含まない）
 
    `mergeable` とは独立に判定する（`mergeable: true` でも `ng` はありうる。その PR は人の approve を待つ
-   通常の PR として残る）。grant 変更の有無はここでは問わない（依頼先のスクリプトと repo 側の workflow が
-   拒否する）。
+   通常の PR として残る）。保護パス・grant 変更・repo 固有の対象（dotrc の allowlist 済みラッパー等）に
+   当たるかはここでは問わない（`gh-request-approval --preview` と同じ判定を、依頼先のスクリプトと repo 側の
+   workflow が行って拒否する。同じ判定を二重に書かないため）。
 6. **verdict 出力**: 下記スキーマの JSON **だけ**を出力する。
 
 ```json
