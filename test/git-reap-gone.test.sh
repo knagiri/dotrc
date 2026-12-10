@@ -3,8 +3,8 @@
 # plus a clone, drives it into the exact state under test, and runs the real
 # script against it. No test framework; run with bash.
 #
-# Integration is judged against origin/HEAD only, so the reap must not depend on
-# HEAD or on the local base: A (stale local base), B (HEAD off the base), C
+# Integration is judged against origin/HEAD, falling back to origin/main and then
+# the local main, so the reap must not depend on HEAD or on a stale local base: A (stale local base), B (HEAD off the base), C
 # (diverged local base, no fast-forward possible) and G (run from a linked
 # worktree) all reap. I covers branches still in use by another worktree
 # (checkout, rebase, bisect, rebase --update-refs), J-L use a git shim to fail
@@ -617,6 +617,30 @@ if [ "$rc" -eq 0 ] && [ "$branch_left" = yes ] && grep -q 'unintegrated commit(s
   ok "S: a branch merged only into the local main is skipped when origin/main exists"
 else
   bad "S3: rc=$rc branch_left=$branch_left"; sed 's/^/  out| /' <<<"$out"
+fi
+
+# --- T: stderr survives scanning a worktree with a state file -----------------
+# Another worktree is bisecting (so the scan opens BISECT_START); a locked
+# worktree makes `worktree remove` fail with a git message that must still reach
+# stderr. A bare `exec 9<f 2>/dev/null` would silence it for the rest of the run.
+read -r bare work < <(new_case caseT)
+for i in 1 2 3; do commit_in "$work" "m$i.txt" "m$i"; done
+git -C "$work" push -q origin main
+git -C "$work" checkout -q -b other
+git -C "$work" checkout -q main
+merged_gone "$work"
+git -C "$work" fetch -q --prune
+git -C "$work" worktree add -q "$tmp/caseT/bs" other
+(cd "$tmp/caseT/bs" && git bisect start HEAD HEAD~3 >/dev/null 2>&1)
+git -C "$work" worktree add -q "$tmp/caseT/lk" feat
+git -C "$work" worktree lock "$tmp/caseT/lk"
+git -C "$work" checkout -q --detach 2>/dev/null
+out="$(cd "$work" && "$src" --no-fetch 2>&1)"; rc=$?
+if [ -f "$(git -C "$tmp/caseT/bs" rev-parse --path-format=absolute --git-path BISECT_START)" ] \
+   && grep -q 'cannot remove a locked working tree' <<<"$out"; then
+  ok "T: git's stderr is not swallowed after scanning a bisecting worktree"
+else
+  bad "T: rc=$rc"; sed 's/^/  out| /' <<<"$out"
 fi
 
 # --- M: a branch name with a slash (delegated branches are fix/foo) ----------

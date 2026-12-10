@@ -204,7 +204,9 @@ scan_worktrees() {
         for f in rebase-merge/head-name rebase-apply/head-name BISECT_START; do
           [ -e "$admin/$f" ] || continue
           # Existing but unreadable (EACCES/EIO) must not read as "not in use".
-          exec 9<"$admin/$f" 2>/dev/null || { scan_err="cannot read $admin/$f"; return 1; }
+          # The group scopes 2>/dev/null to the open: a bare `exec ... 2>/dev/null`
+          # would also redirect this shell's stderr for the rest of the script.
+          { exec 9<"$admin/$f"; } 2>/dev/null || { scan_err="cannot read $admin/$f"; return 1; }
           ref=""; IFS= read -r ref <&9 || true
           exec 9<&-
           ref="${ref#refs/heads/}"
@@ -212,7 +214,7 @@ scan_worktrees() {
         done
         if [ -e "$admin/rebase-merge/update-refs" ]; then
           # Open it first: a failed redirect on the loop itself would be silent.
-          exec 9<"$admin/rebase-merge/update-refs" 2>/dev/null \
+          { exec 9<"$admin/rebase-merge/update-refs"; } 2>/dev/null \
             || { scan_err="cannot read $admin/rebase-merge/update-refs"; return 1; }
           while IFS= read -r ref <&9 || [ -n "$ref" ]; do
             case "$ref" in refs/heads/*) add_user "${ref#refs/heads/}" "$cur" ;; esac
