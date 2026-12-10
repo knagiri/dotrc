@@ -12,7 +12,7 @@ sandbox_assert
 bin="$here/../bin/codex-review"
 fail=0
 
-work="$(mktemp -d -p /tmp)"  # under /tmp: the prohibitions roots are fixed paths
+work="$(mktemp -d -p /tmp)"  # under /tmp: the temp roots are fixed paths
 trap 'sandbox_cleanup; rm -rf "$work"' EXIT
 stub="$work/stub"; mkdir -p "$stub"
 nocodex="$work/nocodex"; mkdir -p "$nocodex"
@@ -175,55 +175,17 @@ for bad in "code-reviewer,,silent-failure-hunter" "code-reviewer," ",code-review
   [ "$rc" = 1 ] && ! codex_ran && kind_is usage && ok "perspective list '$bad' is rejected" || ng "perspective list '$bad'"
 done
 
-# A readable file really named `--sandbox` sits in the cwd (under /tmp, so only
-# the -* rule can reject it).
-flagdir="$work/flagdir"; mkdir -p "$flagdir"; printf 'x\n' >"$flagdir/--sandbox"
-pushd "$flagdir" >/dev/null || exit 1
-CODEX_STUB_OUT="$good" run 42 code-reviewer --sandbox
-popd >/dev/null || exit 1
-[ "$rc" = 1 ] && ! codex_ran && grep -qF 'flags are not accepted' "$work/stderr" \
-  && ok "a flag in the prohibitions slot is rejected" || ng "flag passthrough"
+# The old third positional (a prohibitions file) no longer exists: a third
+# positional is bad arguments, whatever it names, and codex is not started.
+printf 'x\n' >"$work/extra-arg"
+CODEX_STUB_OUT="$good" run 42 code-reviewer "$work/extra-arg"
+[ "$rc" = 1 ] && ! codex_ran && kind_is usage && ok "a third positional argument is rejected" || ng "third positional"
 
-run 42 code-reviewer "$work/prohib-x" extra
-[ "$rc" = 1 ] && ! codex_ran && ok "four arguments are rejected" || ng "four arguments"
-
-run 42 code-reviewer "$work/missing-file"
-[ "$rc" = 1 ] && ! codex_ran && ok "unreadable prohibitions file is rejected" || ng "missing prohibitions file"
-
-# A readable file outside the temp dirs (this test file itself, in the checkout)
-# must not be shipped to codex.
-CODEX_STUB_OUT="$good" run 42 code-reviewer "$here/codex-review.test.sh"
-[ "$rc" = 1 ] && ! codex_ran && ok "prohibitions file outside the temp dirs is rejected" || ng "outside temp dir"
-# TMPDIR / CLAUDE_JOB_DIR pointed at the file's dir do not widen the accepted roots.
-TMPDIR="$here" CLAUDE_JOB_DIR="$here" CODEX_STUB_OUT="$good" run 42 code-reviewer "$here/codex-review.test.sh"
-[ "$rc" = 1 ] && ! codex_ran && ok "TMPDIR / CLAUDE_JOB_DIR do not widen the accepted roots" || ng "env-widened roots"
-# ~/.claude/jobs is a root of its own: the HOME here sits outside /tmp (otherwise
-# the /tmp root would accept the file and the jobs root would go untested).
+# HOME outside /tmp so that ~/.claude/jobs is a root of its own for the
+# --new-dir and --increment <dir> tests below.
 outhome="$(mktemp -d -p /var/tmp)"
 trap 'sandbox_cleanup; rm -rf "$work" "$outhome"' EXIT
-mkdir -p "$outhome/.claude/jobs/j1/tmp" "$outhome/.claude/jobs-x"
-printf 'JOB_PROHIBITION\n' >"$outhome/.claude/jobs/j1/tmp/p"
-printf 'SIBLING_PROHIBITION\n' >"$outhome/.claude/jobs-x/p"
-HOME="$outhome" CODEX_STUB_OUT="$good" run 42 code-reviewer "$outhome/.claude/jobs/j1/tmp/p"
-[ "$rc" = 0 ] && grep -qF JOB_PROHIBITION "$work/stdin" && ok "prohibitions under ~/.claude/jobs are accepted" || ng "job dir"
-# A sibling that merely shares the root's name as a prefix is not under it.
-HOME="$outhome" CODEX_STUB_OUT="$good" run 42 code-reviewer "$outhome/.claude/jobs-x/p"
-[ "$rc" = 1 ] && ! codex_ran && ok "a sibling sharing the jobs root as a name prefix is rejected" || ng "prefix sibling"
-
-# The jobs root is $HOME/.claude/jobs and does not follow CLAUDE_CONFIG_DIR: a
-# file under <config>/jobs is rejected, while one under $HOME/.claude/jobs is still accepted.
-mkdir -p "$outhome/cfg/jobs/x"
-printf 'CFG_JOB_PROHIBITION\n' >"$outhome/cfg/jobs/x/p"
-HOME="$outhome" CLAUDE_CONFIG_DIR="$outhome/cfg" CODEX_STUB_OUT="$good" run 42 code-reviewer "$outhome/cfg/jobs/x/p"
-[ "$rc" = 1 ] && ! codex_ran && ok "<CLAUDE_CONFIG_DIR>/jobs is not an accepted root" || ng "config-dir jobs root"
-HOME="$outhome" CLAUDE_CONFIG_DIR="$outhome/cfg" CODEX_STUB_OUT="$good" run 42 code-reviewer "$outhome/.claude/jobs/j1/tmp/p"
-[ "$rc" = 0 ] && grep -qF JOB_PROHIBITION "$work/stdin" \
-  && ok "\$HOME/.claude/jobs stays accepted with CLAUDE_CONFIG_DIR set" || ng "home jobs root with config dir"
-
-# A symlink inside the temp dir pointing outside it is resolved first.
-ln -s "$here/codex-review.test.sh" "$work/link-out"
-CODEX_STUB_OUT="$good" run 42 code-reviewer "$work/link-out"
-[ "$rc" = 1 ] && ! codex_ran && ok "symlink escaping the temp dir is rejected" || ng "symlink escape"
+mkdir -p "$outhome/.claude/jobs/j1/tmp"
 
 GH_FAIL=1 CODEX_STUB_OUT="$good" run 42 code-reviewer
 [ "$rc" = 2 ] && ! codex_ran && [ ! -s "$out" ] && ok "gh failure exits 2 without running codex" || ng "gh failure"
@@ -603,19 +565,6 @@ GH_VIEW_FAIL_AFTER="$work/moved" CODEX_STUB_OUT="$good" run 42 code-reviewer
   && ! grep -qF 'moved' "$work/stderr" \
   && ok "a failing second pr view exits 2 as a gh failure" || ng "second view failure"
 
-# Prohibitions are passed verbatim.
-printf '%s\n' 'Never touch ~/.codex PROHIBITION_MARKER' >"$work/prohib"
-CODEX_STUB_OUT="$good" run 42 code-reviewer "$work/prohib"
-[ "$rc" = 0 ] && grep -qF 'Never touch ~/.codex PROHIBITION_MARKER' "$work/stdin" \
-  && ok "prohibitions file reaches the prompt verbatim" || ng "prohibitions"
-
-# A symlink under /tmp to a file inside the roots is read through (the content
-# comes from the opened file). The swap between check and copy is timing-dependent
-# and not tested here.
-ln -s "$work/prohib" "$work/link-in"
-CODEX_STUB_OUT="$good" run 42 code-reviewer "$work/link-in"
-[ "$rc" = 0 ] && grep -qF 'PROHIBITION_MARKER' "$work/stdin" && ok "symlink to a file inside the roots is read through" || ng "symlink in"
-
 # Failures must never read as "no findings".
 CODEX_STUB_OUT='' run 42 code-reviewer
 [ "$rc" = 5 ] && [ ! -s "$out" ] && ok "empty -o output exits 5 with empty stdout" || ng "empty output"
@@ -855,13 +804,7 @@ new_dir CLAUDE_JOB_DIR="$outhome/.claude/jobs/j2"
 jobtmp="$(readlink -f "$outhome/.claude/jobs/j2")/tmp"
 [ "$rc" = 0 ] && [ "$(wc -l <"$out")" = 1 ] && nd_made_in "$jobtmp" && ! codex_ran && [ ! -s "$work/stderr" ] \
   && ok "--new-dir creates the dir under <CLAUDE_JOB_DIR>/tmp" || ng "new-dir job dir: $nd"
-# A prohibitions file written into it is accepted by a review.
-if nd_made_in "$jobtmp"; then
-  printf 'NEWDIR_PROHIBITION\n' >"$nd/prohibitions.txt"
-  HOME="$outhome" CODEX_STUB_OUT="$good" run 42 code-reviewer "$nd/prohibitions.txt"
-  [ "$rc" = 0 ] && grep -qF NEWDIR_PROHIBITION "$work/stdin" \
-    && ok "a prohibitions file in the --new-dir dir is accepted" || ng "new-dir prohibitions"
-fi
+nd_inc="$nd"  # reused as an --increment <dir> in the --increment section
 nd1="$nd"; new_dir CLAUDE_JOB_DIR="$outhome/.claude/jobs/j2"
 [ "$rc" = 0 ] && nd_made_in "$jobtmp" && [ "$nd" != "$nd1" ] && ok "--new-dir makes a new dir each run" || ng "new-dir fresh"
 # A CLAUDE_JOB_DIR reached through a symlink: the printed path is the resolved one.
@@ -1184,12 +1127,9 @@ git -C "$srepo" config diff.noprefix true
 GH_FAIL_DIFF=1 run_since 42 code-reviewer --since "$c1"
 git -C "$srepo" config --unset diff.noprefix
 [ "$rc" = 0 ] && has INC_BODY && ok "--since does not call gh pr diff and ignores diff.noprefix" || ng "local diff"
-# Argument placement: before the positionals, and next to a prohibitions file.
+# Argument placement: before the positionals (after them is the cases above).
 run_since --since "$c1" 42 code-reviewer
 [ "$rc" = 0 ] && jq -e '.since != null and .pr == 42' "$out" >/dev/null && ok "--since may come before the positionals" || ng "since first"
-run_since 42 code-reviewer "$work/prohib" --since "$c1"
-[ "$rc" = 0 ] && has PROHIBITION_MARKER && jq -e '.since != null' "$out" >/dev/null \
-  && ok "--since coexists with a prohibitions file" || ng "since with prohibitions"
 pushd "$srepo" >/dev/null || exit 1
 CODEX_STUB_OUT="$good" run --new-dir
 popd >/dev/null || exit 1
@@ -1264,6 +1204,32 @@ for bad in "42 $side $inc:7" "42 zzzzzzz $inc:1" "42 $c1 $work/nodir:1" "42 $c1 
   run_inc ${bad%:*}
   [ "$rc" = "${bad##*:}" ] && [ ! -e "$inc/increment.diff" ] && ! codex_ran && ok "--increment ${bad%:*} exits ${bad##*:}" || ng "--increment $bad"
 done
+# <dir> must be under /tmp or $HOME/.claude/jobs (HOME here is outside /tmp so
+# the jobs root is tested on its own). The rejected dirs are outside the
+# checkout, so a broken guard cannot write into tracked files.
+outside="$outhome/outside"; mkdir -p "$outside"
+mkdir -p "$outhome/.claude/jobs-x" "$outhome/cfg/jobs/x"
+# rejected_inc <name> <dir>: the last run_inc was refused as usage and wrote nothing into <dir>.
+rejected_inc() {
+  [ "$rc" = 1 ] && kind_is usage && [ ! -e "$2/increment.diff" ] && ok "$1" || ng "$1"
+}
+run_inc 42 "$c1" "$outside"
+rejected_inc "--increment <dir> outside the temp roots is rejected" "$outside"
+# The env roots are the dir's parent: widening the roots by TMPDIR / CLAUDE_JOB_DIR would accept it.
+TMPDIR="$outhome" CLAUDE_JOB_DIR="$outhome" run_inc 42 "$c1" "$outside"
+rejected_inc "TMPDIR / CLAUDE_JOB_DIR do not widen the --increment roots" "$outside"
+HOME="$outhome" run_inc 42 "$c1" "$outhome/.claude/jobs/j1/tmp"
+[ "$rc" = 0 ] && [ -s "$outhome/.claude/jobs/j1/tmp/increment.diff" ] && ok "--increment <dir> under ~/.claude/jobs is accepted" || ng "inc jobs root"
+# A dir made by --new-dir is accepted as the --increment <dir>.
+HOME="$outhome" run_inc 42 "$c1" "$nd_inc"
+[ "$rc" = 0 ] && [ -s "$nd_inc/increment.diff" ] && ok "a --new-dir dir is accepted as the --increment <dir>" || ng "inc new-dir dir"
+HOME="$outhome" run_inc 42 "$c1" "$outhome/.claude/jobs-x"
+rejected_inc "a sibling sharing the jobs root as a name prefix is rejected" "$outhome/.claude/jobs-x"
+HOME="$outhome" CLAUDE_CONFIG_DIR="$outhome/cfg" run_inc 42 "$c1" "$outhome/cfg/jobs/x"
+rejected_inc "<CLAUDE_CONFIG_DIR>/jobs is not an accepted root" "$outhome/cfg/jobs/x"
+ln -s "$outside" "$work/link-out"
+run_inc 42 "$c1" "$work/link-out"
+rejected_inc "--increment <dir> symlinked outside the temp roots is rejected" "$outside"
 run_inc 42 "$c1" "$inc" extra
 [ "$rc" = 1 ] && ok "--increment with a fifth argument is bad arguments" || ng "--increment extra"
 # The base branch must be known to the checkout (nothing is fetched).
