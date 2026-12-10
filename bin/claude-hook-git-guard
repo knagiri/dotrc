@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # claude-hook-git-guard -- Claude Code PreToolUse hook (matcher "Bash") that
-# inspects the git invocations in tool_input.command and denies one case:
+# inspects the git invocations in tool_input.command. It denies one case and
+# asks for one:
 #
 #   git stash pop|apply|drop|branch|clear
 #     The stash stack lives in the common git dir, so the main checkout and
@@ -21,6 +22,27 @@
 #     clear looks at every entry. push/save/list/show/create/store and a bare
 #     `git stash` pass. An entry that does not resolve passes too: git fails on
 #     its own and nothing is taken.
+#
+#   git switch -c|-C|--create|--force-create <name>, git checkout -b|-B <name>
+#     (also the glued forms -c<name> / --create=<name> / -b<name>)
+#     Creating a branch in the main working tree leaves the main checkout on
+#     another branch with the changes that follow. The target dir is a main
+#     working tree when `git rev-parse --path-format=absolute --git-common-dir
+#     --git-dir` prints the same path twice -> ask. A linked worktree (the two
+#     differ), a dir that is not in a git repo, or a target dir that cannot be
+#     resolved -> nothing: creating a branch takes nothing from another
+#     session, so a case that cannot be judged passes. A submodule's checkout
+#     has its git dir under the superproject's .git/modules/ as both paths, so
+#     it counts as a main working tree and is asked about.
+#     `git branch <name>` does not move the checkout and is not judged. Known
+#     limits: `cd` is not followed (`cd .worktrees/x && git switch -c y` run
+#     from the main working tree is asked about; the reverse passes), short
+#     options bundled before the flag (`checkout -qb x`) are not seen, and
+#     editing straight on the main working tree's branch without creating one
+#     is not caught here.
+#
+# Decisions: when one call has both, deny wins over ask, and the reasons shown
+# are those of the winning decision only.
 #
 # Detection is deliberately naive: the aim is catching accidental calls, not an
 # adversary. The command string is cut into parts on ; && || | and newlines,
@@ -45,7 +67,7 @@
 # cannot say who owns it (or the target dir cannot be resolved).
 #
 # Output: a PreToolUse hookSpecificOutput JSON object on stdout when a call is
-# denied, nothing otherwise, exit 0. A missing prerequisite (jq or git) prints
+# denied or asked about, nothing otherwise, exit 0. A missing prerequisite (jq or git) prints
 # one line to stderr and exits 1 (a non-blocking error, so the call proceeds but the
 # transcript shows it). An unreadable input or a case that cannot be judged
 # otherwise passes silently; set -u aborts exit non-zero.
@@ -54,7 +76,11 @@ set -u
 decision=""
 reasons=()
 
-add_decision() { # <deny> <reason>
+add_decision() { # <deny|ask> <reason>
+  case "$decision:$1" in
+    deny:ask) return ;;
+    ask:deny) reasons=() ;;
+  esac
   decision="$1"
   reasons+=("$2")
 }
@@ -152,17 +178,36 @@ check_stash_clear() { # <dir>
   fi
 }
 
+hint_branch='main working tree でブランチを作ろうとしている。commit を伴う変更（doc を含む）は既定で worktree へ委譲する: WHAT/HOW が確定していれば delegate-to-worktree、ユーザーと対話しながら詰める段なら `claude-worktree <name> -b <branch>`（add-only）で作りユーザーに /cd を頼む。ユーザーが「この場でやって」と明示したときだけ承認して進める（session-scope.md §5）。'
+
+check_branch_create() { # <dir> <switch|checkout> <args...>
+  local dir="$1" cmd="$2" a hit="" common gitdir
+  shift 2
+  for a in "$@"; do
+    [ "$a" = -- ] && break
+    case "$cmd:$a" in
+      switch:-[cC]|switch:--create|switch:--force-create|switch:-[cC]?*|switch:--create=*|switch:--force-create=*|\
+      checkout:-[bB]|checkout:-[bB]?*) hit="$a"; break ;;
+    esac
+  done
+  [ -n "$hit" ] || return 0
+  [ "$dir_unknown" = 1 ] && return 0
+  { read -r common; read -r gitdir; } < <(git -C "$dir" rev-parse --path-format=absolute --git-common-dir --git-dir 2>/dev/null)
+  [ -n "${common:-}" ] && [ "$common" = "${gitdir:-}" ] || return 0
+  add_decision ask "git $cmd $hit を確認する: $hint_branch"
+}
+
 dir_unknown=0   # the target dir of the git call being checked is unknown
 
-# git_re captures: 11 = the global options, 15 = the stash subcommand, 17 =
-# the arguments after the subcommand. Renumber when a group is added before
-# them.
+# git_re captures: 11 = the global options, 15 = the subcommand (stash /
+# switch / checkout), 17 = the arguments after it (for stash, its own
+# subcommand first). Renumber when a group is added before them.
 ws='[[:space:]]+'
 arg='[^[:space:]]+'
 name='[A-Za-z_][A-Za-z0-9_]*'
 wrapper="($name=$arg|timeout($ws-[ks]$ws$arg|$ws-$arg)*$ws$arg|nice($ws-n$ws$arg|$ws-$arg)?|nohup|stdbuf($ws-$arg)*|time($ws-p)?|command($ws-p)?|env($ws-[uCS]$ws$arg|$ws-$arg|$ws$name=$arg)*|xargs($ws-[nPILsdEa]$ws$arg|$ws-$arg)*)$ws"
 gopt="(-[Cc]$ws$arg|--(git-dir|work-tree|namespace|config-env|super-prefix)$ws$arg|-$arg)$ws"
-git_re="^[[:space:]]*($wrapper)*([^[:space:]]*/)?git$ws(($gopt)*)stash$ws(pop|apply|drop|branch|clear)([[:space:]]+(.*))?$"
+git_re="^[[:space:]]*($wrapper)*([^[:space:]]*/)?git$ws(($gopt)*)(stash|switch|checkout)([[:space:]]+(.*))?$"
 
 check_part() { # <cwd> <part>
   [[ $2 =~ $git_re ]] || return 0
@@ -185,7 +230,10 @@ check_part() { # <cwd> <part>
     [[ $a =~ ^(\&|[0-9]*)[\<\>] || $a = '&' ]] && continue
     args+=("${a//[\"\']/}")   # quotes are not read by git here: "stash@{0}" -> stash@{0}
   done
-  check_stash "$dir" "$sub" "${args[@]}"
+  case "$sub" in
+    stash) check_stash "$dir" "${args[@]}" ;;
+    *) check_branch_create "$dir" "$sub" "${args[@]}" ;;
+  esac
 }
 
 main() {
