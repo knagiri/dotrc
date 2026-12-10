@@ -199,7 +199,7 @@ worktree 作成（`<main-top>/.worktrees/<name>`）・`git fetch`・base 解決�
 |---|---|---|
 | 無人委譲（既定） | `claude --bg --permission-mode auto` | detached tmux session (`<repo>_<name>`) 内で `agy -i "<prompt>"`（対話モードの既定が Auto mode） |
 | 人間同席（`--tmux`） | detached tmux session 内で `claude --permission-mode acceptEdits` | detached tmux session 内で `agy --mode accept-edits -i "<prompt>"` |
-| 親子 link 記録 | banner の short ID で `agent-queue link` | 起動 env（`AGENT_DELEGATOR_SESSION_ID`, `AGENT_DELEGATE_REPO`, `AGENT_DELEGATE_BRANCH`）を子へ渡し、初回 `SessionStart` hook が自動 `link` |
+| 親子 link 記録 | banner の short ID で `agent-queue link`（`--tmux` では未記録） | 無人委譲時のみ起動 env（`AGENT_DELEGATOR_SESSION_ID`, `AGENT_DELEGATE_REPO`, `AGENT_DELEGATE_BRANCH`）を子へ渡し、初回 `SessionStart` hook が自動 `link`（`--tmux` 人間同席では未注入とし `agent-stop-bg` から保護） |
 | 停止・完了 | `agent-stop-bg <id>`（`done` + `claude stop`） | `agent-stop-bg <id>`（`done` + 該当 pane/プロセスの SIGTERM 停止） |
 | 切り出し（`agent-spinoff`） | `CLAUDE_CODE_*` 剥離 + detached tmux window | `ANTIGRAVITY_*` 剥離 + detached tmux window（`agy -i "<prompt>"`） |
 

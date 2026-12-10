@@ -1575,9 +1575,10 @@ if [ "$rc" -eq 0 ] \
    && grep -Fxq 'AGENT_DELEGATE_BRANCH=agyunattended' "$agy_tmux_log" \
    && grep -Fq '.delegate/report.md' "$agy_tmux_log" \
    && grep -Fq 'agent-queue memo' "$agy_tmux_log" \
+   && grep -Fq 'agent-queue send --to aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001 --kind report --report .delegate/report.md' "$agy_tmux_log" \
    && grep -qF 'agent    : agy' <<<"$out" \
    && grep -qF 'agy running with auto' <<<"$out"; then
-  echo "ok: --agent agy unattended launches agy --mode auto -i with auto-link env and report protocol"
+  echo "ok: --agent agy unattended launches agy --mode auto -i with auto-link env and report+inbox protocol"
 else
   echo "FAIL: --agent agy unattended rc=$rc out=$out"; sed 's/^/  argv| /' "$agy_tmux_log" 2>/dev/null; fail=1
 fi
@@ -1589,17 +1590,22 @@ else
   echo "FAIL: --agent agy outer tmux env leak"; grep -E '^(ANTIGRAVITY|AGENT_DELEGAT)' "$agy_tmux_env" 2>/dev/null; fail=1
 fi
 
-# --agent agy --tmux inside tmux: uses accept-edits and pane-return wrapper.
+# --agent agy --tmux inside tmux: uses accept-edits and pane-return wrapper,
+# and deliberately omits AGENT_DELEGATOR_SESSION_ID + agent-queue send so
+# human-attended agy sessions cannot be stopped by agent-stop-bg.
 agy_tmux_in="$tmp/agy-tmux-in.log"
 out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
-  export PATH="$stubbin:$PATH" TMUX_STUB_LOG="$agy_tmux_in" TMUX=fake TMUX_PANE=%7
+  export PATH="$stubbin:$PATH" TMUX_STUB_LOG="$agy_tmux_in" TMUX=fake TMUX_PANE=%7 \
+    ANTIGRAVITY_CONVERSATION_ID="aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001"
   "$wt" --agent agy --tmux agyinteractive -- "design together"; } 2>&1)"; rc=$?
 if [ "$rc" -eq 0 ] \
    && grep -Fq 'agy --mode accept-edits -i "$1"' "$agy_tmux_in" \
    && grep -Fq 'tmux switch-client -c "$c" -t "$2"' "$agy_tmux_in" \
    && grep -Fxq '%7' "$agy_tmux_in" \
+   && ! grep -q '^AGENT_DELEGATOR_SESSION_ID=' "$agy_tmux_in" \
+   && ! grep -Fq 'agent-queue send' "$agy_tmux_in" \
    && grep -qF 'agy running with accept-edits' <<<"$out"; then
-  echo "ok: --agent agy --tmux inside tmux uses accept-edits and pane-return wrapper"
+  echo "ok: --agent agy --tmux uses accept-edits, omits auto-link env & inbox report, and preserves pane-return"
 else
   echo "FAIL: --agent agy --tmux rc=$rc out=$out"; sed 's/^/  argv| /' "$agy_tmux_in" 2>/dev/null; fail=1
 fi
@@ -1616,12 +1622,14 @@ else
   echo "FAIL: agy role inherit rc=$rc out=$out"; fail=1
 fi
 
-# Existing tmux session blocks a second --agent agy launch.
+# Existing tmux session blocks a second --agent agy launch BEFORE creating worktree/branch.
 if (cd "$cwdrepo" && PATH="$stubbin:$PATH" TMUX_STUB_HAS=1 TMUX_STUB_LOG="$tmp/agy-dup.log" \
-    "$wt" --agent agy agydup -- "dup") >/dev/null 2>&1; then
-  echo "FAIL: existing tmux session should block --agent agy launch"; fail=1
+    "$wt" --agent agy agydup -- "dup") >/dev/null 2>&1 \
+   || [ -d "$cwdrepo/.worktrees/agydup" ] \
+   || git -C "$cwdrepo" show-ref --verify --quiet refs/heads/agydup; then
+  echo "FAIL: existing tmux session should block --agent agy launch before creating worktree/branch"; fail=1
 else
-  echo "ok: existing tmux session blocks second --agent agy launch"
+  echo "ok: existing tmux session blocks --agent agy launch before creating worktree or branch"
 fi
 
 # Repo basename containing '.' has its tmux session name sanitized to '_'.
