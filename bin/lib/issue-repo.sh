@@ -41,3 +41,4 @@ issue_repo_require_private() {
     exit 5
   fi
 }
+# gate-d live check: harmless comment (PR closed after the check)
