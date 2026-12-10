@@ -1,7 +1,7 @@
 ---
 name: harness-from-retrospective
 description: 委譲されたタスクなどを完遂した直後に、自分の作業を振り返って「こうすればよかった」を恒久ハーネス（rule / CLAUDE.md / lint / test / hook / allowlist）の候補として拾い、観測として起票するときに使う。実装はしない。「この作業を振り返って提案して」「振り返ってハーネス提案して」等の依頼でも使う（提案は観測の起票として出る）。
-allowed-tools: Read, Glob, Grep, Bash(gh-issue-file *)
+allowed-tools: Read, Glob, Grep, Bash(gh-issue-file *), Bash(agent-review-once --new-dir)
 ---
 
 # harness-from-retrospective

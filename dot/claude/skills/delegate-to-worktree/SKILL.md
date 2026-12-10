@@ -1,7 +1,7 @@
 ---
 name: delegate-to-worktree
 description: WHAT と HOW（設計）が固まった作業を別 workspace の自律 agent に委譲する。agent-worktree を session 起動形式（-- 付き）で呼び、無人委譲 agent（claude --bg / agy detached tmux, auto mode）を起こして implement-and-review skill に着手させる。「agent-worktree / claude-worktree で作業して」「worktree 作成から」「別 worktree / workspace でやらせて」「これを別 agent に任せて」「delegate して」系の依頼で使う。worktree を作るだけ（初期タスクを伴わない）の要求のときだけ add-only で呼ぶ。
-allowed-tools: Bash(agent-worktree *), Bash(agent-stop-bg *), Bash(git worktree list), Bash(git rev-parse *), Read, Glob, Grep, SendMessage
+allowed-tools: Bash(agent-worktree *), Bash(agent-stop-bg *), Bash(agent-queue wait), Bash(agent-queue wait *), Bash(agent-queue inbox), Bash(agent-queue inbox *), Bash(agent-queue send *), Bash(git worktree list), Bash(git rev-parse *), Read, Glob, Grep, SendMessage
 ---
 
 # delegate-to-worktree
