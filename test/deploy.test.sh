@@ -102,7 +102,7 @@ check "the re-run still expands dot/ entries" \
 stderr_a="$sandbox/stderr_a"
 run_capture_stderr "$repo/bin/deploy.sh" "$home_a" "$stderr_a"
 check "re-running deploy.sh reports the skip on stderr instead of staying silent" \
-  "$(if grep -qF 'already in' "$stderr_a" && grep -qF 'skipped' "$stderr_a"
+  "$(if grep -qE 'already in .*; skipped' "$stderr_a"
      then echo 0; else echo 1; fi)"
 
 # --- Case B: the same two runs without the guard ----------------------------
@@ -631,11 +631,100 @@ chmod +x "$mfail/bin/deploy.sh" "$mfail/bin/dotrc-config-template"
 mfail="$(cd "$mfail" && pwd -P)"
 home_m_fail="$sandbox/home_m_fail"; mkdir -p "$home_m_fail"
 stderr_m_fail="$sandbox/stderr_m_fail"
-run_capture_stderr "$mfail/bin/deploy.sh" "$home_m_fail" "$stderr_m_fail"
+run_capture_stderr "$mfail/bin/deploy.sh" "$home_m_fail" "$stderr_m_fail"; rc_m_fail=$?
 leftover_tmp="$(find "$home_m_fail/.config/dotrc" -maxdepth 1 -name '.config.*' 2>/dev/null)"
-check "a failing template generator leaves no dotrc/config or temp file behind" \
-  "$(if [ ! -e "$home_m_fail/.config/dotrc/config" ] && [ -z "$leftover_tmp" ] \
-       && grep -qF "deploy.sh: failed to generate $home_m_fail/.config/dotrc/config" "$stderr_m_fail"
+check "a failing template generator exits 0, leaves no dotrc/config or temp file behind, and continues deploy" \
+  "$(if [ "$rc_m_fail" -eq 0 ] && [ ! -e "$home_m_fail/.config/dotrc/config" ] && [ -z "$leftover_tmp" ] \
+       && grep -qF "deploy.sh: failed to generate $home_m_fail/.config/dotrc/config" "$stderr_m_fail" \
+       && [ -L "$home_m_fail/.example" ]
+     then echo 0; else echo 1; fi)"
+
+# Empty stdout with exit 0 must not create an empty config file.
+mempty="$sandbox/mempty"
+mkdir -p "$mempty/bin/lib" "$mempty/rc" "$mempty/dot/example"
+: >"$mempty/rc/bashrc"
+: >"$mempty/dot/example/file"
+cp "$src" "$mempty/bin/deploy.sh"
+cp "$here/../bin/lib/dotrc-config.sh" "$mempty/bin/lib/dotrc-config.sh"
+printf '#!/usr/bin/env bash\nexit 0\n' >"$mempty/bin/dotrc-config-template"
+chmod +x "$mempty/bin/deploy.sh" "$mempty/bin/dotrc-config-template"
+mempty="$(cd "$mempty" && pwd -P)"
+home_m_empty="$sandbox/home_m_empty"; mkdir -p "$home_m_empty"
+stderr_m_empty="$sandbox/stderr_m_empty"
+run_capture_stderr "$mempty/bin/deploy.sh" "$home_m_empty" "$stderr_m_empty"; rc_m_empty=$?
+leftover_empty="$(find "$home_m_empty/.config/dotrc" -maxdepth 1 -name '.config.*' 2>/dev/null)"
+check "an empty-output generator exits 0, creates no dotrc/config or temp file, and continues deploy" \
+  "$(if [ "$rc_m_empty" -eq 0 ] && [ ! -e "$home_m_empty/.config/dotrc/config" ] && [ -z "$leftover_empty" ] \
+       && grep -qF "deploy.sh: failed to generate $home_m_empty/.config/dotrc/config" "$stderr_m_empty" \
+       && [ -L "$home_m_empty/.example" ]
+     then echo 0; else echo 1; fi)"
+
+# Discrimination control: without [ -s ... ], empty stdout leaves a 0-byte config file.
+grep -vF '[ -s "${__dotrc_config_tmp}" ]' "$mempty/bin/deploy.sh" >"$mempty/bin/deploy-empty-ok.sh"
+chmod +x "$mempty/bin/deploy-empty-ok.sh"
+check "the empty-output control really differs from deploy.sh" \
+  "$(if ! cmp -s "$mempty/bin/deploy.sh" "$mempty/bin/deploy-empty-ok.sh"; then echo 0; else echo 1; fi)"
+home_m_empty2="$sandbox/home_m_empty2"; mkdir -p "$home_m_empty2"
+run "$mempty/bin/deploy-empty-ok.sh" "$home_m_empty2"
+check "without the non-empty check, empty stdout would create a 0-byte dotrc/config" \
+  "$(if [ -f "$home_m_empty2/.config/dotrc/config" ] && [ ! -s "$home_m_empty2/.config/dotrc/config" ]
+     then echo 0; else echo 1; fi)"
+
+# Broken symlink at dotrc/config is left untouched, reported on stderr, and deploy continues.
+home_m_broken="$sandbox/home_m_broken"; mkdir -p "$home_m_broken/.config/dotrc"
+ln -s "$sandbox/nonexistent-config" "$home_m_broken/.config/dotrc/config"
+stderr_m_broken="$sandbox/stderr_m_broken"
+run_capture_stderr "$mrepo/bin/deploy.sh" "$home_m_broken" "$stderr_m_broken"; rc_m_broken=$?
+check "a broken dotrc/config symlink is kept, reported on stderr, and deploy exits 0" \
+  "$(if [ "$rc_m_broken" -eq 0 ] \
+       && [ -L "$home_m_broken/.config/dotrc/config" ] \
+       && [ ! -e "$home_m_broken/.config/dotrc/config" ] \
+       && [ "$(readlink "$home_m_broken/.config/dotrc/config")" = "$sandbox/nonexistent-config" ] \
+       && grep -qF "is a broken symlink; skipped creating $home_m_broken/.config/dotrc/config" "$stderr_m_broken" \
+       && [ -L "$home_m_broken/.example" ]
+     then echo 0; else echo 1; fi)"
+
+# Discrimination control: without ! -L, a broken symlink would be replaced with a regular file.
+sed 's|^    if \[ ! -e "${__dotrc_config}" \] && \[ ! -L "${__dotrc_config}" \]; then$|    if [ ! -e "${__dotrc_config}" ]; then|' \
+  "$mrepo/bin/deploy.sh" >"$mrepo/bin/deploy-clobber-broken.sh"
+chmod +x "$mrepo/bin/deploy-clobber-broken.sh"
+check "the broken-symlink control really differs from deploy.sh" \
+  "$(if ! cmp -s "$mrepo/bin/deploy.sh" "$mrepo/bin/deploy-clobber-broken.sh"; then echo 0; else echo 1; fi)"
+home_m_broken2="$sandbox/home_m_broken2"; mkdir -p "$home_m_broken2/.config/dotrc"
+ln -s "$sandbox/nonexistent-config" "$home_m_broken2/.config/dotrc/config"
+run "$mrepo/bin/deploy-clobber-broken.sh" "$home_m_broken2"
+check "without ! -L, a broken dotrc/config symlink would be overwritten" \
+  "$(if [ ! -L "$home_m_broken2/.config/dotrc/config" ] && [ -f "$home_m_broken2/.config/dotrc/config" ]
+     then echo 0; else echo 1; fi)"
+
+# Missing/non-executable helper or generator reports the skip on stderr and continues deploy.
+mnogen="$sandbox/mnogen"
+mkdir -p "$mnogen/bin/lib" "$mnogen/rc" "$mnogen/dot/example"
+: >"$mnogen/rc/bashrc"
+: >"$mnogen/dot/example/file"
+cp "$src" "$mnogen/bin/deploy.sh"
+cp "$here/../bin/lib/dotrc-config.sh" "$mnogen/bin/lib/dotrc-config.sh"
+cp "$here/../bin/dotrc-config-template" "$mnogen/bin/dotrc-config-template"
+chmod +x "$mnogen/bin/deploy.sh"
+chmod -x "$mnogen/bin/dotrc-config-template"
+mnogen="$(cd "$mnogen" && pwd -P)"
+home_m_noexec="$sandbox/home_m_noexec"; mkdir -p "$home_m_noexec"
+stderr_m_noexec="$sandbox/stderr_m_noexec"
+run_capture_stderr "$mnogen/bin/deploy.sh" "$home_m_noexec" "$stderr_m_noexec"; rc_m_noexec=$?
+check "a non-executable dotrc-config-template reports the skip on stderr and exits 0" \
+  "$(if [ "$rc_m_noexec" -eq 0 ] && [ ! -e "$home_m_noexec/.config/dotrc/config" ] \
+       && grep -qF "missing or not executable; skipped creating dotrc/config" "$stderr_m_noexec" \
+       && [ -L "$home_m_noexec/.example" ]
+     then echo 0; else echo 1; fi)"
+
+rm -f "$mnogen/bin/lib/dotrc-config.sh"
+home_m_nohelper="$sandbox/home_m_nohelper"; mkdir -p "$home_m_nohelper"
+stderr_m_nohelper="$sandbox/stderr_m_nohelper"
+run_capture_stderr "$mnogen/bin/deploy.sh" "$home_m_nohelper" "$stderr_m_nohelper"; rc_m_nohelper=$?
+check "a missing dotrc-config.sh helper reports the skip on stderr and exits 0" \
+  "$(if [ "$rc_m_nohelper" -eq 0 ] && [ ! -e "$home_m_nohelper/.config/dotrc/config" ] \
+       && grep -qF "not found; skipped creating dotrc/config" "$stderr_m_nohelper" \
+       && [ -L "$home_m_nohelper/.example" ]
      then echo 0; else echo 1; fi)"
 
 exit "$fail"

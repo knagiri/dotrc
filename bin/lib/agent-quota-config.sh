@@ -4,13 +4,14 @@
 # between threshold resolution and config template generation.
 #
 # Config keys in ${XDG_CONFIG_HOME:-$HOME/.config}/dotrc/config (overridable by
-# same-named environment variables via dotrc_config):
+# same-named environment variables via dotrc_config; builtin defaults are
+# defined in _AGENT_QUOTA_DEFAULTS below or printed by `dotrc-config-template`):
 #
-#   AGENT_QUOTA_WEEKLY_HIGH_PCT          default: 80  (alert when weekly used_pct >= N)
-#   AGENT_QUOTA_WEEKLY_PACE_MARGIN       default: 20  (alert when used_pct - elapsed_pct >= N pt)
-#   AGENT_QUOTA_WEEKLY_PACE_MIN_ELAPSED  default: 15  (minimum elapsed_pct before pace alert fires)
-#   AGENT_QUOTA_WEEKLY_PACE_MIN_USED     default: 30  (minimum used_pct before pace alert fires)
-#   AGENT_QUOTA_STALE_HOURS              default: 24  (ignore snapshots older than N hours)
+#   AGENT_QUOTA_WEEKLY_HIGH_PCT          alert when weekly used_pct >= N
+#   AGENT_QUOTA_WEEKLY_PACE_MARGIN       alert when used_pct - elapsed_pct >= N pt
+#   AGENT_QUOTA_WEEKLY_PACE_MIN_ELAPSED  minimum elapsed_pct before pace alert fires
+#   AGENT_QUOTA_WEEKLY_PACE_MIN_USED     minimum used_pct before pace alert fires
+#   AGENT_QUOTA_STALE_HOURS              ignore snapshots older than N hours
 #
 # Functions:
 #   agent_quota_default <KEY>     prints the builtin default for <KEY>, or returns 2.

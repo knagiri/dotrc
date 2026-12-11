@@ -46,7 +46,7 @@ cat <<'EOF'
 #
 # Format: one KEY=value per line.
 # - Blank lines and lines starting with '#' are ignored.
-# - Values are taken literally after the first '=' (no quoting or expansion).
+# - Values are everything after the first '=', with surrounding whitespace trimmed (no quoting or expansion).
 # - Uncomment a line (remove the leading '# ') to override its builtin default.
 # - Non-empty same-named environment variables take precedence over this file.
 # - Run `dotrc-config-template` to inspect the latest defaults.

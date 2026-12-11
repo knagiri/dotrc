@@ -205,7 +205,11 @@ fi
 # Created with commented-out defaults only when absent; a re-run never touches
 # an existing file. Write via a temp file in the same directory so a failing
 # generator never leaves an empty or partial config file behind.
-if [ -f "${REPO_DIR}/bin/lib/dotrc-config.sh" ] && [ -x "${REPO_DIR}/bin/dotrc-config-template" ]; then
+if [ ! -f "${REPO_DIR}/bin/lib/dotrc-config.sh" ]; then
+    echo "deploy.sh: ${REPO_DIR}/bin/lib/dotrc-config.sh not found; skipped creating dotrc/config" >&2
+elif [ ! -x "${REPO_DIR}/bin/dotrc-config-template" ]; then
+    echo "deploy.sh: ${REPO_DIR}/bin/dotrc-config-template missing or not executable; skipped creating dotrc/config" >&2
+else
     # shellcheck source=bin/lib/dotrc-config.sh
     . "${REPO_DIR}/bin/lib/dotrc-config.sh"
     __dotrc_config="$(dotrc_config_file)"
@@ -224,6 +228,8 @@ if [ -f "${REPO_DIR}/bin/lib/dotrc-config.sh" ] && [ -x "${REPO_DIR}/bin/dotrc-c
         else
             echo "deploy.sh: failed to prepare directory for ${__dotrc_config}" >&2
         fi
+    elif [ -L "${__dotrc_config}" ] && [ ! -e "${__dotrc_config}" ]; then
+        echo "deploy.sh: ${__dotrc_config} is a broken symlink; skipped creating ${__dotrc_config}" >&2
     fi
 fi
 

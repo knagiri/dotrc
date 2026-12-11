@@ -280,7 +280,15 @@ fi
 # --- 4. Using template as actual config file ---------------------------------
 cfg="$HOME/.config/dotrc/config"
 mkdir -p "${cfg%/*}"
-cp "$tpl" "$cfg"
+
+# Uncommenting `# ISSUE_REPO=` with a value is actually read by dotrc_config.
+sed 's|^# ISSUE_REPO=$|ISSUE_REPO=example-org/example-repo|' "$tpl" >"$cfg"
+issue_val="$(env -u ISSUE_REPO bash -c '. "$1"; dotrc_config ISSUE_REPO' _ "$repo/bin/lib/dotrc-config.sh" 2>/dev/null)"
+if [ "$issue_val" = "example-org/example-repo" ]; then
+  pass "uncommenting '# ISSUE_REPO=' with a value is read from config"
+else
+  nope "uncommenting '# ISSUE_REPO=' with a value yielded: $issue_val"
+fi
 
 # Accidentally uncommenting `# ISSUE_REPO=` without adding a value still counts as unset.
 sed 's|^# ISSUE_REPO=$|ISSUE_REPO=|' "$tpl" >"$cfg"
@@ -317,14 +325,21 @@ fi
 # Control B: adding a new dotrc_config caller under bin/ makes key coverage fail.
 fake_bin="$tmp/fake_bin"
 mkdir -p "$fake_bin/lib"
-cp "$repo/bin/agent-quota" "$repo/bin/dotrc-config-template" "$fake_bin/"
-cp "$repo/bin/lib/dotrc-config.sh" "$repo/bin/lib/issue-repo.sh" \
-   "$repo/bin/lib/agent-role.sh" "$repo/bin/lib/agent-quota-config.sh" "$fake_bin/lib/"
-printf '#!/usr/bin/env bash\nval="$(dotrc_config NEW_UNTRACKED_KEY default)"\n' >"$fake_bin/new-tool"
-if ! check_key_coverage "$fake_bin" "$tpl" >/dev/null 2>&1; then
-  pass "control B: adding an un-templated dotrc_config caller fails key coverage check"
+for f in "$repo/bin"/*; do
+  [ -f "$f" ] || continue
+  case "${f##*/}" in agent-queue|claude-queue) continue ;; esac
+  cp "$f" "$fake_bin/"
+done
+cp "$repo/bin/lib"/*.sh "$fake_bin/lib/"
+if ! check_key_coverage "$fake_bin" "$tpl" 2>"$err"; then
+  nope "control B baseline failed before adding new-tool: $(cat "$err")"
 else
-  nope "control B: key coverage did not catch new caller"
+  printf '#!/usr/bin/env bash\nval="$(dotrc_config NEW_UNTRACKED_KEY default)"\n' >"$fake_bin/new-tool"
+  if ! check_key_coverage "$fake_bin" "$tpl" 2>"$err" && grep -qxF -- '-NEW_UNTRACKED_KEY' "$err"; then
+    pass "control B: adding an un-templated dotrc_config caller fails key coverage check"
+  else
+    nope "control B: key coverage did not catch new caller (err=$(cat "$err"))"
+  fi
 fi
 rm -f "$fake_bin/new-tool"
 

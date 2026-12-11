@@ -4,22 +4,24 @@
 # role, using machine-local config (bin/lib/dotrc-config.sh) and caller env.
 #
 # Config keys in ${XDG_CONFIG_HOME:-$HOME/.config}/dotrc/config (overridable by
-# same-named environment variables via dotrc_config):
+# same-named environment variables via dotrc_config; builtin defaults are
+# defined in _AGENT_DEFAULT_BUILTIN / _AGENT_ROLE_DEFAULTS /
+# _AGENT_MODEL_DEFAULTS below or printed by `dotrc-config-template`):
 #
-#   AGENT_DEFAULT               fallback agent when caller is unknown (default: claude)
-#   AGENT_ROLE_DELEGATE         default: inherit
-#   AGENT_ROLE_REVIEW           default: opposite
-#   AGENT_ROLE_SECOND_OPINION   default: opposite
-#   AGENT_ROLE_CRAWL            default: agy
-#   AGENT_ROLE_SPINOFF          default: inherit
-#   AGENT_MODEL_CLAUDE_ULTRA    default: fable
-#   AGENT_MODEL_CLAUDE_HEAVY    default: opus
-#   AGENT_MODEL_CLAUDE_STANDARD default: sonnet
-#   AGENT_MODEL_CLAUDE_LIGHT    default: haiku
-#   AGENT_MODEL_AGY_ULTRA       default: gemini-4-carbon-high
-#   AGENT_MODEL_AGY_HEAVY       default: gemini-4-neon-high
-#   AGENT_MODEL_AGY_STANDARD    default: gemini-4-neon-medium
-#   AGENT_MODEL_AGY_LIGHT       default: gemini-4-hydrogen-medium
+#   AGENT_DEFAULT               fallback agent when caller is unknown
+#   AGENT_ROLE_DELEGATE         routing rule for delegate role
+#   AGENT_ROLE_REVIEW           routing rule for review role
+#   AGENT_ROLE_SECOND_OPINION   routing rule for second-opinion role
+#   AGENT_ROLE_CRAWL            routing rule for issue crawl role
+#   AGENT_ROLE_SPINOFF          routing rule for spin-off role
+#   AGENT_MODEL_CLAUDE_ULTRA    Claude model for ultra tier
+#   AGENT_MODEL_CLAUDE_HEAVY    Claude model for heavy tier
+#   AGENT_MODEL_CLAUDE_STANDARD Claude model for standard tier
+#   AGENT_MODEL_CLAUDE_LIGHT    Claude model for light tier
+#   AGENT_MODEL_AGY_ULTRA       Antigravity model for ultra tier
+#   AGENT_MODEL_AGY_HEAVY       Antigravity model for heavy tier
+#   AGENT_MODEL_AGY_STANDARD    Antigravity model for standard tier
+#   AGENT_MODEL_AGY_LIGHT       Antigravity model for light tier
 #
 # Model tier ranking (strongest to lightest): ultra > heavy > standard > light.
 # Family capability rankings used for the builtin defaults:
@@ -37,7 +39,7 @@
 #      - inherit: caller from env (ANTIGRAVITY_CONVERSATION_ID -> agy,
 #                 CLAUDE_CODE_SESSION_ID -> claude), else AGENT_DEFAULT
 #      - opposite: inverse of caller, else AGENT_DEFAULT
-#   3. AGENT_DEFAULT (default: claude).
+#   3. AGENT_DEFAULT (builtin default: _AGENT_DEFAULT_BUILTIN).
 #
 # Resolution in `agent_resolve_model <agent> <tier-or-name>`:
 #   - <agent> must be claude or agy; <tier-or-name> must be non-empty.
