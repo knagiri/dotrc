@@ -361,7 +361,7 @@ cluster_agent_run() {
 # write; every failure is reported through act (failed=1) and the rest goes on,
 # except within one merge (see below).
 cluster_apply() {
-  local plan="$1" cand="$2" i op g t title out num s ok n_ops order subs_raw
+  local plan="$1" cand="$2" i op g t title out num s ok n_ops order subs_raw opj obs_raw skip
   local -a obsn subs moved
   # Read the count and the execution order before the first write: a jq failure
   # here must not look like "nothing to change" or end in zero operations run.
@@ -375,13 +375,16 @@ cluster_apply() {
   # The list is read on fd 3 so that no command run below can eat it from stdin.
   while read -r i <&3; do
     [ -n "$i" ] || continue
-    op="$(jq -r --argjson i "$i" '.operations[$i].op' "$plan")"
-    mapfile -t obsn < <(jq -r --argjson i "$i" '.operations[$i].observations[]' "$plan")
-    jq -r --argjson i "$i" '.operations[$i].body' "$plan" >"$cdir/body-$i.md" \
-      || { echo "error: cluster: cannot write the body of operation $i; skipped" >&2; failed=1; continue; }
+    # Read the operation once, checked: an unreadable one is reported, not dropped silently.
+    skip="error: cluster: cannot read operation $i; skipped"
+    opj="$(jq -c --argjson i "$i" '.operations[$i]' "$plan")" || { echo "$skip" >&2; failed=1; continue; }
+    op="$(jq -er '.op' <<<"$opj")" || { echo "$skip" >&2; failed=1; continue; }
+    obs_raw="$(jq -r '.observations[]' <<<"$opj")" || { echo "$skip" >&2; failed=1; continue; }
+    obsn=(); [ -z "$obs_raw" ] || mapfile -t obsn <<<"$obs_raw"
+    jq -r '.body' <<<"$opj" >"$cdir/body-$i.md" || { echo "$skip" >&2; failed=1; continue; }
     case "$op" in
       create)
-        title="$(jq -r --argjson i "$i" '.operations[$i].title' "$plan")"
+        title="$(jq -er '.title' <<<"$opj")" || { echo "$skip" >&2; failed=1; continue; }
         echo "cluster: create a group for ${obsn[*]/#/#}: $title"
         if ! out="$(gh-issue-group create --title "$title" --body-file "$cdir/body-$i.md")"; then
           echo "error: cluster: create failed; ${obsn[*]/#/#} left unparented" >&2; failed=1; continue
@@ -393,7 +396,7 @@ cluster_apply() {
         fi
         act "cluster: attach ${obsn[*]/#/#} to new group #$num" gh-issue-group attach "$num" "${obsn[@]}" ;;
       attach)
-        g="$(jq -r --argjson i "$i" '.operations[$i].group' "$plan")"
+        g="$(jq -er '.group' <<<"$opj")" || { echo "$skip" >&2; failed=1; continue; }
         act "cluster: attach ${obsn[*]/#/#} to group #$g" gh-issue-group attach "$g" "${obsn[@]}" ;;
       merge)
         # One composite step, so that no order of separate detach / attach /
@@ -401,8 +404,9 @@ cluster_apply() {
         # some: the source is closed only once every sub-issue moved, and closed
         # as not planned (a completed close would make step 1 of the next pass
         # close what it held as leftovers).
-        s="$(jq -r --argjson i "$i" '.operations[$i].source_group' "$plan")"
-        t="$(jq -r --argjson i "$i" '.operations[$i].target_group' "$plan")"
+        # Both ends are fixed before the first detach.
+        s="$(jq -er '.source_group' <<<"$opj")" && t="$(jq -er '.target_group' <<<"$opj")" \
+          || { echo "$skip" >&2; failed=1; continue; }
         # Checked: an unreadable list must not look like a source with no sub-issues, which would close it.
         subs_raw="$(jq -r --argjson s "$s" '.[] | select(.number == $s) | .sub_issues[].number' "$cand")" || { echo "error: cluster: cannot read the sub-issues of #$s; merge into #$t skipped, #$s left open" >&2; failed=1; continue; }
         subs=(); [ -z "$subs_raw" ] || mapfile -t subs <<<"$subs_raw"
@@ -421,8 +425,9 @@ cluster_apply() {
           echo "error: cluster: merge of #$s into #$t is incomplete; #$s is left open" >&2; failed=1
         fi ;;
       set_body)
-        g="$(jq -r --argjson i "$i" '.operations[$i].group' "$plan")"
+        g="$(jq -er '.group' <<<"$opj")" || { echo "$skip" >&2; failed=1; continue; }
         act "cluster: set body of group #$g" gh-issue-group set-body "$g" "$cdir/body-$i.md" ;;
+      *) echo "error: cluster: unknown op '$op' in operation $i; skipped" >&2; failed=1 ;;
     esac
   done 3<<<"$order"
 }

@@ -141,6 +141,7 @@ STUB
 real_jq="$(command -v jq)"
 cat >"$stubdir/jq" <<STUB
 #!/usr/bin/env bash
+if [ -n "\${JQ_FAIL_OP:-}" ] && [[ " \$* " == *" --argjson i "* ]]; then echo "jq stub: forced failure" >&2; exit 5; fi
 if [ -n "\${JQ_FAIL_S:-}" ] && [[ " \$* " == *" --argjson s "* ]]; then echo "jq stub: forced failure" >&2; exit 5; fi
 if [ -n "\${JQ_FAIL_T:-}" ] && [[ " \$* " == *" --arg t "* ]]; then echo "jq stub: forced failure" >&2; exit 5; fi
 exec "$real_jq" "\$@"
@@ -1169,6 +1170,21 @@ JQ_FAIL_S=1 run_script "$mroot/bin/issue-crawl"
 if called "gh-issue-group close 3 --not-planned"; then
   echo "ok: without the check the source is closed after a failed read (the case above is discriminating)"
 else echo "FAIL: subs-guard mutant did not close 3 writes=$(gig_calls)"; fail=1; fi
+
+# An operation that cannot be read is reported and fails the pass, not dropped silently.
+JQ_FAIL_OP=1 run
+if [ "$rc" -eq 2 ] && ! grep -q '^gh-issue-group ' "$calls" && grep -q 'cannot read operation' "$tmp/err"; then
+  echo "ok: an unreadable operation is reported and skipped, and the pass exits 2"
+else echo "FAIL: op read failure rc=$rc writes=$(gig_calls) err=$(cat "$tmp/err")"; fail=1; fi
+mk_mroot op-guard
+sed -e 's/ || { echo "\$skip" >&2; failed=1; continue; }/ || true/' -e '/^      \*) echo "error: cluster: unknown op/d' "$crawl" >"$mroot/bin/issue-crawl"; chmod +x "$mroot/bin/issue-crawl"
+if cmp -s "$crawl" "$mroot/bin/issue-crawl"; then
+  echo "FAIL: the op-guard mutant is identical; the check below is a no-op"; fail=1
+fi
+JQ_FAIL_OP=1 run_script "$mroot/bin/issue-crawl"
+if [ "$rc" -eq 0 ] && ! grep -q 'cannot read operation' "$tmp/err"; then
+  echo "ok: without the checks an unreadable operation vanishes silently (the case above is discriminating)"
+else echo "FAIL: op-guard mutant rc=$rc err=$(cat "$tmp/err")"; fail=1; fi
 
 # A candidate's sub-issue list shorter than its count stops clustering before
 # the agent: a merge would leave the missing ones in a closed group.
