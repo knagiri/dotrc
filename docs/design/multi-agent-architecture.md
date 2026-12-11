@@ -261,7 +261,7 @@ agent-session handoff [--to claude|agy] [--mark-done] [--launch] [<session-id>]
 
 `claude-digest` は廃止対象のため含めず、日次自動化は `issue-crawl` と `agent-queue-watch` に絞る。
 
-- `issue-crawl`（[agent-issue-workflow.md](agent-issue-workflow.md)）: クラスタリング実行を `AGENT_ROLE_CRAWL`、グループ委譲を `agent-worktree --global`（`AGENT_ROLE_DELEGATE` に従う）へ切り替える。`agy` 委譲時の無人起動ゲートは `claude-queue daemon-running` ではなく既存 tmux server の生存確認とし、systemd service の環境変数を新規 server へ持ち込まない既存の不変条件を維持する。
+- `issue-crawl`（[agent-issue-workflow.md](agent-issue-workflow.md)）: クラスタリング実行を `AGENT_ROLE_CRAWL`、グループ委譲を `agent-worktree`（`AGENT_ROLE_DELEGATE` に従う）へ切り替える。`agy` 委譲時の無人起動ゲートは `claude-queue daemon-running` ではなく既存 tmux server の生存確認とし、systemd service の環境変数を新規 server へ持ち込まない既存の不変条件を維持する。
 - systemd user units: `dot/systemd-user/agent-queue-watch.{service,timer}` へ移行し、`issue-crawl.service` は内部呼び出しを `agent-*` へ更新する。
 
 ## 段階的な移行順（依存関係）

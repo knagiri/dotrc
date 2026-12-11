@@ -24,8 +24,7 @@ set -euo pipefail
 #   --agent <claude|agy>
 #                  agent to launch (overrides AGENT_ROLE_SPINOFF / AGENT_DEFAULT).
 #   --global       anchor to the repo this script lives in (e.g. your dotfiles
-#                  repo), not cwd. Same meaning and spelling as in
-#                  agent-worktree.
+#                  repo), not cwd.
 #   --model <tier|name>
 #                  pass --model <resolved> to the launched agent. Tier names
 #                  (`ultra` | `heavy` | `standard` | `light`) resolve per target agent via

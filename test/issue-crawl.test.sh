@@ -86,6 +86,7 @@ STUB
 cat >"$stubdir/claude-worktree" <<'STUB'
 #!/usr/bin/env bash
 printf 'claude-worktree %s\n' "$*" >>"$CALLS"
+printf '%s\n' "$PWD" >>"$CALLS.pwd"
 exit "${WT_RC:-0}"
 STUB
 # Only the branch listing is faked; every other git call is the real git.
@@ -281,7 +282,7 @@ else echo "FAIL: rejected marking calls=$(cat "$calls")"; fail=1; fi
 # Delegation: one slot left (one open auto PR), so only the largest group goes,
 # on a branch of its own and marked before the worktree starts.
 wt="$(grep -c '^claude-worktree ' "$calls")"
-if [ "$wt" -eq 1 ] && grep -q '^claude-worktree --global --model opus group-2-20260630000000 -- ' "$calls" \
+if [ "$wt" -eq 1 ] && grep -q '^claude-worktree --model opus group-2-20260630000000 -- ' "$calls" \
   && called "gh-issue-group mark 2 delegated"; then
   echo "ok: the cap leaves one slot, filled by the group with the most observations"
 else echo "FAIL: delegation wt=$wt calls=$(cat "$calls")"; fail=1; fi
@@ -296,6 +297,20 @@ else echo "FAIL: rejected group delegated"; fail=1; fi
 if ! grep '^claude-worktree ' "$calls" | grep -q "$secret"; then
   echo "ok: the delegation prompt carries no observation body"
 else echo "FAIL: observation body leaked into the delegation prompt"; fail=1; fi
+
+# The delegated worktree is anchored to claude-worktree's cwd, and since
+# agent-worktree lost --global that cwd (the `cd "$root"` in issue-crawl) is the
+# only thing keeping it on this repo. Run from an unrelated directory: every
+# claude-worktree call must still start in the repo root. The main run is
+# repeated afterwards so the checks below see its calls again.
+rm -f "$calls.pwd"
+( cd "$tmp" && run; exit "$rc" ); rc=$?
+want_root="$(git -C "$here/.." rev-parse --show-toplevel)"
+if [ "$rc" -eq 0 ] && [ -s "$calls.pwd" ] \
+  && [ "$(sort -u "$calls.pwd")" = "$want_root" ]; then
+  echo "ok: claude-worktree starts in the repo root even when issue-crawl runs from elsewhere"
+else echo "FAIL: delegation cwd rc=$rc want=$want_root got=$(cat "$calls.pwd" 2>/dev/null)"; fail=1; fi
+run
 
 # Clustering. The prompt is fixed; only the window start and a work dir are
 # appended.
@@ -525,7 +540,7 @@ prs "$(pr 401 CLOSED null '"2026-06-01T12:00:00Z"' group-4-20260610000000)" \
   "$(pr 501 CLOSED null '"2026-06-25T00:00:00Z"' group-5-20260615000000)"
 run
 if called "gh-issue-group mark 4 clear" \
-  && grep -q '^claude-worktree --global --model opus group-4-20260630000000 -- ' "$calls"; then
+  && grep -q '^claude-worktree --model opus group-4-20260630000000 -- ' "$calls"; then
   echo "ok: a rejected group with observations newer than its closed PR is cleared and delegated again"
 else echo "FAIL: rejection lift calls=$(cat "$calls")"; fail=1; fi
 
