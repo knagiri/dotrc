@@ -59,6 +59,7 @@ jobs:
             bin/codex-review \
             bin/codex-review-tally \
             bin/db-query \
+            bin/dotrc-config-template \
             bin/gh-automerge \
             bin/gh-await-reviews \
             bin/gh-issue-file \
@@ -78,6 +79,7 @@ jobs:
             bin/git-set-commit-sign \
             bin/git-wt-stash \
             bin/lib/agent-env.sh \
+            bin/lib/agent-quota-config.sh \
             bin/lib/agent-role.sh \
             bin/lib/agy-rules-sync.sh \
             bin/lib/approve-dotrc.sh \
@@ -111,6 +113,7 @@ jobs:
             test/context-size-limits.test.sh \
             test/db-query.test.sh \
             test/deploy.test.sh \
+            test/dotrc-config-template.test.sh \
             test/dotrc-config.test.sh \
             test/gh-automerge.test.sh \
             test/gh-issue-file.test.sh \

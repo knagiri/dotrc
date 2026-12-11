@@ -19,6 +19,8 @@ set -euo pipefail
 here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 # shellcheck source=bin/lib/dotrc-config.sh
 . "$here/lib/dotrc-config.sh"
+# shellcheck source=bin/lib/agent-quota-config.sh
+. "$here/lib/agent-quota-config.sh"
 
 usage() {
   cat >&2 <<'EOF'
@@ -583,11 +585,11 @@ cmd_check() {
 
   local weekly_high_pct weekly_pace_margin weekly_pace_min_elapsed weekly_pace_min_used
   local stale_hours
-  weekly_high_pct="$(dotrc_config AGENT_QUOTA_WEEKLY_HIGH_PCT 80)"
-  weekly_pace_margin="$(dotrc_config AGENT_QUOTA_WEEKLY_PACE_MARGIN 20)"
-  weekly_pace_min_elapsed="$(dotrc_config AGENT_QUOTA_WEEKLY_PACE_MIN_ELAPSED 15)"
-  weekly_pace_min_used="$(dotrc_config AGENT_QUOTA_WEEKLY_PACE_MIN_USED 30)"
-  stale_hours="$(dotrc_config AGENT_QUOTA_STALE_HOURS 24)"
+  weekly_high_pct="$(dotrc_config AGENT_QUOTA_WEEKLY_HIGH_PCT "$(agent_quota_default AGENT_QUOTA_WEEKLY_HIGH_PCT)")"
+  weekly_pace_margin="$(dotrc_config AGENT_QUOTA_WEEKLY_PACE_MARGIN "$(agent_quota_default AGENT_QUOTA_WEEKLY_PACE_MARGIN)")"
+  weekly_pace_min_elapsed="$(dotrc_config AGENT_QUOTA_WEEKLY_PACE_MIN_ELAPSED "$(agent_quota_default AGENT_QUOTA_WEEKLY_PACE_MIN_ELAPSED)")"
+  weekly_pace_min_used="$(dotrc_config AGENT_QUOTA_WEEKLY_PACE_MIN_USED "$(agent_quota_default AGENT_QUOTA_WEEKLY_PACE_MIN_USED)")"
+  stale_hours="$(dotrc_config AGENT_QUOTA_STALE_HOURS "$(agent_quota_default AGENT_QUOTA_STALE_HOURS)")"
 
   require_num AGENT_QUOTA_WEEKLY_HIGH_PCT "$weekly_high_pct"
   require_num AGENT_QUOTA_WEEKLY_PACE_MARGIN "$weekly_pace_margin"
