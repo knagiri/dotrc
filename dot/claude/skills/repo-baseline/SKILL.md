@@ -18,8 +18,8 @@ doc の役割分担は `~/.claude/rules/repo-docs.md` が正典で、この skil
   失わせても気づけないため
 - **既存の運用を上書きしない。** 既存 repo（特に勤務先の repo）は既に一定の水準で運用されている
   ことが多い。既存の設定・CI・doc の配置・慣習がある項目には触れず、欠けている項目だけを提案する
-- **個人 repo 専用の値は owner が個人 account の repo にだけ提案する。** required approvals 0、
-  ruleset の bypass list を空にすること、作成時の既定 private がこれに当たる。agent とユーザーが
+- **個人 repo 専用の値は owner が個人 account の repo にだけ提案する。** ruleset の bypass list に
+  Repository admin を入れること、作成時の既定 private がこれに当たる。agent とユーザーが
   同じ GitHub identity で動く前提の値なので、org の repo では前提が成り立たない
 
 ## baseline
@@ -31,8 +31,9 @@ doc の役割分担は `~/.claude/rules/repo-docs.md` が正典で、この skil
 | auto-merge | 有効 | `pr-automerge` が auto-merge を張るため |
 | merge 後の branch 自動削除 | 有効 | `git-reap-gone` が `[gone]` を完了の合図にするため |
 | 既定 branch の保護 | ruleset で PR 必須・CI を required check・force push と削除を禁止 | |
-| required approvals | 0（個人 repo） | 同じ identity では自分の PR を approve できず、1 以上だと merge できない。人間の review が要る PR は `pr-automerge` を呼ばないことで担保する（`pr-automerge`「grant 変更を含む PR は auto-merge させない」） |
-| bypass list | 空（個人 repo） | owner が bypass できると、同じ identity の agent も bypass できる |
+| required approvals | 1、push 時に古い approve を外す（`dismiss_stale_reviews_on_push`） | `gh-automerge` は base branch がこの 2 つを要求していないと auto-merge を張らない（exit 7。条件は `bin/gh-automerge` ヘッダ）。approve 後に push された内容が approve 済みのまま merge されないようにするため |
+| bypass list | Repository admin、`pull_request` mode（個人 repo） | 同じ identity では自分の PR を approve できないので、人間は UI の bypass merge で merge する。bypass は同じ identity の agent も使いうるが、agent の merge 経路は `--admin` を付けない `gh-automerge` だけで、`gh pr merge` は allowlist 外なので承認が要る（`claude-settings.md`「gh コマンドの allow 方針」） |
+| bot approve（任意） | 入れるかはユーザーが選ぶ | 入れない repo では agent の PR は auto-merge 待ちのまま止まり、人間が approve か bypass merge で merge する。入れるなら GitHub App・approve 用 Environment と secret・`workflow_dispatch` の approve workflow・`gh-request-approval` の設定ファイルを人間が手作業で用意する（agent は設定しない）。仕組みと前提は `bin/gh-request-approval` のヘッダ、dotrc の実例は `.github/workflows/approve-agent-pr.yml`、設計は `docs/design/gh-wrappers.md`「`gh-request-approval`」（パスは dotrc の checkout 内） |
 | CI | 言語に合わせた lint + test の GitHub Actions。テスト対象が無くても空に近い workflow を置く | |
 | CD | deploy 先があれば方針を design doc に書く（実装はしない）。無ければ「CD 無し」と書く | 決めた結果として残すため |
 | main への直接 commit の早期検出 | その clone の `.git/hooks/pre-commit` に dotrc の `githooks/pre-commit` を symlink する | ruleset はサーバー側で塞ぐが、agent が気づくのは push で弾かれた時点になる。手元の hook なら commit した時点で気づかせられる |
@@ -97,14 +98,16 @@ gh api -X POST repos/{owner}/{repo}/rulesets --input <file>
   "name": "default branch protection",
   "target": "branch",
   "enforcement": "active",
-  "bypass_actors": [],
+  "bypass_actors": [
+    { "actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "pull_request" }
+  ],
   "conditions": { "ref_name": { "include": ["~DEFAULT_BRANCH"], "exclude": [] } },
   "rules": [
     { "type": "deletion" },
     { "type": "non_fast_forward" },
     { "type": "pull_request", "parameters": {
-        "required_approving_review_count": 0,
-        "dismiss_stale_reviews_on_push": false,
+        "required_approving_review_count": 1,
+        "dismiss_stale_reviews_on_push": true,
         "require_code_owner_review": false,
         "require_last_push_approval": false,
         "required_review_thread_resolution": false } },
@@ -115,6 +118,7 @@ gh api -X POST repos/{owner}/{repo}/rulesets --input <file>
 }
 ```
 
+- `bypass_actors` は個人 repo 専用の値（原則）。org の repo では入れない
 - `required_status_checks` の `context` は CI が一度走って job 名（check の名前）が確定してから
   入れる。CI がまだ走っていない repo では、まず `required_status_checks` 抜きで ruleset を作り、
   CI の PR が走った後に rule を足す。存在しない名前を required にすると、その check は永久に
