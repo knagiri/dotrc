@@ -458,6 +458,7 @@ boundary_mutant 'unsetting GITHUB_TOKEN' claude 's/ -u GH_TOKEN -u GITHUB_TOKEN/
 boundary_mutant 'AGENT_QUEUE_IGNORE=1' claude 's/^    AGENT_QUEUE_IGNORE=1)$/    )/'
 boundary_mutant 'stripping the session markers' agy 's/^  local -a envp=("${AGENT_STRIP_ENV\[@\]}" /  local -a envp=(env /'
 boundary_mutant 'the empty dir' agy 's#( cd "$cdir/cwd" \&\& #( #'
+boundary_mutant 'unsetting GH_REPO' claude 's/ -u GITHUB_TOKEN -u GH_REPO/ -u GITHUB_TOKEN/'
 
 # The operations the prompt describes, the schema allows and the validator
 # knows are the same set (a prompt edit that drifts from them fails here).
