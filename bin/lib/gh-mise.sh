@@ -107,8 +107,12 @@ gh_mise_main_root() {
 # included, so a GH_REPO the caller happens to carry (e.g. a session started
 # with GH_REPO pointed at another repo) would make a wrapper read -- or merge --
 # a PR of that repo instead of the one gh_mise runs in. A wrapper that means
-# another repo names it with -R. GH_HOST stays: with it set, gh refuses a cwd
-# whose remotes are on another host rather than retargeting the call.
+# another repo names it with -R. GH_HOST stays. For a call that resolves the repo
+# from the cwd (pr view / pr merge, `{owner}/{repo}` in `gh api`), gh then stops
+# on a cwd whose remotes are on another host instead of retargeting the call.
+# A call that names no repo from the cwd (`gh api graphql` without --hostname, a
+# `-R OWNER/NAME` without a host) goes to the host GH_HOST names. Dropping it
+# would change where such a `gh api` goes in a GHE repo.
 gh_mise() {
   if [ -z "$gh_mise_dir" ]; then
     echo "gh_mise: no directory set; call gh_mise_use first" >&2

@@ -23,6 +23,16 @@ try() {  # try <lib> <sed args...> -> "<rc> <mutate_err>"
   bash -c '. "$1"; shift; rc=0; mutate_file "$@" || rc=$?; printf "%s %s\n" "$rc" "$mutate_err"' \
     _ "$l" "$src" "$tmp/dst" "$@" 2>/dev/null
 }
+# same shell: a failing mutate_file, then (optionally with cmp replaced by a
+# function returning 2) a second call; prints the second call's "<rc> <mutate_err>"
+try_after_fail() {  # try_after_fail <lib> <second call's cmp rc or "-"> <sed args...>
+  local l="$1" crc="$2"; shift 2
+  bash -c '. "$1"; crc="$2"; shift 2
+    mutate_file "$SRC" "$DST" "s/[/x/" || true
+    [ "$crc" = - ] || eval "cmp() { return $crc; }"
+    rc=0; mutate_file "$SRC" "$DST" "$@" || rc=$?; printf "%s %s\n" "$rc" "$mutate_err"' \
+    _ "$l" "$crc" "$@" 2>/dev/null
+}
 check_lib() {
   local l="$1" r
   r="$(try "$l" 's/one/ONE/')"
@@ -33,6 +43,16 @@ check_lib() {
   [[ "$r" == "1 the mutant is empty"* ]] || { echo "  (empty: $r)"; return 1; }
   r="$(try "$l" 's/nothing/x/')"
   [[ "$r" == "1 the mutant is identical"* ]] || { echo "  (no-op: $r)"; return 1; }
+  # mutate_err is reset on a later success (same shell, after a failure)
+  r="$(SRC="$src" DST="$tmp/dst" try_after_fail "$l" - 's/one/ONE/')"
+  [ "$r" = "0 " ] || { echo "  (err not reset: $r)"; return 1; }
+  # a cmp that fails (rc 2) is a refusal, not a difference; rc 1 is accepted
+  r="$(SRC="$src" DST="$tmp/dst" try_after_fail "$l" 2 's/one/ONE/')"
+  [[ "$r" == "1 cmp failed (rc=2)"* ]] || { echo "  (cmp rc 2: $r)"; return 1; }
+  r="$(SRC="$src" DST="$tmp/dst" try_after_fail "$l" 1 's/one/ONE/')"
+  [ "$r" = "0 " ] || { echo "  (cmp rc 1: $r)"; return 1; }
+  r="$(SRC="$src" DST="$tmp/dst" try_after_fail "$l" 0 's/one/ONE/')"
+  [[ "$r" == "1 the mutant is identical"* ]] || { echo "  (cmp rc 0: $r)"; return 1; }
   # several sed arguments are passed through
   r="$(try "$l" -e 's/one/ONE/' -e 's/two/TWO/')"
   [ "$r" = "0 " ] && grep -qx 'echo TWO' "$tmp/dst" || { echo "  (two -e: $r)"; return 1; }
@@ -54,7 +74,9 @@ mutant() {  # mutant <name> <sed expression>
 }
 mutant nosedrc 's/^  if \[ "\$rc" -ne 0 \]; then$/  if false; then/'
 mutant noempty 's/^  elif \[ ! -s "\$dst" \]; then$/  elif false; then/'
-mutant nocmp 's/^  elif cmp -s "\$src" "\$dst"; then$/  elif false; then/'
+mutant nocmp 's/^      0) mutate_err="the mutant is identical/      0) return 0 ;; 9) mutate_err="the mutant is identical/'
+mutant nocmprc 's/^      \*) mutate_err="cmp failed/      *) return 0 ;; 9) mutate_err="cmp failed/'
+mutant noreset 's/^  mutate_err=""$/  :/'
 mutant noargs 's/^  sed "\$@" "\$src"/  sed "$1" "$src"/'
 
 exit "$fail"

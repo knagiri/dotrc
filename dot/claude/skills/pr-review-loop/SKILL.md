@@ -82,7 +82,8 @@ thread の resolve は reply コメントの投稿とは別物で、`gh-commands
    返る JSON の `head_sha` / `expected` / `observed` / `missing` / `last_activity_at` を保持する。`last_activity_at` を
    `LAST_SEEN` として記録する（これはイテレーション 1 の分。以降は手順 2.a-0 で毎イテレーション更新する）。
    あわせて `gh pr view <PR> --json baseRefName --jq .baseRefName` を `BASE` として記録する（レビュー役が読む
-   diff の base。手順 2.a-0 で `LAST_SEEN` と同時に更新し、手順 3.a で照合する）。
+   diff の base。手順 2.a-0 で `LAST_SEEN` と同時に更新し、手順 3.a で照合する）。取得が失敗または空なら
+   収束とせず手順 4（停止・報告）へ（空の `BASE` は 3.a の照合が空同士で一致し、`base=` 付きの収束行を出してしまう）。
    `observed` / `last_activity_at` は **現 HEAD（`head_sha`）宛の activity だけ**から計算される（review は
    宛先 commit が HEAD のもの、standalone comment は HEAD commit より新しいもの）。前 commit 宛の review で
    settle しないので、push 直後に呼んでも新 HEAD 宛の review を待つ。
@@ -98,7 +99,7 @@ thread の resolve は reply コメントの投稿とは別物で、`gh-commands
 
    a-0. **`LAST_SEEN` の更新**: イテレーション 2 以降は、レビュー役を dispatch する**前**に
       `gh-await-reviews <PR>` を実行し、返る `last_activity_at` を `LAST_SEEN` に代入する
-      （`<DETECTION_REPORT>` も返ってきた最新の内容に差し替える。`BASE` も手順 0 と同じコマンドで読み直す）。イテレーション 1 は手順 0 が
+      （`<DETECTION_REPORT>` も返ってきた最新の内容に差し替える。`BASE` も手順 0 と同じコマンドで読み直す。取得が失敗または空なら収束とせず手順 4（停止・報告）へ）。イテレーション 1 は手順 0 が
       この待機そのものなので、手順 0 で記録した値をそのまま使い、再実行はしない。
       **更新はイテレーションの開始時に打つ。終了時ではない。** 終了時に打つと、レビュー役が読み終えた
       後に届いたレビューまで「見た」ことにして飲み込み、手順 3.a が取りこぼす。開始時に打てば
@@ -303,7 +304,7 @@ thread の resolve は reply コメントの投稿とは別物で、`gh-commands
       更新される）。返った `head_sha` が、最後のレビュー役を dispatch する前の `gh-await-reviews`（手順 0 / 2.a-0）が
       返した `head_sha` と違うときも、レビュー役が読んでいない commit があるので同じく手順 2 に戻る（新 HEAD 宛の
       activity がまだ無いと `last_activity_at` は null のままで、時刻の比較では気づけず、未レビューの HEAD に
-      `approve_gate` 付きの収束行が付くため）。`gh pr view <PR> --json baseRefName --jq .baseRefName` が `BASE` と
+      `approve_gate` 付きの収束行が付くため）。`gh pr view <PR> --json baseRefName --jq .baseRefName` の取得が失敗または空なら、収束とせず手順 4（停止・報告）へ。取得できた値が `BASE` と
       違うとき（base が付け替えられた）も同じく手順 2 に戻る（head が同じでも PR の diff が変わり、レビュー役が
       読んだ diff ではなくなるため）。いずれも同じなら b へ進む。上限に達していて手順 2 に戻れないときは、収束とせず手順 4（停止・報告）へ。
    b. **収束の最終サマリ出力**: 全イテレーションの「指摘→対応」（レビュー役の仕分けと修正役の変更）、最後の検出

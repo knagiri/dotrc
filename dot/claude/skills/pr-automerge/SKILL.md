@@ -88,7 +88,8 @@ PR の中身を判定しない。
    - `gh pr view <PR> --json headRefOid --jq .headRefOid` が `<HEAD_SHA>` と一致しない
      （収束後に commit が積まれた）
    - `last_seen=` キー自体が渡されていない（未受領）
-   - `base=` キー自体が渡されていない（未受領）か、`gh pr view <PR> --json baseRefName --jq .baseRefName` が
+   - `base=` キー自体が渡されていない（未受領）、`<BASE>` が空、`gh pr view <PR> --json baseRefName --jq .baseRefName` の
+     取得が失敗または空（空同士の一致でゲートを通さない）、またはその値が
      `<BASE>` と一致しない（収束後に base が付け替えられた。head が同じでも PR の diff が変わり、review した
      diff ではなくなる）
    - `gh-await-reviews <PR>` が返す `last_activity_at` が `<LAST_SEEN>` より新しい（収束後に
