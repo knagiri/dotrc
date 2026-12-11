@@ -1073,6 +1073,22 @@ else
   echo "FAIL: injected block is not in the prompt argv element"; fail=1
 fi
 
+# Claude -> Claude keeps the SendMessage return channel: no inbox notification
+# (`agent-queue send`) and no `delegator session:` line is injected.
+# CLAUDE_CODE_SESSION_ID is unset by the sandbox, so run with it set to the
+# roster's sessionId to exercise the real Claude caller path.
+log="$tmp/bg-name-sid"
+out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
+  export PATH="$stubbin:$PATH" CLAUDE_STUB_LOG="$log" CLAUDE_STUB_ROSTER="$namedroster" \
+         CLAUDE_CODE_SESSION_ID="eeeeeeee-1111-2222-3333-444444444444"
+  "$wt" bgnamesid -- "$prompt"; } 2>/dev/null)"; rc=$?
+if [ "$rc" -eq 0 ] && grep -Fq '報告先 name: test-delegator' "$log" \
+   && ! grep -Fq 'agent-queue send' "$log" && ! grep -Fq 'delegator session:' "$log"; then
+  echo "ok: Claude -> Claude delegation does not inject agent-queue send"
+else
+  echo "FAIL: Claude -> Claude injected the inbox notification rc=$rc"; sed 's/^/  argv| /' "$log" 2>/dev/null; fail=1
+fi
+
 # No claude ancestor (a human running the script from a plain shell) -> nothing
 # is injected and no report-to line is printed. Silence is correct here: there
 # is no delegator to report to.
@@ -1610,6 +1626,18 @@ else
   echo "FAIL: unattended agy empty delegator_sid rc=$rc out=$out"; sed 's/^/  argv| /' "$agy_nosid_log" 2>/dev/null; fail=1
 fi
 
+# Explicit --delegator <name>:<sid> with --agent agy: the sid is the send target.
+explicit_agy_log="$tmp/agy-explicit.log"
+out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
+  export PATH="$stubbin:$PATH" TMUX_STUB_LOG="$explicit_agy_log" CLAUDE_STUB_ROSTER="$emptyroster"
+  "$wt" --agent agy --delegator parent-x:aaaaaaaa-1111-2222-3333-444444444444 agyexplicit -- "explicit task"; } 2>&1)"; rc=$?
+if [ "$rc" -eq 0 ] \
+   && grep -Fq 'agent-queue send --to aaaaaaaa-1111-2222-3333-444444444444 --kind report' "$explicit_agy_log"; then
+  echo "ok: --delegator with --agent agy uses its sid as the agent-queue send target"
+else
+  echo "FAIL: explicit --delegator agy rc=$rc out=$out"; sed 's/^/  argv| /' "$explicit_agy_log" 2>/dev/null; fail=1
+fi
+
 # Inherit role: omitting --agent inside an agy session selects agy automatically.
 agy_inherit_log="$tmp/agy-inherit.log"
 out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
@@ -1700,7 +1728,8 @@ out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
     CLAUDE_STUB_ROSTER="$emptyroster" \
     CLAUDE_CODE_SESSION_ID="11111111-2222-3333-4444-555555555555"
   "$wt" --agent agy fromnameless -- "cross to agy"; } 2>&1)"; rc=$?
-if [ "$rc" -eq 0 ] && grep -Fxq 'AGENT_DELEGATOR_SESSION_ID=11111111-2222-3333-4444-555555555555' "$nameless_agy_log"; then
+if [ "$rc" -eq 0 ] && grep -Fxq 'AGENT_DELEGATOR_SESSION_ID=11111111-2222-3333-4444-555555555555' "$nameless_agy_log" \
+   && grep -Fq 'agent-queue send --to 11111111-2222-3333-4444-555555555555 --kind report' "$nameless_agy_log"; then
   echo "ok: nameless Claude -> agy still passes CLAUDE_CODE_SESSION_ID for auto-link"
 else
   echo "FAIL: nameless Claude -> agy rc=$rc out=$out"; sed 's/^/  argv| /' "$nameless_agy_log" 2>/dev/null; fail=1
