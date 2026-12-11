@@ -3,7 +3,7 @@
 session のスコープは起動した cwd の repo（linked worktree ならその worktree）。**明示指示なしに外へ書き込まない**（別 repo・別 `.worktrees/<name>`・main checkout へ波及させない）。理由: レビューと履歴を迂回し、`~/.claude/` は main への symlink のため未 commit のまま全 session へ波及し、並行作業の巻き込みや git 二重チェックアウト破綻を招くため。
 
 - **例外**: `/tmp`・scratchpad、system prompt 指定の Claude Code 管理領域（auto-memory 等）、read-only 参照（§3）。
-- **dotrc harness**: `~/.claude/` 展開物の変更は dotrc session で自 checkout の `dot/claude/` を編集する（他 repo では編集せず `gh-issue-file` で起票（[issue-workflow.md](./issue-workflow.md)）、依頼時は `harness-from-feedback`）。
+- **dotrc harness**: `~/.claude/` 展開物の変更は dotrc session で自 checkout の `dot/claude/` を編集する（他 repo では編集せず `gh-issue-file` で起票、依頼時は `harness-from-feedback`。委譲せず `spin-off-session` で切り出す）。
 - **単位**: ディレクトリ（repo / worktree）であり単一ブランチではない。同一 worktree 内でのブランチ切替・積み上げ PR は可。
 
 関連: 許可設定は [claude-settings.md](./claude-settings.md)、承認回避は [bash-command-constraints.md](./bash-command-constraints.md)、cwd ズレは [working-directory.md](./working-directory.md)。

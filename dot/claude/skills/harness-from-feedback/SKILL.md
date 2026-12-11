@@ -1,7 +1,7 @@
 ---
 name: harness-from-feedback
 description: 作業中のユーザーの指摘・訂正を、その場の修正で終わらせず再発防止の恒久的な仕組み（.claude/rules / CLAUDE.md / lint / test / hook）へ変換したいとき。次セッション以降に自動で効かせる。「ハーネス化して」「再発防止して」「ルール化して」等の明示依頼でも発動する。
-allowed-tools: Bash(agent-worktree *), Bash(agent-stop-bg *), Bash(git rev-parse *), Bash(git worktree list), Read, Glob, Grep, SendMessage
+allowed-tools: Bash(agent-worktree *), Bash(agent-stop-bg *), Bash(agent-spinoff *), Bash(git rev-parse *), Bash(git worktree list), Read, Glob, Grep, SendMessage
 ---
 
 # harness-from-feedback
@@ -9,6 +9,8 @@ allowed-tools: Bash(agent-worktree *), Bash(agent-stop-bg *), Bash(git rev-parse
 作業中のユーザーの指摘を、恒久的なハーネス（rules / CLAUDE.md / lint / test / hook）へ変換する。
 この skill 自身は **薄い**。実装・検証・コミット・マージはしない。要件を固め、自己完結プロンプトに
 畳み、`agent-worktree` を直接起動して委譲する。委譲先は実装 → `pr-review-loop` で review → `pr-automerge` で自律マージする。
+配置先がグローバル（dotrc）で、今の session が dotrc 以外の repo にいるときは委譲せず、畳んだ内容を
+handoff にして `agent-spinoff --global` で dotrc 側の独立 session へ渡して終わる（手順 5）。
 
 設計の全体像は `docs/superpowers/specs/2026-06-30-harness-from-feedback-design.md`、worktree 運用は
 `dot/claude/rules/session-scope.md`、rules の書き方は `dot/claude/rules/rule-authoring.md` を参照。
@@ -21,8 +23,11 @@ allowed-tools: Bash(agent-worktree *), Bash(agent-stop-bg *), Bash(git rev-parse
 ## 不変条件
 
 - 実装・検証・コミット・マージは**委譲先が担う**。この skill は要件確定とプロンプト畳み・起動まで。
-- `delegate-to-worktree` は経由しない（グローバル＝dotrc への切替を持たないため）。`agent-worktree` を
-  直接呼び、プロンプト先頭に `implement-and-review` の起動命令を置く（同じ起動規約）。
+- 子として委譲するのは、配置先が今の session と同じ repo のとき（リポジトリ固有の経路）だけ。
+  repo をまたぐなら spinoff する（一般則と理由は `spin-off-session`「振り分け」）。他 repo の session から
+  グローバル（dotrc）へ出す経路は handoff までで、HOW の確定と委譲は dotrc 側の session が担う。
+- リポジトリ固有の経路は `delegate-to-worktree` を経由せず `agent-worktree` を直接呼ぶ（下の雛形が
+  harness 固有の指示を含むため）。プロンプト先頭に `implement-and-review` の起動命令を置く（同じ起動規約）。
 - マージは委譲先の `pr-automerge` が repo の保護ゲート（approve / required CI）に従って行う。
   ゲートの無い repo（dotrc に branch protection が無い場合を含む）では即マージし得る点に注意。
 - 委譲プロンプトで**末尾の自己内省（harness-from-retrospective）をスキップ**させる。ハーネスタスク
@@ -107,11 +112,18 @@ allowed-tools: Bash(agent-worktree *), Bash(agent-stop-bg *), Bash(git rev-parse
    同じ系統の観測が増えるなら、それ自体が構造的な改善が要る信号になり、日次の crawler が
    グループとして委譲する（`docs/design/agent-issue-workflow.md`「流れ」）。
 
-5. **起動**: `agent-worktree` を直接呼ぶ。branch は `harness/<slug>`、name は `harness-<slug>`
-   （`[A-Za-z0-9_-]+`、pre-fetch した worktree 一覧と衝突しない名に）。
-   委譲先は `delegate-to-worktree` と同じ B の役なので、上位 tier `--model heavy` でモデルを固定する。
-   - リポジトリ固有: `agent-worktree --model heavy [--seed <path>]... harness-<slug> -b harness/<slug> -- "<prompt>"`
-   - グローバル（dotrc）: `agent-worktree --global --model heavy [--seed <path>]... harness-<slug> -b harness/<slug> -- "<prompt>"`
+5. **起動**: 配置先と今の session の repo で経路が分かれる。
+   - **リポジトリ固有**（配置先が今の session の repo。dotrc の session からグローバルへ出す場合を含む）:
+     `agent-worktree` を直接呼ぶ。branch は `harness/<slug>`、name は `harness-<slug>`
+     （`[A-Za-z0-9_-]+`、pre-fetch した worktree 一覧と衝突しない名に）。
+     委譲先は `delegate-to-worktree` と同じ B の役なので、上位 tier `--model heavy` でモデルを固定する。
+     `agent-worktree --model heavy [--seed <path>]... harness-<slug> -b harness/<slug> -- "<prompt>"`
+   - **グローバル（dotrc）を他 repo の session から**: 委譲せず `agent-spinoff --global` で dotrc 側の
+     独立 session を起こす。handoff の書き方は `spin-off-session` 手順 3 に従い、手順 1〜3 の言語化・
+     強制レベル・配置判断と、手順 4 で畳んだ内容を HOW の素案として入れる。素案の先頭に
+     `implement-and-review` の起動命令は置かない（切り出し先が委譲せず自分で実装に入ってしまうため）。
+     手順 6・7 はこの経路では適用せず、起動後は `spin-off-session` 手順 4 の `window` / `attach` 行と、
+     手順 1〜3 の要約を伝えて終わる。
 
    **issue 起点で起こす場合**は branch / name を `task-<N>-<slug>` にし（`<slug>` は issue の title を
    そのまま写さず、勤務先由来の具体名を入れない）、委譲プロンプトへ
@@ -121,7 +133,7 @@ allowed-tools: Bash(agent-worktree *), Bash(agent-stop-bg *), Bash(git rev-parse
    （`dot/claude/rules/issue-workflow.md`）。merge 後の close は crawler が行う。dotrc 以外の repo が
    対象なら人が close する（同 §6）。
 
-6. **報告して終了**（fire-and-forget）: `agent-worktree` の出力（worktree / branch / agent / session /
+6. **報告して終了**（fire-and-forget。リポジトリ固有の経路のみ）: `agent-worktree` の出力（worktree / branch / agent / session /
    model / report-to / attach コマンド）をそのまま伝え、加えて以下を簡潔に報告する:
    - 捕捉した指摘（言語化）
    - 置いた場所（rules / CLAUDE.md / lint / test / hook）と対象 repo
@@ -132,7 +144,7 @@ allowed-tools: Bash(agent-worktree *), Bash(agent-stop-bg *), Bash(git rev-parse
    - マージ後の後始末: 委譲ブランチ／worktree は手順 7 で `agent-stop-bg` の後に `git-reap-gone` で
      片付ける（確認不要。`delegate-to-worktree` 手順 6）
 
-7. **報告を受け取ったら**: 委譲先は `implement-and-review` 手順 6 に従い完了・不足・中断を報告する。
+7. **報告を受け取ったら**（リポジトリ固有の経路のみ）: 委譲先は `implement-and-review` 手順 6 に従い完了・不足・中断を報告する。
    扱いは `delegate-to-worktree` 手順 6 と同じ（返信・完了報告を受けた後の `agent-stop-bg` と
    `git-reap-gone` での後片付け・permission 承認を代行しないところまで）。ここへ再掲せず参照に留めるのは、
    規約の出所を 1 つに保つため（二重管理でズレると、委譲先が返信を待ったまま行き止まりになる）。
