@@ -37,6 +37,7 @@ Type=oneshot
 Environment=PATH=%h/ghq/github.com/knagiri/dotrc/bin:%h/.local/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=%h/ghq/github.com/knagiri/dotrc/bin/agent-queue watch
 # Each interactive stop waits up to 10s for the session to leave the provider's
-# live listing (`claude agents --json`, or the /proc scan for agy), so a pass over many idle sessions takes a while; it
-# should still never pile up behind the next tick.
+# live listing (`claude agents --json`, or the /proc scan for agy), so a pass
+# over many idle sessions takes a while; it should still never pile up behind
+# the next tick.
 TimeoutStartSec=5min
