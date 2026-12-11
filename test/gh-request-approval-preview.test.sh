@@ -16,6 +16,8 @@ here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=test/lib/sandbox.sh
 . "$here/lib/sandbox.sh"
 sandbox_assert
+# shellcheck source=test/lib/mutate.sh
+. "$here/lib/mutate.sh"
 bindir="$here/../bin"
 fail=0
 
@@ -295,9 +297,10 @@ done
 
 # --- discrimination (evidence-over-guesswork §4) -------------------------------
 # gra_preview is new, so it is mutated one place at a time; each mutant must
-# break the check that covers it. `cmp` keeps a sed that matched nothing from
-# being a no-op, and `bash -n` one that no longer parses from passing for the
-# wrong reason. Every mutant still runs only against the stub.
+# break the check that covers it. mutate_file (test/lib/mutate.sh) keeps a sed
+# that failed, matched nothing or emptied the file from being a mutant, and
+# `bash -n` one that no longer parses from passing for the wrong reason. Every
+# mutant still runs only against the stub.
 expect_broken() {  # expect_broken <name> <sed expression> <check>
   expect_broken_in gh-request-approval.sh "$@"
 }
@@ -305,10 +308,8 @@ expect_broken_in() {  # expect_broken_in <lib file> <name> <sed expression> <che
   local lib="$1"; shift
   local d="$tmp/mutant-$1"
   rm -rf "$d"; mkdir -p "$d"; cp -a "$bindir/lib/." "$d/"
-  sed "$2" "$bindir/lib/$lib" >"$d/$lib"
-  if cmp -s "$bindir/lib/$lib" "$d/$lib"; then
-    echo "FAIL: mutant '$1' is identical; the check is a no-op"; fail=1; return
-  fi
+  mutate_file "$bindir/lib/$lib" "$d/$lib" "$2" \
+    || { echo "FAIL: mutant '$1': $mutate_err"; fail=1; return; }
   bash -n "$d/$lib" || { echo "FAIL: mutant '$1' does not parse"; fail=1; return; }
   if ! "$3" "$d"; then echo "ok: mutant '$1' breaks $3"
   else echo "FAIL: mutant '$1' still passes $3"; fail=1; fi

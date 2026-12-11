@@ -37,17 +37,18 @@ cp "$script_src" "$repo/.github/scripts/approve-agent-pr.sh"
 cp "$src_root/bin/lib/grant-gate.sh" "$src_root/bin/lib/gh-request-approval.sh" \
   "$src_root/bin/lib/approve-dotrc.sh" "$repo/bin/lib/"
 mkfile dot/claude/settings.json '{"permissions":{"allow":["Bash(wrap *)","Bash(linked *)","Bash(qtool pin)",
-  "Bash(colon:*)","Bash(git diff *)","Read(**)","Bash(../../escape *)"]},
+  "Bash(colon:*)","Bash(MixedCmd *)","Bash(MixBuilt *)","Bash(git diff *)","Read(**)","Bash(../../escape *)"]},
   "hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"hookimpl --x","timeout":5}]}],
            "Stop":[{"hooks":[{"type":"command","command":"$HOME/bin/abshook stop"}]}]}}'
 mkfile dot/agy-cli/settings.json '{"permissions":{"allow":["command(agywrap)"]}}'
 mkfile dot/gemini-config/hooks.json '{"x":{"SessionStart":[{"type":"command","command":"gemhook a"}]}}'
 mkfile dot/claude/rules/a.md
 mkfile dot/nvim/init.lua
-for f in wrap realimpl hookimpl abshook agywrap gemhook colon plain deploy.sh; do mkfile "bin/$f"; done
+for f in wrap realimpl hookimpl abshook agywrap gemhook colon plain deploy.sh MixedCmd; do mkfile "bin/$f"; done
 ln -s realimpl "$repo/bin/linked"
 mkfile src/q/Makefile 'BIN := $(REPO_ROOT)/bin/qtool'
 mkfile src/q/main.go
+mkfile src/MixDir/Makefile 'BIN := $(REPO_ROOT)/bin/MixBuilt'
 mkfile src/r/Makefile 'BIN := $(REPO_ROOT)/bin/qtoolx'
 mkfile src/r/main.go
 mkfile githooks/pre-commit
@@ -318,6 +319,18 @@ ck_linkmap() {  # deploy's link map: entries of dot/ and of a touched dot/<dir>/
   reset_state; files_of dot/nvim/init.lua; rm "$state/dirs/$sha/dot/nvim.json"; aap "$1"; refused
 }
 
+ck_case() {  # a target or dot/ spelled in another case (one file on a case-insensitive FS)
+  local p
+  for p in BIN/lib/new.sh Githooks/pre-commit bin/Deploy.sh Bin/Wrap RC/bashrc Dot/Git/config Dot/newtool/x; do
+    reset_state; files_of "$p"; aap "$1"; refused && grep -qF "$p" "$tmp/err" || { echo "  (case $p)"; return 1; }
+  done
+  # a target that itself has capitals (a granted bin/MixedCmd; the src/MixDir/
+  # prefix of a granted built binary), hit by the same spelling and by another
+  for p in bin/MixedCmd bin/mixedcmd BIN/MIXEDCMD src/MixDir/main.go src/mixdir/main.go; do
+    reset_state; files_of "$p"; aap "$1"; refused && grep -qF "$p" "$tmp/err" || { echo "  (capital target $p)"; return 1; }
+  done
+}
+
 ck_fail_closed() {  # what the gate cannot read or recognise refuses
   local pat f
   for pat in dot 'dot/*.service' 'src/*/Makefile'; do
@@ -338,7 +351,7 @@ ck_fail_closed() {  # what the gate cannot read or recognise refuses
   done
 }
 
-checks="ck_happy ck_inputs ck_ref ck_actor ck_pr ck_human ck_head_race ck_review_response ck_b_gates ck_base_moved ck_targets ck_linkmap ck_fail_closed"
+checks="ck_happy ck_inputs ck_ref ck_actor ck_pr ck_human ck_head_race ck_review_response ck_b_gates ck_base_moved ck_targets ck_linkmap ck_case ck_fail_closed"
 for c in $checks; do
   if "$c" "$repo/.github/scripts/approve-agent-pr.sh"; then echo "ok: $c"
   else echo "FAIL: $c rc=$rc log=$(cat "$tmp/log") err=$(cat "$tmp/err")"; fail=1; fi
@@ -436,8 +449,13 @@ expect_broken nodismissresp '&& aap_dismiss "$nwo" "$pr" "$review_id" "The revie
 expect_broken nopostbyhand '; an approval may have been recorded: check #$pr and dismiss it by hand"' '"' ck_review_response
 expect_broken_lib nolinkmap 'cmp -s "$aap_scratch/base-names" "$aap_scratch/head-names"' 'true' ck_linkmap
 expect_broken_lib nosubdir 'dot/*/*) d="${p#dot/}"; dirs+=("dot/${d%%/*}") ;;' 'dot/*/*) ;;' ck_linkmap
-expect_broken_lib notopdir 'case "$p" in dot/*) dirs+=(dot) ;; esac' ':' ck_linkmap
+expect_broken_lib notopdir '      dot/*) dirs+=(dot) ;;' '      dot/*) ;;' ck_linkmap
 expect_broken_lib nodirsfile 'done <"$aap_scratch/dirs"' 'done </dev/null' ck_linkmap
+expect_broken_lib nocaseexact 'exact) if [ "${p,,}" = "${t,,}" ]' 'exact) if [ "$p" = "$t" ]' ck_case
+expect_broken_lib nocaseprefix 'prefix) if [[ "${p,,}" == "${t,,}"* ]]' 'prefix) if [[ "$p" == "$t"* ]]' ck_case
+expect_broken_lib notargetcaseexact 'exact) if [ "${p,,}" = "${t,,}" ]' 'exact) if [ "${p,,}" = "$t" ]' ck_case
+expect_broken_lib notargetcaseprefix 'prefix) if [[ "${p,,}" == "${t,,}"* ]]' 'prefix) if [[ "${p,,}" == "$t"* ]]' ck_case
+expect_broken_lib nocasedot 'if [[ "${p,,}" == dot/* ]]; then' 'if false; then' ck_case
 expect_broken_lib nonamesuffix '([^A-Za-z0-9_.-]|$)' '' ck_happy
 expect_broken nodotrcrefuse 'if [ "${#aap_reasons[@]}" -ne 0 ]; then' 'if false; then' ck_targets
 

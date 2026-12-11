@@ -10,6 +10,8 @@ here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=test/lib/sandbox.sh
 . "$here/lib/sandbox.sh"
 sandbox_assert
+# shellcheck source=test/lib/mutate.sh
+. "$here/lib/mutate.sh"
 lib="$here/../bin/lib/gh-mise.sh"
 fail=0
 
@@ -91,13 +93,12 @@ refuses "a --separate-git-dir checkout fails" "$lib" "$tmp/sepwork"
 # Discrimination (evidence-over-guesswork §4). The lib's guards are new, so
 # each is mutated on its own. mutant() must run in the caller's shell (not a
 # command substitution) so a no-op mutant sets the caller's fail; it writes to
-# $tmp/mutant-<name>.sh, and a sed that matched nothing is detected and FAILs.
+# $tmp/mutant-<name>.sh, and a sed that failed, matched nothing or emptied the
+# file is detected and FAILs (mutate_file, test/lib/mutate.sh).
 mutant() {  # mutant <name> <sed expression>
   local m="$tmp/mutant-$1.sh"
-  sed "$2" "$lib" >"$m"
-  if cmp -s "$lib" "$m"; then
-    echo "FAIL: mutant '$1' is identical to gh-mise.sh; the check is a no-op" >&2; fail=1
-  fi
+  mutate_file "$lib" "$m" "$2" \
+    || { echo "FAIL: mutant '$1' of gh-mise.sh: $mutate_err" >&2; fail=1; }
 }
 # Anchoring at the worktree's own toplevel instead of the common dir's parent.
 mutant toplevel '/^gh_mise_main_root()/,/^}/s#^  common=.*#  common="$(git -C "$d" rev-parse --show-toplevel 2>/dev/null)/.git" || return 1#'
@@ -199,5 +200,41 @@ else
   tcheck "mutant 'failopen' falls back to the worktree's config in the unsafe form (the guards are discriminating)" \
     ran:tok-from-bare-wt "$tmp/mutant-failopen.sh" unsafe gh_mise_main_root "$tmp/ob-wt"
 fi
+
+# A GH_REPO in the caller's env must not reach gh: gh takes it as -R, so a
+# wrapper would act on that repo instead of the one gh_mise runs in. Both
+# branches of gh_mise (mise found / not found) are run. The gh stub records
+# `repo:<GH_REPO or "unset">` and `cwd:<pwd>`.
+rstub="$tmp/rstub"; mkdir -p "$rstub"
+printf '#!/usr/bin/env bash\n{ printf "repo:%%s\\n" "${GH_REPO-unset}"; printf "cwd:%%s\\n" "$PWD"; } >"$GH_REC"\n' >"$rstub/gh"
+chmod +x "$rstub/gh"
+# PATH for the no-mise branch: the stub plus bash and env only.
+nomise="$tmp/nomise-bin"; mkdir -p "$nomise"
+ln -s "$(command -v bash)" "$nomise/bash"; ln -s "$(command -v env)" "$nomise/env"
+repo_via() {  # repo_via <lib> <mise|nomise> -> what the stub recorded
+  local p
+  if [ "$2" = mise ]; then p="$rstub:$PATH"; else p="$rstub:$nomise"; fi
+  rm -f "$tmp/rec"
+  ( cd "$tmp/plain" && env -u MISE_ENV -u GH_TOKEN -u GITHUB_TOKEN GH_REPO=example-owner/other-repo \
+      MISE_TRUSTED_CONFIG_PATHS="$tmp" MISE_CEILING_PATHS="$tmp" \
+      MISE_GLOBAL_CONFIG_FILE="$tmp/none.toml" MISE_CONFIG_DIR="$tmp/cfg" \
+      GH_REC="$tmp/rec" PATH="$p" \
+      "$nomise/bash" -c '. "$1" && gh_mise_use "$2" && gh_mise pr view 1' _ "$1" "$main" ) >/dev/null 2>"$tmp/stderr"
+  cat "$tmp/rec" 2>/dev/null || true
+}
+mkdir -p "$tmp/cfg"
+mutant keeprepo 's#^    unset GH_REPO$#    :#'
+branches=(nomise)
+if [ -n "$realmise" ]; then branches+=(mise); else echo "skip: no real mise on PATH; the GH_REPO case runs without mise only"; fi
+for b in "${branches[@]}"; do
+  r="$(repo_via "$lib" "$b")"
+  if [ "$r" = "$(printf 'repo:unset\ncwd:%s' "$main")" ]; then
+    echo "ok: ($b) a caller's GH_REPO does not reach gh, which runs in the gh_mise_use dir"
+  else echo "FAIL: ($b) record='$r' stderr=$(head -c 300 "$tmp/stderr")"; fail=1; fi
+  r="$(repo_via "$tmp/mutant-keeprepo.sh" "$b")"
+  if grep -qx 'repo:example-owner/other-repo' <<<"$r"; then
+    echo "ok: ($b) mutant 'keeprepo' lets GH_REPO through (the case is discriminating)"
+  else echo "FAIL: ($b) mutant 'keeprepo' record='$r'"; fail=1; fi
+done
 
 exit "$fail"

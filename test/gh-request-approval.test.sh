@@ -17,6 +17,8 @@ here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=test/lib/sandbox.sh
 . "$here/lib/sandbox.sh"
 sandbox_assert
+# shellcheck source=test/lib/mutate.sh
+. "$here/lib/mutate.sh"
 bindir="$here/../bin"
 fail=0
 
@@ -524,17 +526,16 @@ done
 
 # --- discrimination (evidence-over-guesswork §4) -------------------------------
 # The lib is new, so its checks are mutated one at a time; each mutant must
-# break the check that covers it. `cmp` keeps a sed that matched nothing from
-# a mutant a no-op, and `bash -n` one that no longer parses from passing for the
-# wrong reason. Every mutant still runs only against the stub. Called in the
-# current shell (not in $(...)) so that `fail=1` sticks.
+# break the check that covers it. mutate_file (test/lib/mutate.sh) keeps a sed
+# that failed, matched nothing or emptied the file from making a mutant, and
+# `bash -n` one that no longer parses from passing for the wrong reason. Every
+# mutant still runs only against the stub. Called in the current shell (not in
+# $(...)) so that `fail=1` sticks.
 mutant() {  # mutant <name> <sed expression>; the mutant's lib dir is $tmp/mutant-<name>
   local d="$tmp/mutant-$1"
   rm -rf "$d"; mkdir -p "$d"; cp -a "$bindir/lib/." "$d/"
-  sed "$2" "$bindir/lib/gh-request-approval.sh" >"$d/gh-request-approval.sh"
-  if cmp -s "$bindir/lib/gh-request-approval.sh" "$d/gh-request-approval.sh"; then
-    echo "FAIL: mutant '$1' is identical; the check is a no-op"; fail=1; return 1
-  fi
+  mutate_file "$bindir/lib/gh-request-approval.sh" "$d/gh-request-approval.sh" "$2" \
+    || { echo "FAIL: mutant '$1': $mutate_err"; fail=1; return 1; }
   bash -n "$d/gh-request-approval.sh" || { echo "FAIL: mutant '$1' does not parse"; fail=1; return 1; }
 }
 expect_broken() {  # expect_broken <name> <sed> <check>
@@ -752,11 +753,9 @@ done
 entry_mutant() {  # entry_mutant <name> <sed expression>; the mutant's bin dir is $tmp/emutant-<name>
   local d="$tmp/emutant-$1"
   rm -rf "$d"; mkdir -p "$d"; cp -a "$bindir/." "$d/"
-  sed "$2" "$bindir/gh-request-approval" >"$d/gh-request-approval"
+  mutate_file "$bindir/gh-request-approval" "$d/gh-request-approval" "$2" \
+    || { echo "FAIL: entry mutant '$1': $mutate_err"; fail=1; }
   chmod +x "$d/gh-request-approval"
-  if cmp -s "$bindir/gh-request-approval" "$d/gh-request-approval"; then
-    echo "FAIL: entry mutant '$1' is identical; the check is a no-op"; fail=1
-  fi
   bash -n "$d/gh-request-approval" || { echo "FAIL: entry mutant '$1' does not parse"; fail=1; }
 }
 entry_mutant nopriv '1s|^#!/bin/bash -p$|#!/usr/bin/env bash|'; d="$tmp/emutant-nopriv"
