@@ -79,20 +79,23 @@ set -euo pipefail
 # path and `git-reap-gone` still sees a clean worktree.
 #
 # Usage:
-#   agent-worktree [--agent claude|agy] [--global] [--tmux] [--model <tier|name>] [--delegator <name>:<session-id>] [--seed <path>]... <name> [-b <branch>] [-- <prompt...>]
+#   agent-worktree [--agent claude|agy] [--tmux] [--model <tier|name>] [--delegator <name>:<session-id>] [--seed <path>]... <name> [-b <branch>] [-- <prompt...>]
 #
 #   --agent <claude|agy>
 #                  agent to launch (overrides AGENT_ROLE_DELEGATE / AGENT_DEFAULT).
-#                  For `agy`, both unattended (default, `--mode auto`) and `--tmux`
-#                  (`--mode accept-edits`) launch in a detached tmux session and
-#                  auto-link via SessionStart hook env vars.
+#                  For `agy`, unattended (default, `--mode auto`) launches in a
+#                  detached tmux session and auto-links via SessionStart hook env
+#                  vars; `--tmux` (`--mode accept-edits`, human-attended) does not
+#                  auto-link so `agent-stop-bg` cannot stop it, matching `claude --tmux`.
 #
-#   --global       anchor the worktree to the repo this script lives in (e.g.
-#                  your dotfiles repo), not cwd. Use for repo-independent work.
-#                  Named for the intent, not for the mechanism that serves it:
-#                  the caller is choosing the global layer, the way
-#                  harness-from-feedback and claude-settings.md already name it.
-#                  `--self` is the old spelling, still accepted (it warns).
+#   --global, --self
+#                  removed; rejected with exit 1 before anything is created.
+#                  The worktree is always anchored to cwd's repo, so a delegate
+#                  never becomes the child of a session in another repo. To carve
+#                  work for the repo this script lives in (the global layer) out
+#                  of a session in another repo, use `agent-spinoff --global`
+#                  (an independent root session). Work for any other repo is
+#                  started from that repo.
 #   --tmux         launch the delegate in a detached tmux session running an
 #                  INTERACTIVE claude instead of a background agent. Use when a
 #                  human is meant to sit with it (working a design out together);
@@ -102,7 +105,7 @@ set -euo pipefail
 #                  beats a classifier's in that setting.
 #   --model <tier|name>
 #                  pass --model <resolved> to the launched agent. Tier names
-#                  (`heavy` | `standard` | `light`) resolve per target agent via
+#                  (`ultra` | `heavy` | `standard` | `light`) resolve per target agent via
 #                  `agent_resolve_model`; any other non-empty name is passed
 #                  through verbatim. Omitted means the agent keeps its inherited
 #                  default model; an empty value is rejected rather than silently
@@ -115,8 +118,8 @@ set -euo pipefail
 #                  Both parts must be non-empty, the name must hold no control
 #                  character, and the id must match [A-Za-z0-9-]+. It needs a
 #                  prompt (add-only mode has nothing to inject it into). With
-#                  Claude `--tmux` the name is injected but no link is recorded;
-#                  with `agy`, the session id is passed via pane env so
+#                  `--tmux` (both Claude and `agy`) no delegation link is recorded;
+#                  with unattended `agy`, the session id is passed via pane env so
 #                  SessionStart auto-links.
 #   --seed <path>  copy <path> from cwd's checkout into the same relative path in
 #                  the new worktree (repeatable). For files the delegated session
@@ -125,9 +128,7 @@ set -euo pipefail
 #                  Paths listed in the checkout's `.claude/worktree-seed` are
 #                  seeded on top of these, without being asked for; unlike an
 #                  explicit --seed, a listed path that is missing is skipped
-#                  rather than fatal. That default list only applies when cwd's
-#                  repo IS the one being anchored to (see --global): an unrelated
-#                  cwd repo's list is not read.
+#                  rather than fatal.
 #   name           worktree label (suffix after the underscore); also the new
 #                  branch name when -b is omitted
 #   -b <branch>    branch to check out / create (default: <name>). A `git fetch
@@ -167,7 +168,6 @@ usage() {
 name=""
 branch=""
 prompt=""
-anchor_global=0
 use_tmux=0
 model=""
 explicit_agent=""
@@ -203,13 +203,13 @@ while [ $# -gt 0 ]; do
         exit 1
       fi ;;
     --seed) shift; [ $# -gt 0 ] || usage 1; seeds+=("$1"); shift ;;
-    --global) anchor_global=1; shift ;;
-    # Deprecated spelling of --global, kept working so existing call sites and
-    # muscle memory do not break. It warns rather than failing: a delegation
-    # fired from a script nobody is watching must not die over a rename.
-    --self)
-      echo "$prog: --self is deprecated; use --global" >&2
-      anchor_global=1; shift ;;
+    # Removed: anchoring to this script's repo while the delegator stays the
+    # caller's session made every call from another repo a cross-repo
+    # parent/child pair. Fail before creating anything rather than ignore the
+    # flag, which would quietly anchor to the wrong repo.
+    --global|--self)
+      echo "$prog: $1 was removed: the worktree is always anchored to cwd's repo. To carve work for the repo this script lives in out of another repo, use \`agent-spinoff --global\`; work for any other repo is started from that repo." >&2
+      exit 1 ;;
     --tmux) use_tmux=1; shift ;;
     --) shift; prompt="$*"; break ;;
     -*) echo "$prog: unknown flag: $1" >&2; usage 1 ;;
@@ -261,22 +261,14 @@ origin_owner_repo() {
   return 0
 }
 
-# By default anchor to cwd's repo; with --global anchor to the repo this script
-# itself lives in (resolving any PATH symlink), so global harnesses land in the
-# dotfiles repo even when cwd is an unrelated project.
-repo_dir="."
-if [ "$anchor_global" = 1 ]; then
-  repo_dir="$script_dir"
-fi
-common_git="$(git -C "$repo_dir" rev-parse --path-format=absolute --git-common-dir)"
+# Anchor to cwd's repo: its main working tree holds `.worktrees/`.
+common_git="$(git rev-parse --path-format=absolute --git-common-dir)"
 main_top="$(dirname "$common_git")"
 wt_path="${main_top}/.worktrees/${name}"
 
-# Seed sources are always resolved against cwd's checkout (the one holding the
-# uncommitted files), even under --global. Resolved leniently because --global is
-# meant to be usable from anywhere, including outside any checkout -- there is
-# then simply nothing to seed from, which only the explicit --seed path treats
-# as an error.
+# Seed sources are resolved against cwd's checkout (the one holding the
+# uncommitted files) -- the worktree itself (not the main working tree) when cwd
+# is a linked worktree.
 seed_top="$(git rev-parse --show-toplevel 2>/dev/null || true)"
 [ -z "$seed_top" ] || seed_top="$(realpath -- "$seed_top")"
 
@@ -317,21 +309,12 @@ fi
 # committed and reviewed, so a bad line is a bug to surface, not to tolerate.
 # Entries also passed as --seed are skipped, so nothing is copied or logged twice.
 #
-# Scoped to same-repo only: apply the DEFAULT list only when cwd's repo is the
-# same repo the worktree is being anchored to (main_top). `--global` exists
-# precisely so cwd can be an unrelated project repo (see usage) -- without this
-# guard, that unrelated repo's own `.claude/worktree-seed` would be read and its
-# entries copied into the anchor repo's worktree with no explicit request from
-# the caller (confirmed by reproduction: an unrelated cwd repo's listed secret
-# ended up seeded into the anchor repo's worktree under --global). Compare via
-# --git-common-dir (not toplevel) so a cwd that is itself a linked worktree of
-# the SAME repo as main_top still counts as same-repo. Explicit --seed is
-# unaffected: the caller named that path, so it stays honored regardless.
-seed_repo_common="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
-seed_main_top=""
-[ -z "$seed_repo_common" ] || seed_main_top="$(dirname "$seed_repo_common")"
-
-if [ -n "$seed_top" ] && [ "$seed_main_top" = "$main_top" ]; then
+# The list is read from cwd's checkout, which is always the repo the worktree is
+# anchored to (main_top is derived from cwd above), so a repo's list only ever
+# seeds that repo's own worktrees -- including when cwd is a linked worktree of
+# it. Keep it that way: anchoring elsewhere would copy an unrelated repo's listed
+# secrets into a foreign worktree with no explicit request from the caller.
+if [ -n "$seed_top" ]; then
   for seed_list in "$seed_top/.claude/worktree-seed" "$seed_top/.agent/worktree-seed"; do
     [ -f "$seed_list" ] || continue
     while IFS= read -r line || [ -n "$line" ]; do
@@ -392,6 +375,20 @@ if [ -n "$prompt" ] && [ "$target_agent" = claude ] && [ "$use_tmux" = 0 ] && co
   fi
 fi
 
+# For tmux-backed launches (`agy` or `--tmux`), check for a colliding session
+# BEFORE fetching or creating the worktree so a collision never leaves an orphan
+# worktree or branch behind.
+session=""
+if [ -n "$prompt" ] && { [ "$target_agent" = agy ] || [ "$use_tmux" = 1 ]; }; then
+  session="$(agent_sanitize_tmux_session "$(basename "$main_top")_${name}")"
+  agent_populate_strip_env
+  if "${AGENT_STRIP_ENV[@]}" tmux has-session -t "=$session" 2>/dev/null; then
+    echo "$prog: tmux session '$session' already exists; not launching a" >&2
+    echo "  second $target_agent. Attach with: gts $session" >&2
+    exit 1
+  fi
+fi
+
 # Refresh remote-tracking refs before resolving the branch. Two separate things
 # below depend on refs that are only as current as the last fetch:
 #
@@ -442,7 +439,7 @@ fi
 #     script, plink) turns the appended flag into a fetch FAILURE, not a hang --
 #     which lands on the warning path right below, the same place any other
 #     fetch failure lands.
-if ! GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh} -o BatchMode=yes" git -C "$repo_dir" fetch origin >&2; then
+if ! GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh} -o BatchMode=yes" git fetch origin >&2; then
   echo "$prog: git fetch origin failed; using the refs already present" >&2
 fi
 
@@ -463,9 +460,9 @@ fi
 # the same question. The HEAD fallback is announced, since in add-only mode the
 # stdout report below is not printed and this is the one case worth noticing.
 new_base=""
-if b="$(git -C "$repo_dir" rev-parse --abbrev-ref origin/HEAD 2>/dev/null)" && [ "$b" != "origin/HEAD" ]; then
+if b="$(git rev-parse --abbrev-ref origin/HEAD 2>/dev/null)" && [ "$b" != "origin/HEAD" ]; then
   new_base="$b"
-elif git -C "$repo_dir" rev-parse --verify --quiet origin/main >/dev/null; then
+elif git rev-parse --verify --quiet origin/main >/dev/null; then
   new_base="origin/main"
 fi
 
@@ -478,10 +475,10 @@ fi
 if [ -d "$wt_path" ]; then
   echo "$prog: worktree dir already exists, reusing: $wt_path" >&2
   base="reused existing worktree dir"
-elif git -C "$repo_dir" show-ref --verify --quiet "refs/heads/${branch}"; then
-  git -C "$repo_dir" worktree add "$wt_path" "$branch" >&2               # existing local branch
+elif git show-ref --verify --quiet "refs/heads/${branch}"; then
+  git worktree add "$wt_path" "$branch" >&2               # existing local branch
   base="existing local branch $branch"
-elif git -C "$repo_dir" show-ref --verify --quiet "refs/remotes/origin/${branch}"; then
+elif git show-ref --verify --quiet "refs/remotes/origin/${branch}"; then
   # Branch has no local tracking branch but exists on origin: check it out
   # explicitly from origin/<branch> rather than relying on `git worktree add`'s
   # DWIM resolution. git-worktree(1) says a bare <branch> with no local match
@@ -490,7 +487,7 @@ elif git -C "$repo_dir" show-ref --verify --quiet "refs/remotes/origin/${branch}
   # depends on checkout.defaultRemote. Naming `origin` explicitly makes this
   # deterministic regardless of remote configuration -- and matches this repo's
   # other origin-assuming script, git-reap-gone.
-  git -C "$repo_dir" worktree add --track -b "$branch" "$wt_path" "origin/${branch}" >&2 # remote-only branch
+  git worktree add --track -b "$branch" "$wt_path" "origin/${branch}" >&2 # remote-only branch
   base="origin/$branch"
 elif [ -n "$new_base" ]; then
   # --no-track: $new_base is a remote-tracking ref (origin/HEAD or origin/main),
@@ -503,11 +500,11 @@ elif [ -n "$new_base" ]; then
   # against origin/main instead of the branch's own remote. This is only about the START POINT above (an existing local
   # or origin/<branch> checkout should still track normally); a freshly created
   # branch should start with no upstream at all.
-  git -C "$repo_dir" worktree add --no-track -b "$branch" "$wt_path" "$new_base" >&2 # new branch off origin's default
+  git worktree add --no-track -b "$branch" "$wt_path" "$new_base" >&2 # new branch off origin's default
   base="$new_base (new branch)"
 else
   echo "$prog: no origin/HEAD or origin/main; new branch based on cwd's HEAD" >&2
-  git -C "$repo_dir" worktree add -b "$branch" "$wt_path" >&2 # new branch, no remote default to use
+  git worktree add -b "$branch" "$wt_path" >&2 # new branch, no remote default to use
   base="HEAD (new branch; no origin default resolvable)"
 fi
 
@@ -656,9 +653,12 @@ else
 fi
 
 # Inject delegator metadata into the prompt. Claude-to-Claude delegations keep
-# the existing bare `報告先 name:` datum (for SendMessage); agy or cross-agent
-# delegations inject the shared `.delegate/report.md` + `agent-queue memo`
-# return channel (docs/design/multi-agent-architecture.md §3).
+# the existing bare `報告先 name:` datum (for SendMessage). For `agy` or
+# cross-agent delegations, metadata (`報告先 name` / `delegator session`) is
+# always injected, while the `.delegate/report.md` + `agent-queue memo` (and
+# `agent-queue send` when `delegator_sid` is known) completion protocol is
+# injected ONLY for unattended launches (`use_tmux=0`): `--tmux` human-attended
+# sessions keep only the delegator datum (docs/design/multi-agent-architecture.md §3).
 if [ "$target_agent" = claude ] && [ "$caller_agent" != agy ]; then
   if [ -n "$delegator" ]; then
     prompt="${prompt}
@@ -672,13 +672,14 @@ elif [ -n "$delegator" ] || [ -n "$delegator_sid" ]; then
 報告先 name: ${delegator}"
   [ -z "$delegator_sid" ] || report_block="${report_block}
 delegator session: ${delegator_sid}"
-  report_block="${report_block}
+  if [ "$use_tmux" = 0 ]; then
+    report_block="${report_block}
 完了時は .delegate/report.md に構造化報告を書き、agent-queue memo で要約と PR URL を記録すること。"
-  # With a delegator session id, also notify the parent's inbox so a live
-  # parent blocked in `agent-queue wait` wakes up and a hibernated one is
-  # resumed by `agent-queue watch` (docs/design/agent-queue-inbox.md).
-  [ -z "$delegator_sid" ] || report_block="${report_block}
-あわせて agent-queue send --to ${delegator_sid} --kind report --report .delegate/report.md -- \"<1行要約>\" で委譲元へ通知すること（不足・質問は --kind question、中断は --kind blocked で同様に送る）。"
+    if [ -n "$delegator_sid" ]; then
+      report_block="${report_block}
+あわせて agent-queue send --to ${delegator_sid} --kind report --report .delegate/report.md \"<1行要約>\" で委譲元へ通知すること。"
+    fi
+  fi
   prompt="${prompt}
 
 ${report_block}"
@@ -771,25 +772,13 @@ fi
 #   - agy (default): unattended agy with `--mode auto -i <prompt>`
 #   - agy --tmux:    interactive agy with `--mode accept-edits -i <prompt>`
 #
-# Session name = <main repo basename>_<name> (canonical convention, sanitized
-# the same way agent-queue and agent-spinoff do so `.` and `:` cannot break
-# `tmux -t` targets).
-session="$(agent_sanitize_tmux_session "$(basename "$main_top")_${name}")"
-
 # Strip caller session markers on BOTH the outer tmux call (so starting a new
 # tmux server never poisons its global environment) and the pane command.
-# For `agy`, delegation link env vars are injected ONLY into the pane command,
-# never into the outer tmux server.
-agent_populate_strip_env
-
-if "${AGENT_STRIP_ENV[@]}" tmux has-session -t "=$session" 2>/dev/null; then
-  echo "$prog: tmux session '$session' already exists; not launching a" >&2
-  echo "  second $target_agent. Attach with: gts $session" >&2
-  exit 1
-fi
-
+# For unattended `agy` (`use_tmux=0`), delegation link env vars are injected ONLY
+# into the pane command, never into the outer tmux server; `--tmux` (human-attended)
+# deliberately omits them so `agent-stop-bg` cannot stop an interactive session.
 pane_env=("${AGENT_STRIP_ENV[@]}")
-if [ "$target_agent" = agy ] && [ -n "$delegator_sid" ]; then
+if [ "$target_agent" = agy ] && [ "$use_tmux" = 0 ] && [ -n "$delegator_sid" ]; then
   pane_env+=("AGENT_DELEGATOR_SESSION_ID=$delegator_sid")
   owner_repo="$(origin_owner_repo "$wt_path")"
   [ -z "$owner_repo" ] || pane_env+=("AGENT_DELEGATE_REPO=$owner_repo")
@@ -826,7 +815,11 @@ if [ "$target_agent" = agy ]; then
   if [ -n "$delegator" ]; then
     echo "report-to: $delegator"
   elif [ -n "$delegator_sid" ]; then
-    echo "report-to: $delegator_sid (.delegate/report.md)"
+    if [ "$use_tmux" = 0 ]; then
+      echo "report-to: $delegator_sid (.delegate/report.md)"
+    else
+      echo "report-to: $delegator_sid"
+    fi
   fi
   echo "attach   : $attach"
   exit 0

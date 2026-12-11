@@ -30,13 +30,24 @@
 
 | 役割 | 設定キー | 既定の目安 | 狙い |
 |---|---|---|---|
-| 共通フォールバック | `AGENT_DEFAULT` | `claude` | 呼び出し元を判別できない非対話経路の既定値 |
-| 対話・設計・統括 | （起動コマンドで選択） | `claude` / `agy` を選択 | 大規模調査・並列進行は `agy`、厳密制約の伴走は `claude` |
-| 委譲実装（`agent-worktree`） | `AGENT_ROLE_DELEGATE` | `inherit` または `agy` | 最大の token 消費源。`--agent` 指定で案件難度ごとに上書き可 |
-| PR レビュー（`pr-review-loop`） | `AGENT_ROLE_REVIEW` | `opposite` | 実装側と逆の agent によるクロスレビューで token 分散と盲点検出を両立 |
-| セカンドオピニオン（`second-opinion`） | `AGENT_ROLE_SECOND_OPINION` | `opposite` | 行き詰まり診断を異種モデルへ外部化 |
-| 観測 issue 巡回（`issue-crawl`） | `AGENT_ROLE_CRAWL` | `agy` | 日次クラスタリングの固定消費を Gemini 側へ逃がす |
+| 共通フォールバック | `AGENT_DEFAULT` | `claude` | 呼び出し元を判別できない経路（agent セッション外からの起動等）の既定値 |
+| 対話・設計・統括 | （起動コマンドで選択） | `claude` を基本窓口 | 対面 UI/UX は `claude` が優位。設計の壁打ち・レビューには Gemini や Claude の上位モデル（Claude 側の設定例 `fable` 等）を併用 |
+| 委譲実装（`agent-worktree`） | `AGENT_ROLE_DELEGATE` | コード既定 `inherit`（推奨設定 `agy`） | 最大の token 消費源で実装品質の差は小さいため、`agy` へ逃がして Claude 枠を温存。`--agent` 指定で案件難度ごとに上書き可 |
+| PR 専門レビュー・独立レビュー（`pr-review-loop` 1 巡目 / `agent-review`） | `AGENT_ROLE_REVIEW` | `opposite` | `pr-review-loop` 1 巡目の特化専門レビュー 4 観点（該当変更時のみ）と独立起動の `agent-review` を、呼び出し元と逆の agent へ送る |
+| セカンドオピニオン（`second-opinion`） | `AGENT_ROLE_SECOND_OPINION` | `opposite` | 行き詰まり時の原因・セッション劣化診断を呼び出し元と逆の agent へ外部化する |
+| 観測 issue 巡回（`issue-crawl`） | `AGENT_ROLE_CRAWL` | `agy` | 日次クラスタリングの固定消費を Gemini 側へ逃がす（§4 で接続） |
 | 切り出し（`agent-spinoff`） | `AGENT_ROLE_SPINOFF` | `inherit` | 呼び出し元と同じ UI を維持しつつ `--agent` で切替可 |
+
+Claude Code を対面窓口としつつ枠消費を抑える基本形（`~/.config/dotrc/config` の例）:
+
+```sh
+AGENT_ROLE_DELEGATE=agy
+AGENT_ROLE_REVIEW=opposite
+AGENT_ROLE_SECOND_OPINION=opposite
+AGENT_ROLE_CRAWL=agy
+```
+
+この配置では、対話窓口を Claude Code 側に残しつつ、消費量の大きい委譲実装（`AGENT_ROLE_DELEGATE=agy`）を `agy` 側へ逃がせる。`agy` 委譲セッション内で `pr-review-loop` を回す場合は、汎用レビュー役・修正役も呼び出し元（orchestrator）と同一の `agy` 側で動き、1 巡目の特化専門レビュー 4 観点（該当変更時）が `AGENT_ROLE_REVIEW=opposite` で指摘の細かい `claude` 側へ送られる（独立起動の `agent-review` も同様に呼び出し元の逆、agent 外シェルからは `AGENT_DEFAULT` の `claude` で起動する）。行き詰まり時の診断（`second-opinion`）は `AGENT_ROLE_SECOND_OPINION=opposite` により `claude` 対話からは `agy` へ、`agy` 委譲セッションからは `claude` へ双方向に送る。`AGENT_ROLE_CRAWL=agy` は Phase 4（§4）で `issue-crawl` が参照予定の定義済みキーであり、現行の `issue-crawl` 自体は未切替で `claude` を直接呼び出す。
 
 解決順はどのコマンドでも揃える。
 
@@ -45,6 +56,21 @@
    - `inherit`: `ANTIGRAVITY_CONVERSATION_ID` が非空なら `agy`、`CLAUDE_CODE_SESSION_ID` が非空なら `claude`、どちらも空なら `AGENT_DEFAULT`
    - `opposite`: 呼び出し元が `claude` なら `agy`、`agy` なら `claude`、判別不能なら `AGENT_DEFAULT`
 3. `AGENT_DEFAULT`（未設定時の最終フォールバックは `claude`）
+
+### モデル tier と設定規約
+
+呼び出し側のコマンドや skill は具体モデル名ではなく抽象 tier 名（`ultra` / `heavy` / `standard` / `light`）を指定し、`bin/lib/agent-role.sh` の `agent_resolve_model` が対象 agent ごとの具体モデルへ解決する。世代交代や価格改定のたびに複数ドキュメントや skill を書き換える保守負荷を避けるため、各 tier の既定モデル名の正典は `bin/lib/agent-role.sh` に一元化し、本ドキュメントには具体モデル名を書かない。マシンローカルでの上書きは `AGENT_MODEL_<AGENT>_<TIER>`（`<AGENT>` は `CLAUDE` / `AGY`、`<TIER>` は `ULTRA` / `HEAVY` / `STANDARD` / `LIGHT`）を環境変数または `${XDG_CONFIG_HOME:-$HOME/.config}/dotrc/config` に置くことで行う。
+
+| tier | 位置づけ | 推奨タスク |
+|---|---|---|
+| `ultra` | 最上位 tier | 行き詰まり診断のセカンドオピニオン（`second-opinion` のクロスレビュー）、および将来の難度最上位の設計レビュー等 |
+| `heavy` | 上位 tier | 自律委譲実装（`agent-worktree`）、PR の専門レビュー・レビュー役（`pr-review-loop`） |
+| `standard` | 標準 tier | 通常修正（PR レビューの修正役・`impl-standard`）、`agent-session handoff` の 1-shot / Reduce 要約 |
+| `light` | 軽量 tier | `agent-session handoff` の Map チャンク要約、機械的・定型的な軽量処理（`impl-light`） |
+
+`ultra` は特定 skill 専用ではなく汎用最上位 tier として設けている。同一 agent 内の subagent 定義（§1「Agent 固有の差異への対処」の 3 段階の役割名）や `invoke_subagent` のモデル指定に `ultra` 相当が無い場合は、`heavy` へフォールバックする（例: `second-opinion` の `agent-review-once` 失敗時フォールバック）。
+
+コストとパフォーマンスに関する調査・評価（トークン消費・レイテンシ・品質の比較や最適化）を行う際は、agent 種別（`claude` / `agy`）だけでなく使用したモデル tier と具体モデルも勘定に含める。tier が異なると消費枠やレイテンシ・品質の差が agent 実装の差と交絡するため、比較・最適化の記録には agent とモデルの両方を併記する。
 
 ## 命名と互換移行
 
@@ -138,7 +164,7 @@ flowchart TB
 ### Git 安全ガードの両対応
 
 - `githooks/pre-commit`（main working tree の統合先 branch への直接 commit 拒否）: 現行は `CLAUDECODE` 環境変数のみを判定しているため、`agy` が設定する `ANTIGRAVITY_AGENT`（非空）も対象に加える。
-- worktree 共有 `git stash` の保護: `bin/git-wt-stash` による worktree 単位の分離（生の `git stash` を deny、`git-wt-stash` を allow）へ移行する方針のため、`PreToolUse` の git-guard スクリプトは持たない。`dot/agy-cli/settings.json` 側にも同じく `command(git stash)` の deny と `command(git-wt-stash)` の allow を置く。
+- worktree 共有 `git stash` の保護: `bin/git-wt-stash` による worktree 単位の分離（生の `git stash` を deny、`git-wt-stash` を allow）へ移行する方針のため、stash を判定する `PreToolUse` スクリプトは持たない。`dot/agy-cli/settings.json` 側にも同じく `command(git stash)` の deny と `command(git-wt-stash)` の allow を置く。
 
 ### Agent 固有の差異への対処
 
@@ -199,19 +225,19 @@ worktree 作成（`<main-top>/.worktrees/<name>`）・`git fetch`・base 解決�
 |---|---|---|
 | 無人委譲（既定） | `claude --bg --permission-mode auto` | detached tmux session (`<repo>_<name>`) 内で `agy -i "<prompt>"`（対話モードの既定が Auto mode） |
 | 人間同席（`--tmux`） | detached tmux session 内で `claude --permission-mode acceptEdits` | detached tmux session 内で `agy --mode accept-edits -i "<prompt>"` |
-| 親子 link 記録 | banner の short ID で `agent-queue link` | 起動 env（`AGENT_DELEGATOR_SESSION_ID`, `AGENT_DELEGATE_REPO`, `AGENT_DELEGATE_BRANCH`）を子へ渡し、初回 `SessionStart` hook が自動 `link` |
+| 親子 link 記録 | banner の short ID で `agent-queue link`（`--tmux` では未記録） | 無人委譲時のみ起動 env（`AGENT_DELEGATOR_SESSION_ID`, `AGENT_DELEGATE_REPO`, `AGENT_DELEGATE_BRANCH`）を子へ渡し、初回 `SessionStart` hook が自動 `link`（`--tmux` 人間同席では未注入とし `agent-stop-bg` から保護） |
 | 停止・完了 | `agent-stop-bg <id>`（`done` + `claude stop`） | `agent-stop-bg <id>`（`done` + 該当 pane/プロセスの SIGTERM 停止） |
 | 切り出し（`agent-spinoff`） | `CLAUDE_CODE_*` 剥離 + detached tmux window | `ANTIGRAVITY_*` 剥離 + detached tmux window（`agy -i "<prompt>"`） |
 
 `agy` の `-p` と `-i` はプロンプト文字列をフラグ値として取るため、常に `-i "<prompt>"` / `-p "<prompt>"` の形で渡す。
 
-完了報告は Claude 同士の委譲では引き続き `SendMessage` も併用しつつ、`agy` 委譲および異種エージェント委譲（Claude ↔ `agy`）では `.delegate/report.md`（構造化報告）＋ `agent-queue memo`（要約・PR URL）を共通プロトコルとする。親への完了・質問・中断の通知と親の自動起床は、統一受信トレイ（`agent-queue send` / `inbox` / `wait` と `agent-queue watch` の自動配送）が担う（[agent-queue-inbox.md](agent-queue-inbox.md)）。
+完了報告は Claude 同士の委譲では引き続き `SendMessage` も併用しつつ、`agy` 委譲および異種エージェント委譲（Claude ↔ `agy`）の無人委譲（既定、`--tmux` 無し）では `.delegate/report.md`（構造化報告）＋ `agent-queue memo`（要約・PR URL）を共通プロトコルとし、親への完了・質問・中断の通知と親の自動起床は統一受信トレイ（`agent-queue send` / `inbox` / `wait` と `agent-queue watch` の自動配送）が担う（[agent-queue-inbox.md](agent-queue-inbox.md)）。`--tmux` の人間同席セッションでは、誤って無人完了・自動停止（`agent-stop-bg`）の対象にならないよう `## 委譲元` の報告先メタデータのみを残し、`.delegate/report.md`・`agent-queue memo`・`agent-queue send` 指示は注入しない。
 
 ### クロスレビュー・セカンドオピニオン（`bin/agent-review-once`）
 
 `codex-review`（[codex-specialist-review.md](codex-specialist-review.md)）の安全設計を踏襲し、read-only・ephemeral・構造化出力固定の異種 agent 呼び出しラッパー `bin/agent-review-once` を設ける。
 
-- 用途: `pr-review-loop` の専門レビュー / レビュー役（`AGENT_ROLE_REVIEW=opposite`）および `second-opinion`（`AGENT_ROLE_SECOND_OPINION=opposite`）で異種 agent を単発実行する。
+- 用途: `pr-review-loop` 1 巡目の特化専門レビュー 4 観点（`pr-test-analyzer` / `silent-failure-hunter` / `type-design-analyzer` / `comment-analyzer`、該当変更時のみ、`AGENT_ROLE_REVIEW=opposite`）および行き詰まり診断の `second-opinion`（`AGENT_ROLE_SECOND_OPINION=opposite`）で異種 agent を単発実行する（`pr-review-loop` の汎用レビュー役・修正役は実行セッション（orchestrator）と同一 agent の subagent で動く）。
 - allowlist 境界: 素の `agy -p *` / `claude -p *` は allow せず、`agent-review-once *` のみを allow する。
 - read-only と構造化出力: `agy` 側は `env -u TMUX_PANE AGENT_QUEUE_IGNORE=1 agy --sandbox --settings '{"permissions":{"deny":["write_file(*)"]}}' --output-format json --json-schema <schema> -p "<prompt>"` で実行する（`--mode plan` はソフト延期のためハード境界に使わない）。
 - 独立性: PR 番号や一時ディレクトリ配下のブリーフファイルのみを受け取り、author の意図や HOW を渡さない。
@@ -235,7 +261,7 @@ agent-session handoff [--to claude|agy] [--mark-done] [--launch] [<session-id>]
 
 `claude-digest` は廃止対象のため含めず、日次自動化は `issue-crawl` と `agent-queue-watch` に絞る。
 
-- `issue-crawl`（[agent-issue-workflow.md](agent-issue-workflow.md)）: クラスタリング実行を `AGENT_ROLE_CRAWL`、グループ委譲を `agent-worktree --global`（`AGENT_ROLE_DELEGATE` に従う）へ切り替える。`agy` 委譲時の無人起動ゲートは `claude-queue daemon-running` ではなく既存 tmux server の生存確認とし、systemd service の環境変数を新規 server へ持ち込まない既存の不変条件を維持する。
+- `issue-crawl`（[agent-issue-workflow.md](agent-issue-workflow.md)）: クラスタリング実行を `AGENT_ROLE_CRAWL`、グループ委譲を `agent-worktree`（`AGENT_ROLE_DELEGATE` に従う）へ切り替える。`agy` 委譲時の無人起動ゲートは `claude-queue daemon-running` ではなく既存 tmux server の生存確認とし、systemd service の環境変数を新規 server へ持ち込まない既存の不変条件を維持する。
 - systemd user units: `dot/systemd-user/agent-queue-watch.{service,timer}` へ移行し、`issue-crawl.service` は内部呼び出しを `agent-*` へ更新する。
 
 ## 段階的な移行順（依存関係）

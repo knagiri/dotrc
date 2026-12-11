@@ -130,3 +130,41 @@ cq_is_delegated_child() {
     "SELECT COUNT(*) FROM session_links WHERE child_short = '$short'" 2>/dev/null)" || return 2
   [ "${found:-0}" -gt 0 ]
 }
+
+# cq_session_meta <id-or-short> -- prints 4 newline-separated fields for the
+# single queue DB row matching a full lowercase UUID or 8-hex-char prefix:
+#   line 1: session_id
+#   line 2: agent ('claude' or 'agy')
+#   line 3: cwd (may be empty)
+#   line 4: transcript_path (may be empty)
+#
+# Returns 0 on an exact single match, 1 when no row matches, 2 when multiple
+# rows match the prefix, and 3 when the input is invalid or the DB cannot be
+# read. Output uses 4 separate lines (never tab-delimited) so empty cwd or
+# transcript_path fields are never collapsed by IFS whitespace splitting.
+cq_session_meta() {
+  local id="${1-}" db has_col where count
+  if [[ "$id" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+    where="session_id = '$id'"
+  elif [[ "$id" =~ ^[0-9a-f]{8}$ ]]; then
+    where="substr(session_id, 1, 8) = '$id'"
+  else
+    return 3
+  fi
+  cq_sqlite_available || return 3
+  db="$(cq_db_path)"
+  count="$(sqlite3 "$db" "SELECT COUNT(*) FROM sessions WHERE $where" 2>/dev/null)" || return 3
+  case "${count:-0}" in
+    0) return 1 ;;
+    1) ;;
+    *) return 2 ;;
+  esac
+  has_col="$(sqlite3 "$db" "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = 'agent'" 2>/dev/null)" || return 3
+  local agent_expr="'claude'"
+  if [ "${has_col:-0}" -gt 0 ]; then
+    agent_expr="COALESCE(NULLIF(agent, ''), 'claude')"
+  fi
+  sqlite3 "$db" \
+    "SELECT session_id || char(10) || $agent_expr || char(10) || COALESCE(cwd, '') || char(10) || COALESCE(transcript_path, '')
+       FROM sessions WHERE $where" 2>/dev/null || return 3
+}

@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Functional tests for claude-worktree's repo anchoring. Two throwaway git repos
 # stand in for the "script repo" (dotrc) and an unrelated "cwd repo". We assert
-# add-only mode prints a worktree path anchored to the right repo: default = cwd,
-# --global = the repo the script itself lives in (--self is its deprecated
-# alias). Worktrees live INSIDE the anchor repo at <anchor>/.worktrees/<name>.
+# add-only mode prints a worktree path anchored to cwd's repo, and that the
+# removed --global / --self flags (which anchored to the script's own repo) are
+# rejected without creating anything. Worktrees live INSIDE the anchor repo at
+# <anchor>/.worktrees/<name>.
 # No test framework; run with bash.
 set -u
 
@@ -34,35 +35,30 @@ git -C "$cwdrepo" -c user.email=t@t -c user.name=t commit -q --allow-empty -m in
 
 wt="$scriptrepo/bin/claude-worktree"
 
-# Default (no --global): anchored to cwd repo -> "<cwdrepo>/.worktrees/def".
+# Default: anchored to cwd repo -> "<cwdrepo>/.worktrees/def".
 out="$(cd "$cwdrepo" && "$wt" def 2>/dev/null)"; rc=$?
 if [ "$rc" -eq 0 ] && [ "$out" = "${cwdrepo}/.worktrees/def" ]; then
   echo "ok: default anchors worktree to cwd repo"
 else echo "FAIL: default anchor rc=$rc out=$out want=${cwdrepo}/.worktrees/def"; fail=1; fi
 
-# --global: anchored to the script's repo -> "<scriptrepo>/.worktrees/glob", NOT cwd repo.
-out="$(cd "$cwdrepo" && "$wt" --global glob 2>/dev/null)"; rc=$?
-if [ "$rc" -eq 0 ] && [ "$out" = "${scriptrepo}/.worktrees/glob" ]; then
-  echo "ok: --global anchors worktree to the script's own repo"
-else echo "FAIL: --global anchor rc=$rc out=$out want=${scriptrepo}/.worktrees/glob"; fail=1; fi
-
-# --global composes with -b (branch name independent of worktree label).
-out="$(cd "$cwdrepo" && "$wt" --global glob2 -b harness/x 2>/dev/null)"; rc=$?
-if [ "$rc" -eq 0 ] && [ "$out" = "${scriptrepo}/.worktrees/glob2" ]; then
-  echo "ok: --global composes with -b"
-else echo "FAIL: --global with -b rc=$rc out=$out want=${scriptrepo}/.worktrees/glob2"; fail=1; fi
-
-# --self is the deprecated spelling of --global: same anchoring, plus a warning
-# on stderr. Kept working because a delegation script nobody is watching must
-# not die over a rename. Both halves are asserted -- the anchor (so the alias
-# is not silently a no-op that falls through to the cwd repo) and the notice
-# (so the deprecation is actually visible to whoever is reading the log).
-err="$tmp/selferr"
-out="$(cd "$cwdrepo" && "$wt" --self deprecated 2>"$err")"; rc=$?
-if [ "$rc" -eq 0 ] && [ "$out" = "${scriptrepo}/.worktrees/deprecated" ] \
-  && grep -q 'deprecated' "$err"; then
-  echo "ok: --self still anchors like --global and warns that it is deprecated"
-else echo "FAIL: --self alias rc=$rc out=$out err=$(cat "$err" 2>/dev/null)"; fail=1; fi
+# --global and its old spelling --self are removed: anchoring to the script's
+# repo while the delegator stays the calling session made cross-repo
+# parent/child pairs. Each must exit 1, point at agent-spinoff --global, and
+# leave no worktree or branch in EITHER repo (a flag silently ignored would
+# instead create one in the cwd repo and exit 0). Add-only mode on purpose: a
+# launch-mode call would, under a mutation that drops the rejection, reach the
+# real agent launcher before the stubs further down are in place.
+for flag in --global --self; do
+  label="rej${flag#--}"
+  err="$tmp/${label}.err"
+  (cd "$cwdrepo" && "$wt" "$flag" "$label") >/dev/null 2>"$err"; rc=$?
+  if [ "$rc" -eq 1 ] && grep -q 'agent-spinoff --global' "$err" \
+     && [ ! -e "${cwdrepo}/.worktrees/${label}" ] && [ ! -e "${scriptrepo}/.worktrees/${label}" ] \
+     && ! git -C "$cwdrepo" show-ref --verify --quiet "refs/heads/${label}" \
+     && ! git -C "$scriptrepo" show-ref --verify --quiet "refs/heads/${label}"; then
+    echo "ok: $flag is rejected, points at agent-spinoff, and creates nothing"
+  else echo "FAIL: $flag rc=$rc err=$(cat "$err" 2>/dev/null)"; fail=1; fi
+done
 
 # Unknown flags still rejected (regression: parser didn't swallow everything).
 (cd "$cwdrepo" && "$wt" --bogus name) >/dev/null 2>&1; [ $? -ne 0 ] \
@@ -96,14 +92,6 @@ st="$(git -C "${cwdrepo}/.worktrees/seeded" status --porcelain 2>/dev/null)"
 if [ -f "${cwdrepo}/.worktrees/seeded/docs/specs/plan.md" ] && [ -z "$st" ]; then
   echo "ok: seeded gitignored file stays ignored in the worktree"
 else echo "FAIL: seeded file is visible to git: ${st:-<file missing>}"; fail=1; fi
-
-# --global anchors the WORKTREE to the script's repo, but seed sources always
-# resolve against cwd's checkout (that's where the uncommitted files live).
-out="$(cd "$cwdrepo" && "$wt" --global --seed docs/specs/plan.md selfseed 2>/dev/null)"; rc=$?
-if [ "$rc" -eq 0 ] && [ "$out" = "${scriptrepo}/.worktrees/selfseed" ] \
-   && [ "$(cat "${scriptrepo}/.worktrees/selfseed/docs/specs/plan.md" 2>/dev/null)" = "plan body" ]; then
-  echo "ok: --global seeds from cwd's checkout into the script repo's worktree"
-else echo "FAIL: --global --seed rc=$rc out=$out"; fail=1; fi
 
 # A missing seed must fail BEFORE `git worktree add` -- otherwise the delegated
 # session stalls on a file that never arrives, and an orphan worktree is left.
@@ -296,23 +284,6 @@ if [ "$rc" -eq 0 ] \
   echo "ok: a listed path also passed as --seed is not seeded twice"
 else echo "FAIL: list/--seed overlap rc=$rc seeded=$(grep -c 'seeded mise.local.toml' "$err")"; fail=1; fi
 
-# The default list is scoped to same-repo: --global anchors the WORKTREE to the
-# SCRIPT repo while the list still lives in cwd's (unrelated) repo, so it must
-# NOT be read -- otherwise an unrelated cwd repo's list (e.g. naming a secret
-# file that repo happens to have) would leak into the anchor repo's worktree
-# with no explicit request from the caller. Explicit --seed is unaffected.
-out="$(cd "$cwdrepo" && "$wt" --global selfnolist 2>/dev/null)"; rc=$?
-if [ "$rc" -eq 0 ] && [ "$out" = "${scriptrepo}/.worktrees/selfnolist" ] \
-   && [ ! -e "${scriptrepo}/.worktrees/selfnolist/mise.local.toml" ]; then
-  echo "ok: --global does not read an unrelated cwd repo's default seed list"
-else echo "FAIL: --global default-seed leak rc=$rc out=$out present?=$([ -e "${scriptrepo}/.worktrees/selfnolist/mise.local.toml" ] && echo yes || echo no)"; fail=1; fi
-
-out="$(cd "$cwdrepo" && "$wt" --global --seed mise.local.toml selfexplicitseed 2>/dev/null)"; rc=$?
-if [ "$rc" -eq 0 ] && [ "$out" = "${scriptrepo}/.worktrees/selfexplicitseed" ] \
-   && grep -Fq '_.file' "${scriptrepo}/.worktrees/selfexplicitseed/mise.local.toml" 2>/dev/null; then
-  echo "ok: --global with explicit --seed still copies from cwd's checkout"
-else echo "FAIL: --global explicit --seed rc=$rc out=$out"; fail=1; fi
-
 # An entry escaping the checkout has no relative path in the worktree. Unlike a
 # merely absent entry this is a bug in a committed, reviewed file, so it must
 # fail loudly -- and before the worktree exists.
@@ -331,22 +302,11 @@ if [ "$rc" -ne 0 ] && [ ! -d "${cwdrepo}/.worktrees/listabs" ]; then
 else echo "FAIL: absolute list entry accepted rc=$rc"; fail=1; fi
 
 # --- default seeds when cwd is ITSELF a linked worktree of the anchor repo ----
-# The same-repo guard compares via --git-common-dir (not --show-toplevel)
-# specifically so a cwd that is a linked worktree of the repo being anchored to
-# (main_top) still counts as same-repo. None of the tests above exercise the
-# POSITIVE side of that comparison: they run from either the main checkout
-# (where toplevel == main_top trivially, so a --show-toplevel regression would
-# not be caught) or an unrelated repo entirely (already same-repo == false
-# either way). Regressing the comparison to --show-toplevel would make a linked
-# worktree's OWN toplevel -- not the shared repo -- get compared against
-# main_top, silently disabling the default seed for exactly this repo's primary
-# delegation workflow (delegating FROM a linked worktree). Two cases: default
-# anchor, and --global (anchored to the script's own repo).
-
-# Case A: no --global. cwd is a linked worktree of cwdrepo; default anchor
-# (main_top) also resolves to cwdrepo, so the guard must pass and the default
-# seed list in the LINKED WORKTREE's own checkout (seed_top always resolves
-# against cwd, per --seed's existing semantics) must be honored.
+# The worktree is anchored to the MAIN working tree (via --git-common-dir), while
+# the default seed list is read from cwd's own checkout -- here a linked
+# worktree, whose toplevel differs from the anchor. Delegating FROM a linked
+# worktree is this repo's primary workflow, so the list in that linked worktree
+# must still be honored and land in the new worktree under the main checkout.
 lwdefault="$tmp/cwdrepo-lw-default"
 git -C "$cwdrepo" worktree add -q "$lwdefault" -b lw-default-branch
 mkdir -p "$lwdefault/.claude"
@@ -355,28 +315,11 @@ printf '[env]\n_.file = "~/.config/gh/personal.env"\n' >"$lwdefault/mise.local.t
 
 err="$tmp/lw-default-err"
 out="$(cd "$lwdefault" && "$wt" fromlwdefault 2>"$err")"; rc=$?
-if [ "$rc" -eq 0 ] \
+if [ "$rc" -eq 0 ] && [ "$out" = "${cwdrepo}/.worktrees/fromlwdefault" ] \
    && grep -Fq '_.file' "${cwdrepo}/.worktrees/fromlwdefault/mise.local.toml" 2>/dev/null \
    && [ "$(grep -c 'seeded mise.local.toml' "$err")" = 1 ]; then
   echo "ok: default seed list is honored when cwd is a linked worktree of the anchor repo"
 else echo "FAIL: linked-worktree default seed rc=$rc out=$out"; fail=1; fi
-
-# Case B: --global. cwd is a linked worktree of scriptrepo; --global anchors to
-# scriptrepo, so the guard must likewise pass and honor that linked worktree's
-# own default seed list.
-lwself="$tmp/scriptrepo-lw-self"
-git -C "$scriptrepo" worktree add -q "$lwself" -b lw-self-branch
-mkdir -p "$lwself/.claude"
-printf 'mise.local.toml\n' >"$lwself/.claude/worktree-seed"
-printf '[env]\n_.file = "~/.config/gh/personal.env"\n' >"$lwself/mise.local.toml"
-
-err="$tmp/lw-self-err"
-out="$(cd "$lwself" && "$wt" --global fromlwself 2>"$err")"; rc=$?
-if [ "$rc" -eq 0 ] \
-   && grep -Fq '_.file' "${scriptrepo}/.worktrees/fromlwself/mise.local.toml" 2>/dev/null \
-   && [ "$(grep -c 'seeded mise.local.toml' "$err")" = 1 ]; then
-  echo "ok: default seed list is honored when cwd is a linked worktree of the --global-anchored repo"
-else echo "FAIL: linked-worktree --global default seed rc=$rc out=$out"; fail=1; fi
 
 # Removed again so the launch-mode tests below are unaffected by either.
 rm -rf "$cwdrepo/.claude" "$cwdrepo/mise.local.toml"
@@ -989,6 +932,18 @@ if [ "$rc" -eq 0 ] && [ "$(cat "$cwdlog" 2>/dev/null)" = "${cwdrepo}/.worktrees/
   echo "ok: bg launch runs with the worktree as cwd"
 else echo "FAIL: bg cwd rc=$rc got=$(cat "$cwdlog" 2>/dev/null) want=${cwdrepo}/.worktrees/bgcwd"; fail=1; fi
 
+# A `--global` inside the prompt (after `--`) is prompt text, not a flag: the
+# parser must stop at `--`, or a delegation that merely mentions the removed
+# flag would be rejected before launch.
+log="$tmp/bg-promptflag"
+out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
+  export PATH="$stubbin:$PATH" CLAUDE_STUB_LOG="$log" CLAUDE_STUB_CWDLOG="$tmp/x" \
+         CLAUDE_STUB_ROSTER="$emptyroster"
+  "$wt" promptflag -- "mention --global here"; } 2>/dev/null)"; rc=$?
+if [ "$rc" -eq 0 ] && grep -Fq -- '--global' "$log"; then
+  echo "ok: --global in the prompt after -- is not rejected and reaches the launch"
+else echo "FAIL: prompt --global rc=$rc"; sed 's/^/  argv| /' "$log" 2>/dev/null; fail=1; fi
+
 # --model rides through to the bg launch as two adjacent argv elements. The
 # launch has a separate branch per --model, so the mode is re-asserted here:
 # otherwise one branch could keep acceptEdits unnoticed.
@@ -1591,39 +1546,84 @@ if [ "$rc" -eq 0 ] \
    && grep -Fxq 'AGENT_DELEGATE_BRANCH=agyunattended' "$agy_tmux_log" \
    && grep -Fq '.delegate/report.md' "$agy_tmux_log" \
    && grep -Fq 'agent-queue memo' "$agy_tmux_log" \
+   && grep -Fq 'agent-queue send --to aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001 --kind report --report .delegate/report.md' "$agy_tmux_log" \
    && grep -qF 'agent    : agy' <<<"$out" \
    && grep -qF 'agy running with auto' <<<"$out"; then
-  echo "ok: --agent agy unattended launches agy --mode auto -i with auto-link env and report protocol"
+  echo "ok: --agent agy unattended launches agy --mode auto -i with auto-link env and report+inbox protocol"
 else
   echo "FAIL: --agent agy unattended rc=$rc out=$out"; sed 's/^/  argv| /' "$agy_tmux_log" 2>/dev/null; fail=1
 fi
 
-# agy -> agy with a delegator session id: the prompt also tells the child to
-# notify the parent's inbox with `agent-queue send --to <delegator_sid>`.
-if grep -Fq 'agent-queue send --to aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001 --kind report --report .delegate/report.md' "$agy_tmux_log" \
-   && grep -Fq -- '--kind question' "$agy_tmux_log" \
-   && grep -Fq -- '--kind blocked' "$agy_tmux_log"; then
-  echo "ok: agy delegation injects agent-queue send to the delegator session"
+if ! grep -qE '^(ANTIGRAVITY_CONVERSATION_ID|ANTIGRAVITY_TRAJECTORY_ID|AGENT_DELEGATOR_SESSION_ID)=' "$agy_tmux_env" \
+   && grep -qxF "ANTIGRAVITY_APP_DATA_DIR=$tmp/custom-app" "$agy_tmux_env"; then
+  echo "ok: --agent agy strips caller ANTIGRAVITY_* on outer tmux while preserving ANTIGRAVITY_APP_DATA_DIR"
 else
-  echo "FAIL: agy delegation lacks agent-queue send"; sed 's/^/  argv| /' "$agy_tmux_log" 2>/dev/null; fail=1
+  echo "FAIL: --agent agy outer tmux env leak"; grep -E '^(ANTIGRAVITY|AGENT_DELEGAT)' "$agy_tmux_env" 2>/dev/null; fail=1
 fi
 
-# Delegator name without a session id (roster entry lacks sessionId, no
-# CLAUDE_CODE_SESSION_ID): the name is injected but no send instruction is, so the
-# child is never told to send to an empty `--to`.
-sidless_roster="$tmp/roster-sidless.json"
-cat >"$sidless_roster" <<EOF
-[{"pid":$$,"cwd":"$cwdrepo","kind":"interactive","name":"sidless-parent","status":"busy"}]
-EOF
-sidless_log="$tmp/agy-sidless.log"
-out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE CLAUDE_CODE_SESSION_ID ANTIGRAVITY_CONVERSATION_ID
-  export PATH="$stubbin:$PATH" TMUX_STUB_LOG="$sidless_log" CLAUDE_STUB_ROSTER="$sidless_roster"
-  "$wt" --agent agy agysidless -- "sidless task"; } 2>&1)"; rc=$?
-if [ "$rc" -eq 0 ] && grep -Fq '報告先 name: sidless-parent' "$sidless_log" \
-   && ! grep -Fq 'agent-queue send' "$sidless_log" && ! grep -Fq 'delegator session:' "$sidless_log"; then
-  echo "ok: delegator name without a session id injects no agent-queue send"
+# --agent agy --tmux inside tmux: uses accept-edits and pane-return wrapper,
+# and deliberately omits AGENT_DELEGATOR_SESSION_ID + .delegate/report.md /
+# agent-queue memo / agent-queue send (both in prompt and stdout report) so
+# human-attended agy sessions cannot be stopped by agent-stop-bg.
+agy_tmux_in="$tmp/agy-tmux-in.log"
+out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
+  export PATH="$stubbin:$PATH" TMUX_STUB_LOG="$agy_tmux_in" TMUX=fake TMUX_PANE=%7 \
+    ANTIGRAVITY_CONVERSATION_ID="aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001"
+  "$wt" --agent agy --tmux agyinteractive -- "design together"; } 2>&1)"; rc=$?
+if [ "$rc" -eq 0 ] \
+   && grep -Fq 'agy --mode accept-edits -i "$1"' "$agy_tmux_in" \
+   && grep -Fq 'tmux switch-client -c "$c" -t "$2"' "$agy_tmux_in" \
+   && grep -Fxq '%7' "$agy_tmux_in" \
+   && grep -Fq 'delegator session: aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001' "$agy_tmux_in" \
+   && ! grep -q '^AGENT_DELEGATOR_SESSION_ID=' "$agy_tmux_in" \
+   && ! grep -Fq '.delegate/report.md' "$agy_tmux_in" \
+   && ! grep -Fq 'agent-queue memo' "$agy_tmux_in" \
+   && ! grep -Fq 'agent-queue send' "$agy_tmux_in" \
+   && ! grep -Fq '.delegate/report.md' <<<"$out" \
+   && grep -qF 'agy running with accept-edits' <<<"$out"; then
+  echo "ok: --agent agy --tmux uses accept-edits, omits auto-link env & report/inbox protocol, and preserves pane-return"
 else
-  echo "FAIL: sidless delegator rc=$rc out=$out"; sed 's/^/  argv| /' "$sidless_log" 2>/dev/null; fail=1
+  echo "FAIL: --agent agy --tmux rc=$rc out=$out"; sed 's/^/  argv| /' "$agy_tmux_in" 2>/dev/null; fail=1
+fi
+
+# Cross-agent --tmux (agy -> claude --tmux): keeps delegator datum while
+# omitting .delegate/report.md, agent-queue memo, and agent-queue send.
+cross_tmux_in="$tmp/cross-tmux-in.log"
+out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
+  export PATH="$stubbin:$PATH" TMUX_STUB_LOG="$cross_tmux_in" \
+    ANTIGRAVITY_CONVERSATION_ID="aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001"
+  "$wt" --agent claude --tmux crosstmux -- "design cross"; } 2>&1)"; rc=$?
+if [ "$rc" -eq 0 ] \
+   && grep -Fq 'delegator session: aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001' "$cross_tmux_in" \
+   && ! grep -Fq '.delegate/report.md' "$cross_tmux_in" \
+   && ! grep -Fq 'agent-queue memo' "$cross_tmux_in" \
+   && ! grep -Fq 'agent-queue send' "$cross_tmux_in"; then
+  echo "ok: agy -> claude --tmux keeps delegator datum and omits report/memo/send protocol"
+else
+  echo "FAIL: agy -> claude --tmux rc=$rc out=$out"; sed 's/^/  argv| /' "$cross_tmux_in" 2>/dev/null; fail=1
+fi
+
+# Unattended agy with delegator name present but delegator_sid empty: injects
+# .delegate/report.md + agent-queue memo without agent-queue send or auto-link env.
+nosidroster="$tmp/roster-nosid.json"
+cat >"$nosidroster" <<EOF
+[{"pid":$$,"cwd":"$cwdrepo","kind":"interactive","name":"named-only","status":"busy"}]
+EOF
+agy_nosid_log="$tmp/agy-nosid.log"
+out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE CLAUDE_CODE_SESSION_ID ANTIGRAVITY_CONVERSATION_ID
+  export PATH="$stubbin:$PATH" TMUX_STUB_LOG="$agy_nosid_log" \
+    CLAUDE_STUB_ROSTER="$nosidroster"
+  "$wt" --agent agy agynosid -- "work without sid"; } 2>&1)"; rc=$?
+if [ "$rc" -eq 0 ] \
+   && grep -Fq '報告先 name: named-only' "$agy_nosid_log" \
+   && grep -Fq '.delegate/report.md' "$agy_nosid_log" \
+   && grep -Fq 'agent-queue memo' "$agy_nosid_log" \
+   && ! grep -Fq 'agent-queue send' "$agy_nosid_log" \
+   && ! grep -Fq 'delegator session:' "$agy_nosid_log" \
+   && ! grep -q '^AGENT_DELEGATOR_SESSION_ID=' "$agy_nosid_log"; then
+  echo "ok: unattended agy with empty delegator_sid injects memo/report without agent-queue send or auto-link env"
+else
+  echo "FAIL: unattended agy empty delegator_sid rc=$rc out=$out"; sed 's/^/  argv| /' "$agy_nosid_log" 2>/dev/null; fail=1
 fi
 
 # Explicit --delegator <name>:<sid> with --agent agy: the sid is the send target.
@@ -1638,28 +1638,6 @@ else
   echo "FAIL: explicit --delegator agy rc=$rc out=$out"; sed 's/^/  argv| /' "$explicit_agy_log" 2>/dev/null; fail=1
 fi
 
-if ! grep -qE '^(ANTIGRAVITY_CONVERSATION_ID|ANTIGRAVITY_TRAJECTORY_ID|AGENT_DELEGATOR_SESSION_ID)=' "$agy_tmux_env" \
-   && grep -qxF "ANTIGRAVITY_APP_DATA_DIR=$tmp/custom-app" "$agy_tmux_env"; then
-  echo "ok: --agent agy strips caller ANTIGRAVITY_* on outer tmux while preserving ANTIGRAVITY_APP_DATA_DIR"
-else
-  echo "FAIL: --agent agy outer tmux env leak"; grep -E '^(ANTIGRAVITY|AGENT_DELEGAT)' "$agy_tmux_env" 2>/dev/null; fail=1
-fi
-
-# --agent agy --tmux inside tmux: uses accept-edits and pane-return wrapper.
-agy_tmux_in="$tmp/agy-tmux-in.log"
-out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
-  export PATH="$stubbin:$PATH" TMUX_STUB_LOG="$agy_tmux_in" TMUX=fake TMUX_PANE=%7
-  "$wt" --agent agy --tmux agyinteractive -- "design together"; } 2>&1)"; rc=$?
-if [ "$rc" -eq 0 ] \
-   && grep -Fq 'agy --mode accept-edits -i "$1"' "$agy_tmux_in" \
-   && grep -Fq 'tmux switch-client -c "$c" -t "$2"' "$agy_tmux_in" \
-   && grep -Fxq '%7' "$agy_tmux_in" \
-   && grep -qF 'agy running with accept-edits' <<<"$out"; then
-  echo "ok: --agent agy --tmux inside tmux uses accept-edits and pane-return wrapper"
-else
-  echo "FAIL: --agent agy --tmux rc=$rc out=$out"; sed 's/^/  argv| /' "$agy_tmux_in" 2>/dev/null; fail=1
-fi
-
 # Inherit role: omitting --agent inside an agy session selects agy automatically.
 agy_inherit_log="$tmp/agy-inherit.log"
 out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
@@ -1672,12 +1650,24 @@ else
   echo "FAIL: agy role inherit rc=$rc out=$out"; fail=1
 fi
 
-# Existing tmux session blocks a second --agent agy launch.
+# Existing tmux session blocks a second --agent agy launch BEFORE creating worktree/branch.
 if (cd "$cwdrepo" && PATH="$stubbin:$PATH" TMUX_STUB_HAS=1 TMUX_STUB_LOG="$tmp/agy-dup.log" \
-    "$wt" --agent agy agydup -- "dup") >/dev/null 2>&1; then
-  echo "FAIL: existing tmux session should block --agent agy launch"; fail=1
+    "$wt" --agent agy agydup -- "dup") >/dev/null 2>&1 \
+   || [ -d "$cwdrepo/.worktrees/agydup" ] \
+   || git -C "$cwdrepo" show-ref --verify --quiet refs/heads/agydup; then
+  echo "FAIL: existing tmux session should block --agent agy launch before creating worktree/branch"; fail=1
 else
-  echo "ok: existing tmux session blocks second --agent agy launch"
+  echo "ok: existing tmux session blocks --agent agy launch before creating worktree or branch"
+fi
+
+# Existing tmux session also blocks --agent claude --tmux BEFORE creating worktree/branch.
+if (cd "$cwdrepo" && PATH="$stubbin:$PATH" TMUX_STUB_HAS=1 TMUX_STUB_LOG="$tmp/claude-tmux-dup.log" \
+    "$wt" --agent claude --tmux claudedup -- "dup") >/dev/null 2>&1 \
+   || [ -d "$cwdrepo/.worktrees/claudedup" ] \
+   || git -C "$cwdrepo" show-ref --verify --quiet refs/heads/claudedup; then
+  echo "FAIL: existing tmux session should block --agent claude --tmux launch before creating worktree/branch"; fail=1
+else
+  echo "ok: existing tmux session blocks --agent claude --tmux launch before creating worktree or branch"
 fi
 
 # Repo basename containing '.' has its tmux session name sanitized to '_'.
@@ -1701,33 +1691,32 @@ fi
 cross_env_bin="$tmp/cross-env-bin"
 mkdir -p "$cross_env_bin"
 cross_env_log="$tmp/cross-claude.env"
-cross_argv_log="$tmp/cross-claude.argv"
+cross_args_log="$tmp/cross-claude.argv"
 cat >"$cross_env_bin/claude" <<'EOF'
 #!/usr/bin/env bash
 if [ "$1" = agents ]; then printf '[]\n'; exit 0; fi
 env >"$CROSS_CLAUDE_ENV"
-printf '%s\n' "$@" >"$CROSS_CLAUDE_ARGV"
+printf '%s\n' "$@" >"$CROSS_CLAUDE_ARGS"
 printf 'backgrounded · beef1234\n'
 EOF
 chmod +x "$cross_env_bin/claude"
 out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
-  export PATH="$cross_env_bin:$stubbin:$PATH" CROSS_CLAUDE_ENV="$cross_env_log" CROSS_CLAUDE_ARGV="$cross_argv_log" \
+  export PATH="$cross_env_bin:$stubbin:$PATH" CROSS_CLAUDE_ENV="$cross_env_log" \
+    CROSS_CLAUDE_ARGS="$cross_args_log" \
     ANTIGRAVITY_CONVERSATION_ID="aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001" \
     ANTIGRAVITY_AGENT=1 \
     ANTIGRAVITY_APP_DATA_DIR="$tmp/custom-app"
   "$wt" --agent claude crossbg -- "cross task"; } 2>&1)"; rc=$?
 if [ "$rc" -eq 0 ] \
    && ! grep -qE '^(ANTIGRAVITY_CONVERSATION_ID|ANTIGRAVITY_AGENT|AGENT_DELEGATOR_SESSION_ID)=' "$cross_env_log" \
-   && grep -qxF "ANTIGRAVITY_APP_DATA_DIR=$tmp/custom-app" "$cross_env_log"; then
-  echo "ok: agy -> claude --bg strips ANTIGRAVITY_* session markers while preserving ANTIGRAVITY_APP_DATA_DIR"
+   && grep -qxF "ANTIGRAVITY_APP_DATA_DIR=$tmp/custom-app" "$cross_env_log" \
+   && grep -Fq 'delegator session: aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001' "$cross_args_log" \
+   && grep -Fq '.delegate/report.md' "$cross_args_log" \
+   && grep -Fq 'agent-queue memo' "$cross_args_log" \
+   && grep -Fq 'agent-queue send --to aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001 --kind report --report .delegate/report.md' "$cross_args_log"; then
+  echo "ok: agy -> claude --bg strips ANTIGRAVITY_* session markers, preserves ANTIGRAVITY_APP_DATA_DIR, and injects report+inbox protocol"
 else
-  echo "FAIL: agy -> claude --bg env leak rc=$rc out=$out"; grep -E '^(ANTIGRAVITY|AGENT_DELEGAT)' "$cross_env_log" 2>/dev/null; fail=1
-fi
-if grep -Fxq 'delegator session: aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001' "$cross_argv_log" \
-   && grep -Fq 'agent-queue send --to aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001 --kind report --report .delegate/report.md' "$cross_argv_log"; then
-  echo "ok: agy -> claude --bg injects agent-queue send"
-else
-  echo "FAIL: agy -> claude --bg lacks agent-queue send injection"; sed 's/^/  argv| /' "$cross_argv_log" 2>/dev/null; fail=1
+  echo "FAIL: agy -> claude --bg rc=$rc out=$out"; grep -E '^(ANTIGRAVITY|AGENT_DELEGAT)' "$cross_env_log" 2>/dev/null; sed 's/^/  argv| /' "$cross_args_log" 2>/dev/null; fail=1
 fi
 
 # Nameless Claude session delegating to agy: CLAUDE_CODE_SESSION_ID is still

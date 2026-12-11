@@ -99,6 +99,6 @@ git rev-parse refs/worktree/stash          # sha を返す（最後の 1 件を�
 - `dot/git/config` の `gc.<pattern>.reflogExpire(Unreachable)`
 - `bin/git-reap-gone`、`test/git-reap-gone.test.sh`、`docs/design/claude-tmux-worktree.md`「委譲 worktree の後片付け」
 - `dot/claude/settings.json` の `permissions.deny`（`git stash`）と `permissions.allow`（`git-wt-stash`）
-- `bin/claude-hook-git-guard`、`test/claude-hook-git-guard.test.sh` から stash guard とその
+- `bin/claude-hook-git-guard`、`test/claude-hook-git-guard.test.sh`（現 `claude-hook-main-branch-guard`）から stash guard とその
   テストを外した（hook の登録と branch 作成の確認は残る）
 - `dot/claude/rules/session-scope.md` §6（stash は `git-wt-stash` を使う）

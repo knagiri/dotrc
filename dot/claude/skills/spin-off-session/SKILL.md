@@ -49,6 +49,12 @@ allowed-tools: Bash(agent-spinoff *), Read, Glob, Grep
 範囲外を `delegate-to-worktree` に出さないのは、委譲先が今の session の子になるため。
 元 session が報告の受け手として生き残り、元 session の done が委譲先へ cascade する。
 
+別 repo の作業（他 repo の session から見た dotrc のグローバル harness を含む）は、範囲外として扱い
+HOW の確定度を問わず `agent-spinoff` に出す。子として委譲するのは同じ repo の中だけにする。repo を
+またいで子にすると、完了報告と PR の後追い（merge 待ち・後片付け）が別 repo の session の責務として
+残り、どの session が何を抱えているかを repo 単位で追えなくなる。
+実例: dotrc/docs/incidents/cross-repo-delegate-parented-to-other-repo.md
+
 ## 手順
 
 1. 上の表で出し先を決め、ユーザーに提示して了承を取る。範囲内なら既存 skill かこの
@@ -69,14 +75,16 @@ allowed-tools: Bash(agent-spinoff *), Read, Glob, Grep
      session の prompt に埋め込まない」）
    - 関連ファイル（repo 相対パス）。切り出し先は main working tree で動くので、main working
      tree にある gitignore 済み・未 commit のファイルは相対パスで足りる。今の session が
-     linked worktree にいて、そこにしか無いファイルは、内容をプロンプトへ畳む
+     linked worktree にいて、そこにしか無いファイルは、内容をプロンプトへ畳む。`--global` で別 repo へ
+     出すときは相対パスが切り出し先の repo を指すので、元 repo のファイルは内容を畳む
    - HOW が確定していればその HOW
    - 末尾に「HOW が確定済みなら `delegate-to-worktree` で委譲する。未確定ならユーザーと
      詰める」を明記する
 
    dotrc のグローバル harness（rules / skills / bin）に関する切り出しを、他 repo の session から
    出すときは `agent-spinoff --global` を付ける（issue 起票の `gh-issue-file` に `--global` は要らない）。
-   `--model` には tier 名（`heavy` / `standard` / `light`）または具体モデル名を渡せる。
+   切り出し先は dotrc で動くので、末尾の `delegate-to-worktree` による委譲は同じ repo の中に閉じる。
+   `--model` には tier 名（`ultra` / `heavy` / `standard` / `light`）または具体モデル名を渡せる。
 4. 起動後、出力の `window` 行（作った window と pane）と `attach` 行（tmux 内なら
    `tmux switch-client -t <pane_id>`、外なら `tmux attach -t <pane_id>`。その window まで直接
    飛ぶ）をユーザーに伝える。共有 session には window が複数あるので、session 名だけでは

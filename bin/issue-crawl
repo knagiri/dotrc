@@ -394,7 +394,7 @@ if [ -n "$candidates" ]; then
         # running delegate on a group the next pass sees as free.
         act "delegate: mark group #$g delegated" gh-issue-group mark "$g" delegated || continue
         if act "delegate: group #$g (count $c, branch $branch)" \
-          claude-worktree --global --model opus "$branch" -- "$msg"; then
+          claude-worktree --model opus "$branch" -- "$msg"; then
           in_flight=$((in_flight + 1))
         else
           act "delegate: group #$g did not start; mark clear" gh-issue-group mark "$g" clear

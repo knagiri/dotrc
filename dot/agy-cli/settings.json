@@ -70,6 +70,7 @@
       "command(gh-reply-thread)",
       "command(gh-pr-checks)",
       "command(gh-automerge)",
+      "command(gh-request-approval)",
       "command(gh-issue-file)",
       "command(gh-pr-create)",
       "command(gh-pr-edit-body)",

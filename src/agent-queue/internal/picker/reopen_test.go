@@ -117,7 +117,7 @@ func TestModeBind_Toggles(t *testing.T) {
 			t.Errorf("from %q: reload ran %q, want %q", c.from, got, c.wantReload)
 		}
 	}
-	for _, k := range []string{"tab", "ctrl-t", "ctrl-e", "enter"} {
+	for _, k := range []string{"tab", "ctrl-t", "ctrl-e", "ctrl-s", "enter"} {
 		if !strings.Contains(","+doneListOff+",", ","+k+",") {
 			t.Errorf("done list leaves %s bound", k)
 		}
