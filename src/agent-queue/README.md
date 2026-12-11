@@ -147,6 +147,7 @@ pin は「何かを待っていて session を進められない」印で、明�
 | `tab` | pin の付け外し。外すとコメントも消える |
 | `ctrl-t` | pin のコメントを 1 行編集する。保存すると pin も立つ |
 | `ctrl-e` | メモを 1 行編集する。空にして保存すると消える |
+| `ctrl-s` | 反対側の agent へ構造化サマリを引き継いで新 window を起動する（`agent-session handoff --launch`）。`y`/`Y` 以外を押すと何もしない（元 session は open のまま残る）。実行後は結果・警告・失敗理由を表示し、キー入力を待つ |
 | `ctrl-x` | done にする。`y` 以外を押すと何もしない。失敗したら理由を出し、キー入力を待つ |
 | `ctrl-r` | done 一覧に切り替える（後述の「done の取り消し」） |
 
@@ -212,8 +213,8 @@ done 一覧を切り替える。done 一覧には GC 前（done から 7 日以�
 | `ctrl-x` | reopen する（確認なし。もう一度 done にすれば戻る）。その session は done 一覧から消えて通常の一覧に戻る（表示は done 一覧のまま。通常の一覧へは `ctrl-r`） |
 | `ctrl-r` | 通常の一覧に戻る |
 
-done 一覧では `tab` / `ctrl-t` / `ctrl-e` / Enter は効かない（done の session には pin もメモも
-書けず、resume もしない）。どちらの一覧を表示中かは prompt（`> ` / `done> `）で分かり、header の
+done 一覧では `tab` / `ctrl-t` / `ctrl-e` / `ctrl-s` / Enter は効かない（done の session には pin もメモも
+書けず、handoff も resume もしない）。どちらの一覧を表示中かは prompt（`> ` / `done> `）で分かり、header の
 キー一覧も切り替わる。開いている session が 1 つも無くても done 一覧に戻せるものがあれば popup は開く。
 
 reopen は委譲先に波及しない。cascade で一緒に done になった委譲先は done のまま残るので、

@@ -28,7 +28,7 @@ set -euo pipefail
 #                  agent-worktree.
 #   --model <tier|name>
 #                  pass --model <resolved> to the launched agent. Tier names
-#                  (`heavy` | `standard` | `light`) resolve per target agent via
+#                  (`ultra` | `heavy` | `standard` | `light`) resolve per target agent via
 #                  `agent_resolve_model`; any other non-empty name is passed
 #                  through verbatim. Omitted means the inherited default; an
 #                  empty value is rejected.

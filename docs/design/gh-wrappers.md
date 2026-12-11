@@ -10,7 +10,7 @@
 | `gh-await-reviews` / `gh-list-threads` / `gh-resolve-thread` / `gh-reply-thread` | `dot/claude/skills/pr-review-loop/SKILL.md`「使うラッパー」 |
 | `gh-automerge <PR> [<SHA>]` | `dot/claude/skills/pr-automerge/SKILL.md`「`gh-automerge` の契約」 |
 | `gh-automerge --disable <PR>` | `dot/claude/skills/implement-and-review/SKILL.md` 手順 4 |
-| `gh-request-approval <PR> <SHA>` / `gh-request-approval --enabled` | `bin/gh-request-approval` のヘッダ（下の「`gh-request-approval`」） |
+| `gh-request-approval <PR> <SHA>` / `gh-request-approval --enabled` / `gh-request-approval --preview <SHA>` | `bin/gh-request-approval` のヘッダ（下の「`gh-request-approval`」） |
 | `gh-issue-file` / `gh-issue-mark-delegated` / `gh-issue-group` / `gh-issue-read` | `dot/claude/rules/issue-workflow.md` |
 
 allowlist にどう載せるかは `dot/claude/rules/claude-settings.md`「gh コマンドの allow 方針」。
@@ -156,7 +156,15 @@ repo 側のワークフローであり、このラッパーは依頼前の事前
 dotrc 自身の approve 用ワークフローは `.github/workflows/approve-agent-pr.yml` である。このラッパーと同じ
 保護パスと grant 判定を自分で行い、加えて dotrc 固有の対象（allowlist 済みのラッパー本体、hook の実装、
 deploy の link map 等）に当たる PR を approve しない。ゲートの一覧は判定スクリプト
-`.github/scripts/approve-agent-pr.sh` のヘッダが正典である。
+`.github/scripts/approve-agent-pr.sh` のヘッダが正典である。dotrc 固有の対象の判定は `bin/lib/approve-dotrc.sh`
+にあり、ワークフローと `--preview` が共有する。
+
+`--preview <SHA>` は PR を作る前の助言である。push 済みの `<SHA>` の範囲を上と同じ判定（dotrc では固有の対象も）に
+掛け、人の承認が要るパスを列挙する。PR を 1 本にすると該当ファイルが 1 つ混ざるだけで PR 全体が人の merge 待ちに
+なるので、agent は該当部分だけを別の PR に分け、残りを bot の approve と auto-merge で流す（分け方は
+`dot/claude/skills/implement-and-review/SKILL.md` 手順 4）。dotrc 固有の対象は default branch の tip の commit から
+読み、作業ツリーからは読まない（作業ツリーは未 push の変更や古い状態を含みうるため）。関所ではないので、最終的な
+判定は従来どおりワークフローが行う。
 
 ## fine-grained PAT では check runs を読めない
 

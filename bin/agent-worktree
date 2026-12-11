@@ -83,9 +83,10 @@ set -euo pipefail
 #
 #   --agent <claude|agy>
 #                  agent to launch (overrides AGENT_ROLE_DELEGATE / AGENT_DEFAULT).
-#                  For `agy`, both unattended (default, `--mode auto`) and `--tmux`
-#                  (`--mode accept-edits`) launch in a detached tmux session and
-#                  auto-link via SessionStart hook env vars.
+#                  For `agy`, unattended (default, `--mode auto`) launches in a
+#                  detached tmux session and auto-links via SessionStart hook env
+#                  vars; `--tmux` (`--mode accept-edits`, human-attended) does not
+#                  auto-link so `agent-stop-bg` cannot stop it, matching `claude --tmux`.
 #
 #   --global       anchor the worktree to the repo this script lives in (e.g.
 #                  your dotfiles repo), not cwd. Use for repo-independent work.
@@ -102,7 +103,7 @@ set -euo pipefail
 #                  beats a classifier's in that setting.
 #   --model <tier|name>
 #                  pass --model <resolved> to the launched agent. Tier names
-#                  (`heavy` | `standard` | `light`) resolve per target agent via
+#                  (`ultra` | `heavy` | `standard` | `light`) resolve per target agent via
 #                  `agent_resolve_model`; any other non-empty name is passed
 #                  through verbatim. Omitted means the agent keeps its inherited
 #                  default model; an empty value is rejected rather than silently
@@ -115,8 +116,8 @@ set -euo pipefail
 #                  Both parts must be non-empty, the name must hold no control
 #                  character, and the id must match [A-Za-z0-9-]+. It needs a
 #                  prompt (add-only mode has nothing to inject it into). With
-#                  Claude `--tmux` the name is injected but no link is recorded;
-#                  with `agy`, the session id is passed via pane env so
+#                  `--tmux` (both Claude and `agy`) no delegation link is recorded;
+#                  with unattended `agy`, the session id is passed via pane env so
 #                  SessionStart auto-links.
 #   --seed <path>  copy <path> from cwd's checkout into the same relative path in
 #                  the new worktree (repeatable). For files the delegated session
@@ -392,6 +393,20 @@ if [ -n "$prompt" ] && [ "$target_agent" = claude ] && [ "$use_tmux" = 0 ] && co
   fi
 fi
 
+# For tmux-backed launches (`agy` or `--tmux`), check for a colliding session
+# BEFORE fetching or creating the worktree so a collision never leaves an orphan
+# worktree or branch behind.
+session=""
+if [ -n "$prompt" ] && { [ "$target_agent" = agy ] || [ "$use_tmux" = 1 ]; }; then
+  session="$(agent_sanitize_tmux_session "$(basename "$main_top")_${name}")"
+  agent_populate_strip_env
+  if "${AGENT_STRIP_ENV[@]}" tmux has-session -t "=$session" 2>/dev/null; then
+    echo "$prog: tmux session '$session' already exists; not launching a" >&2
+    echo "  second $target_agent. Attach with: gts $session" >&2
+    exit 1
+  fi
+fi
+
 # Refresh remote-tracking refs before resolving the branch. Two separate things
 # below depend on refs that are only as current as the last fetch:
 #
@@ -656,9 +671,12 @@ else
 fi
 
 # Inject delegator metadata into the prompt. Claude-to-Claude delegations keep
-# the existing bare `報告先 name:` datum (for SendMessage); agy or cross-agent
-# delegations inject the shared `.delegate/report.md` + `agent-queue memo`
-# return channel (docs/design/multi-agent-architecture.md §3).
+# the existing bare `報告先 name:` datum (for SendMessage). For `agy` or
+# cross-agent delegations, metadata (`報告先 name` / `delegator session`) is
+# always injected, while the `.delegate/report.md` + `agent-queue memo` (and
+# `agent-queue send` when `delegator_sid` is known) completion protocol is
+# injected ONLY for unattended launches (`use_tmux=0`): `--tmux` human-attended
+# sessions keep only the delegator datum (docs/design/multi-agent-architecture.md §3).
 if [ "$target_agent" = claude ] && [ "$caller_agent" != agy ]; then
   if [ -n "$delegator" ]; then
     prompt="${prompt}
@@ -672,8 +690,14 @@ elif [ -n "$delegator" ] || [ -n "$delegator_sid" ]; then
 報告先 name: ${delegator}"
   [ -z "$delegator_sid" ] || report_block="${report_block}
 delegator session: ${delegator_sid}"
-  report_block="${report_block}
+  if [ "$use_tmux" = 0 ]; then
+    report_block="${report_block}
 完了時は .delegate/report.md に構造化報告を書き、agent-queue memo で要約と PR URL を記録すること。"
+    if [ -n "$delegator_sid" ]; then
+      report_block="${report_block}
+あわせて agent-queue send --to ${delegator_sid} --kind report --report .delegate/report.md \"<1行要約>\" で委譲元へ通知すること。"
+    fi
+  fi
   prompt="${prompt}
 
 ${report_block}"
@@ -766,25 +790,13 @@ fi
 #   - agy (default): unattended agy with `--mode auto -i <prompt>`
 #   - agy --tmux:    interactive agy with `--mode accept-edits -i <prompt>`
 #
-# Session name = <main repo basename>_<name> (canonical convention, sanitized
-# the same way agent-queue and agent-spinoff do so `.` and `:` cannot break
-# `tmux -t` targets).
-session="$(agent_sanitize_tmux_session "$(basename "$main_top")_${name}")"
-
 # Strip caller session markers on BOTH the outer tmux call (so starting a new
 # tmux server never poisons its global environment) and the pane command.
-# For `agy`, delegation link env vars are injected ONLY into the pane command,
-# never into the outer tmux server.
-agent_populate_strip_env
-
-if "${AGENT_STRIP_ENV[@]}" tmux has-session -t "=$session" 2>/dev/null; then
-  echo "$prog: tmux session '$session' already exists; not launching a" >&2
-  echo "  second $target_agent. Attach with: gts $session" >&2
-  exit 1
-fi
-
+# For unattended `agy` (`use_tmux=0`), delegation link env vars are injected ONLY
+# into the pane command, never into the outer tmux server; `--tmux` (human-attended)
+# deliberately omits them so `agent-stop-bg` cannot stop an interactive session.
 pane_env=("${AGENT_STRIP_ENV[@]}")
-if [ "$target_agent" = agy ] && [ -n "$delegator_sid" ]; then
+if [ "$target_agent" = agy ] && [ "$use_tmux" = 0 ] && [ -n "$delegator_sid" ]; then
   pane_env+=("AGENT_DELEGATOR_SESSION_ID=$delegator_sid")
   owner_repo="$(origin_owner_repo "$wt_path")"
   [ -z "$owner_repo" ] || pane_env+=("AGENT_DELEGATE_REPO=$owner_repo")
@@ -821,7 +833,11 @@ if [ "$target_agent" = agy ]; then
   if [ -n "$delegator" ]; then
     echo "report-to: $delegator"
   elif [ -n "$delegator_sid" ]; then
-    echo "report-to: $delegator_sid (.delegate/report.md)"
+    if [ "$use_tmux" = 0 ]; then
+      echo "report-to: $delegator_sid (.delegate/report.md)"
+    else
+      echo "report-to: $delegator_sid"
+    fi
   fi
   echo "attach   : $attach"
   exit 0

@@ -9,9 +9,9 @@
 
 - **一時ファイル**（diff のコピー・変異前の退避コピー・reply や PR 本文の下書き等）は `/tmp` ではなく `$CLAUDE_JOB_DIR/tmp`
   の下に作る。`/tmp` は並行する job と共有され、後始末の `rm` が通らず残骸になりうるため。
-  `$CLAUDE_JOB_DIR` が未定義（interactive session 等）なら、`$CLAUDE_JOB_DIR/tmp` は空展開で
-  `/tmp` 直下になるので、代わりに `mktemp -d` で専用のディレクトリを作って使う（並行する job と
-  名前が衝突しない）。`tmp/` が無ければ `mkdir -p` する。
+  `$CLAUDE_JOB_DIR` が未定義（interactive session や `agy` 等）なら、`$CLAUDE_JOB_DIR/tmp` は空展開で
+  `/tmp` 直下になるので、代わりに `agent-review-once --new-dir`（`agy` 等）または `mktemp -d`（Claude 等）で
+  専用のディレクトリを作って使う（並行する job と名前が衝突しない）。`tmp/` が無ければ `mkdir -p` する。
 
 ## 手順
 

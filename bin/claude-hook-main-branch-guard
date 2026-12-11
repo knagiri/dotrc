@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# claude-hook-git-guard -- Claude Code PreToolUse hook (matcher "Bash") that
+# claude-hook-main-branch-guard -- Claude Code PreToolUse hook (matcher "Bash") that
 # inspects the git invocations in tool_input.command and asks for one case:
 #
 #   git switch -c|-C|--create|--force-create|--orphan <name>,
@@ -123,7 +123,7 @@ check_part() { # <cwd> <part>
 main() {
   local input cmd cwd t part
   for t in jq git; do
-    command -v "$t" >/dev/null 2>&1 || { echo "claude-hook-git-guard: $t not found; the git guard is not running" >&2; exit 1; }
+    command -v "$t" >/dev/null 2>&1 || { echo "claude-hook-main-branch-guard: $t not found; the main-branch guard is not running" >&2; exit 1; }
   done
   input="$(cat)"
   [ "$(jq -r '.tool_name // empty' <<<"$input" 2>/dev/null)" = Bash ] || return 0

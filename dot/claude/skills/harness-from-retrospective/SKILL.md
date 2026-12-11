@@ -1,7 +1,7 @@
 ---
 name: harness-from-retrospective
 description: 委譲されたタスクなどを完遂した直後に、自分の作業を振り返って「こうすればよかった」を恒久ハーネス（rule / CLAUDE.md / lint / test / hook / allowlist）の候補として拾い、観測として起票するときに使う。実装はしない。「この作業を振り返って提案して」「振り返ってハーネス提案して」等の依頼でも使う（提案は観測の起票として出る）。
-allowed-tools: Read, Glob, Grep, Bash(gh-issue-file *)
+allowed-tools: Read, Glob, Grep, Bash(gh-issue-file *), Bash(agent-review-once --new-dir), Edit(//tmp/**), Edit(~/.claude/jobs/**)
 ---
 
 # harness-from-retrospective
@@ -56,12 +56,10 @@ harness-from-feedback（入口＝ユーザーの指摘）に対し、本 skill �
    - `gh-issue-file --list-groups` で open なグループを見て、根本原因が合うものがあれば
      `--parent <N>` を付ける。迷えば付けない（日次の振り分けが拾う）
    - 本文は harness template の見出し（やること（WHAT）/ 設計（HOW）/ 受け入れ確認 / 由来）に
-     手順 2 の方針を写し、`$CLAUDE_JOB_DIR` 配下のファイルに書く。具体名（組織名・repo 名・
+     手順 2 の方針を写し、`$CLAUDE_JOB_DIR` 配下（未定義の `agy` 等では worktree 内 `.delegate/` または `agent-review-once --new-dir` で作った一時ディレクトリ配下）のファイルに書く。具体名（組織名・repo 名・
      サービス名など）を書かない
    - `gh-issue-file --kind harness --title <title> --body-file <path> [--parent <N>]`
-   - 最終メッセージには起票した URL だけを書く。方針の本文は issue にある。既定の background
-     委譲先として走っているなら、最終メッセージは誰にも読まれないまま委譲元に閉じられるので、
-     委譲元への完了報告（SendMessage）に URL を添えて届ける
+   - 最終メッセージには起票した URL だけを書く。方針の本文は issue にある。既定の無人委譲先として走っているなら、最終メッセージは誰にも読まれないまま委譲元に閉じられるので、委譲元への完了報告（SendMessage または `.delegate/report.md` + `agent-queue send`）に URL を添えて届ける
 
    **改善点が無ければ「対応すべきハーネスなし」と述べて no-op 終了**する。実装や委譲はしない。
 

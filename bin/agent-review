@@ -9,12 +9,15 @@ set -euo pipefail
 # that runs the /pr-review-loop skill against the given PR and, once it
 # converges, the /pr-automerge skill.
 #
-# For `agy`, `env -u TMUX_PANE AGENT_QUEUE_IGNORE=1` isolates the ephemeral
-# print-mode run so its hooks neither pollute the queue DB nor overwrite the
-# launching pane's tracking state.
+# For both `agy` and `claude`, caller session markers and `MISE_ENV` are
+# stripped inside the pane along with `-u TMUX_PANE AGENT_QUEUE_IGNORE=1` so
+# the ephemeral print-mode run neither misidentifies its caller/opposite role,
+# nor inherits a personal PAT from `MISE_ENV=gh`, nor pollutes agent-queue.
 #
-# stdout is tee'd to a per-run log file under
-# ${XDG_STATE_HOME:-$HOME/.local/state}/agent-review/<repo>/.
+# The pane command's (agent and mise exec wrapper) stdout and stderr are tee'd
+# to a per-run log file under
+# ${XDG_STATE_HOME:-$HOME/.local/state}/agent-review/<repo>/ (script-level
+# argument/tmux errors still go to the caller's stderr).
 #
 # Run from inside the tmux session of the worktree holding the PR branch.
 #
@@ -23,6 +26,8 @@ set -euo pipefail
 script_dir="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 # shellcheck source=bin/lib/agent-role.sh
 . "$script_dir/lib/agent-role.sh"
+# shellcheck source=bin/lib/agent-env.sh
+. "$script_dir/lib/agent-env.sh"
 
 prog="$(basename "$0")"
 usage() { echo "usage: $prog [--agent claude|agy] <PR-number>" >&2; exit "${1:-1}"; }
@@ -70,15 +75,22 @@ logfile="${logdir}/pr${pr}_${branch}_$(date +%Y%m%d-%H%M%S).log"
 
 review_prompt="PR ${pr}: /pr-review-loop ${pr} を実行し、収束したら /pr-automerge ${pr} を実行する"
 
-# tee the headless agent's stdout to the log file; the pane still closes when
-# the pipe finishes (no remain-on-exit). Pass prompt and logfile as positional
-# args ($1/$2) so quotes or spaces in paths cannot break the shell command.
-if [ "$target_agent" = agy ]; then
-  tmux new-window -c "$PWD" -n "review-pr${pr}" \
-    bash -c 'env -u TMUX_PANE AGENT_QUEUE_IGNORE=1 agy --mode accept-edits -p "$1" | tee -- "$2"' \
-    bash "$review_prompt" "$logfile"
-else
-  tmux new-window -c "$PWD" -n "review-pr${pr}" \
-    bash -c 'claude -p --permission-mode acceptEdits "$1" | tee -- "$2"' \
-    bash "$review_prompt" "$logfile"
+# Strip caller session markers and MISE_ENV INSIDE the pane (the outer tmux
+# server can carry stale env, and tmux injects a fresh TMUX_PANE into the pane).
+# Keep mise exec inside bash -c and redirect 2>&1 into tee with pipefail; the
+# tmux window has no remain-on-exit, so when the pane closes we append any
+# non-zero exit status to the durable log alongside stderr before exiting rc.
+agent_populate_strip_env
+inner_cmd=("${AGENT_STRIP_ENV[@]}" -u MISE_ENV -u TMUX_PANE AGENT_QUEUE_IGNORE=1)
+if command -v mise >/dev/null 2>&1; then
+  inner_cmd+=(mise exec -C "$PWD" --)
 fi
+if [ "$target_agent" = agy ]; then
+  inner_cmd+=(agy --mode accept-edits -p "$review_prompt")
+else
+  inner_cmd+=(claude -p --permission-mode acceptEdits "$review_prompt")
+fi
+
+"${AGENT_STRIP_ENV[@]}" tmux new-window -c "$PWD" -n "review-pr${pr}" \
+  bash -c 'set -o pipefail; log="$1"; shift; rc=0; "$@" 2>&1 | tee -- "$log" || rc=$?; if [ "$rc" -ne 0 ]; then printf "[agent-review] exited with status %s\n" "$rc" >>"$log" 2>/dev/null || true; fi; exit "$rc"' \
+  bash "$logfile" "${inner_cmd[@]}"
