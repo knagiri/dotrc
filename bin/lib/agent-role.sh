@@ -48,6 +48,9 @@
 #
 # Any unrecognized role name, agent value, empty model, or config read error
 # prints a diagnostic to stderr and returns 2.
+#
+# `agent_role_config_template` prints commented-out `# KEY=default` lines for
+# all keys above using the same builtin default definitions.
 
 # shellcheck source=bin/lib/dotrc-config.sh
 . "$(dirname "${BASH_SOURCE[0]}")/dotrc-config.sh"
@@ -82,23 +85,44 @@ agent_opposite() {
   esac
 }
 
+# Single source of truth for builtin defaults shared by runtime resolution and
+# agent_role_config_template.
+_AGENT_DEFAULT_BUILTIN='claude'
+
+_AGENT_ROLE_DEFAULTS=(
+  'DELEGATE:inherit'
+  'REVIEW:opposite'
+  'SECOND_OPINION:opposite'
+  'CRAWL:agy'
+  'SPINOFF:inherit'
+)
+
+_AGENT_MODEL_DEFAULTS=(
+  'claude:ultra:fable'
+  'claude:heavy:opus'
+  'claude:standard:sonnet'
+  'claude:light:haiku'
+  'agy:ultra:gemini-4-carbon-high'
+  'agy:heavy:gemini-4-neon-high'
+  'agy:standard:gemini-4-neon-medium'
+  'agy:light:gemini-4-hydrogen-medium'
+)
+
 agent_role_default() {
-  case "${1-}" in
-    DELEGATE)       printf '%s\n' inherit ;;
-    REVIEW)         printf '%s\n' opposite ;;
-    SECOND_OPINION) printf '%s\n' opposite ;;
-    CRAWL)          printf '%s\n' agy ;;
-    SPINOFF)        printf '%s\n' inherit ;;
-    *)
-      echo "agent_resolve_role: unknown role: ${1-}" >&2
-      return 2
-      ;;
-  esac
+  local role="${1-}" entry
+  for entry in "${_AGENT_ROLE_DEFAULTS[@]}"; do
+    if [ "${entry%%:*}" = "$role" ]; then
+      printf '%s\n' "${entry#*:}"
+      return 0
+    fi
+  done
+  echo "agent_resolve_role: unknown role: ${role}" >&2
+  return 2
 }
 
 agent_default_agent() {
   local def
-  def="$(dotrc_config AGENT_DEFAULT claude)" || return 2
+  def="$(dotrc_config AGENT_DEFAULT "$_AGENT_DEFAULT_BUILTIN")" || return 2
   if ! agent_is_valid "$def"; then
     echo "agent_resolve_role: invalid AGENT_DEFAULT (want claude or agy): $def" >&2
     return 2
@@ -148,7 +172,7 @@ agent_resolve_role() {
 }
 
 agent_resolve_model() {
-  local agent="${1-}" spec="${2-}" key def
+  local agent="${1-}" spec="${2-}" entry e_agent e_tier e_def
   if ! agent_is_valid "$agent"; then
     echo "agent_resolve_model: invalid agent (want claude or agy): $agent" >&2
     return 2
@@ -157,19 +181,31 @@ agent_resolve_model() {
     echo "agent_resolve_model: model tier or name must be non-empty" >&2
     return 2
   fi
-  case "${agent}:${spec}" in
-    claude:ultra)    key="AGENT_MODEL_CLAUDE_ULTRA";    def="fable" ;;
-    claude:heavy)    key="AGENT_MODEL_CLAUDE_HEAVY";    def="opus" ;;
-    claude:standard) key="AGENT_MODEL_CLAUDE_STANDARD"; def="sonnet" ;;
-    claude:light)    key="AGENT_MODEL_CLAUDE_LIGHT";    def="haiku" ;;
-    agy:ultra)       key="AGENT_MODEL_AGY_ULTRA";       def="gemini-4-carbon-high" ;;
-    agy:heavy)       key="AGENT_MODEL_AGY_HEAVY";       def="gemini-4-neon-high" ;;
-    agy:standard)    key="AGENT_MODEL_AGY_STANDARD";    def="gemini-4-neon-medium" ;;
-    agy:light)       key="AGENT_MODEL_AGY_LIGHT";       def="gemini-4-hydrogen-medium" ;;
-    *)
-      printf '%s\n' "$spec"
-      return 0
-      ;;
-  esac
-  dotrc_config "$key" "$def"
+  for entry in "${_AGENT_MODEL_DEFAULTS[@]}"; do
+    IFS=':' read -r e_agent e_tier e_def <<<"$entry"
+    if [ "$e_agent" = "$agent" ] && [ "$e_tier" = "$spec" ]; then
+      dotrc_config "AGENT_MODEL_${agent^^}_${spec^^}" "$e_def"
+      return
+    fi
+  done
+  printf '%s\n' "$spec"
+}
+
+agent_role_config_template() {
+  local entry role def agent tier
+  printf '# Fallback agent when caller is unknown (claude | agy)\n'
+  printf '# AGENT_DEFAULT=%s\n' "$_AGENT_DEFAULT_BUILTIN"
+  printf '\n'
+  printf '# Role routing (claude | agy | inherit | opposite)\n'
+  for entry in "${_AGENT_ROLE_DEFAULTS[@]}"; do
+    role="${entry%%:*}"
+    def="${entry#*:}"
+    printf '# AGENT_ROLE_%s=%s\n' "$role" "$def"
+  done
+  printf '\n'
+  printf '# Model tier mapping (ultra > heavy > standard > light)\n'
+  for entry in "${_AGENT_MODEL_DEFAULTS[@]}"; do
+    IFS=':' read -r agent tier def <<<"$entry"
+    printf '# AGENT_MODEL_%s_%s=%s\n' "${agent^^}" "${tier^^}" "$def"
+  done
 }

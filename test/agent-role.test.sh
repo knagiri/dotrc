@@ -203,7 +203,7 @@ else
 fi
 
 mut_model="$tmp/agent-role-mut-model.sh"
-sed 's|def="opus"|def="sonnet"|' "$lib" >"$mut_model"
+sed "s|'claude:heavy:opus'|'claude:heavy:sonnet'|" "$lib" >"$mut_model"
 if cmp -s "$lib" "$mut_model"; then
   echo "FAIL: model mutant did not differ from lib"; fail=1
 else
