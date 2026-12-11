@@ -13,6 +13,8 @@ here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=test/lib/sandbox.sh
 . "$here/lib/sandbox.sh"
 sandbox_assert
+# shellcheck source=test/lib/mutate.sh
+. "$here/lib/mutate.sh"
 libdir="$here/../bin/lib"
 fail=0
 EXPECTED=""  # the expected file count handed to gg_scan; empty: the fixture diff's file blocks
@@ -576,15 +578,15 @@ done
 
 # ---- discrimination (evidence-over-guesswork §4) ----------------------------
 # Each condition of the lib is broken one at a time and the fixture covering it
-# must fail. `cmp` catches a sed that matched nothing. The whole lib dir is copied.
+# must fail. mutate_file (test/lib/mutate.sh) refuses a sed that failed, matched
+# nothing or emptied the file. The whole lib dir is copied.
 mutant() {  # mutant <name> <check fn> <sed expression>...
   local name="$1" check="$2" d="$work/mutant-$1" target=grant-gate.sh; shift 2
   local args=() e
   for e in "$@"; do args+=(-e "$e"); done
   rm -rf "$d"; mkdir -p "$d"; cp -a "$libdir/." "$d/"
-  sed "${args[@]}" "$libdir/$target" >"$d/$target"
-  if cmp -s "$libdir/$target" "$d/$target"; then
-    echo "FAIL: mutant '$name' is identical; the check is a no-op"; fail=1
+  if ! mutate_file "$libdir/$target" "$d/$target" "${args[@]}"; then
+    echo "FAIL: mutant '$name': $mutate_err"; fail=1
   elif ! bash -n "$d/$target" 2>/dev/null; then
     echo "FAIL: mutant '$name' does not parse; it would be caught for the wrong reason"; fail=1
   elif ! "$check" "$d"; then echo "ok: mutant '$name' is caught by $check"

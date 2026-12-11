@@ -11,6 +11,8 @@ here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=test/lib/sandbox.sh
 . "$here/lib/sandbox.sh"
 sandbox_assert
+# shellcheck source=test/lib/mutate.sh
+. "$here/lib/mutate.sh"
 bindir="$here/../bin"
 fail=0
 RUN_ENV=()
@@ -251,17 +253,16 @@ for c in unrelated fallback_pin view_fail view_null view_extra bad_branch \
 done
 
 # ---- discrimination (evidence-over-guesswork §4) ----------------------------
-# Each check is broken one at a time and the case covering it must fail. `cmp`
-# catches a sed that matched nothing. The whole bin/ is copied so the mutant
-# sources the real libs.
+# Each check is broken one at a time and the case covering it must fail.
+# mutate_file (test/lib/mutate.sh) refuses a sed that failed, matched nothing or
+# emptied the file. The whole bin/ is copied so the mutant sources the real libs.
 mutant() {  # mutant <name> <check fn> <sed expression>...
   local name="$1" check="$2" d="$work/mutant-$1" target=gh-automerge; shift 2
   local args=() e
   for e in "$@"; do args+=(-e "$e"); done
   rm -rf "$d"; mkdir -p "$d"; cp -a "$bindir/." "$d/"
-  sed "${args[@]}" "$bindir/$target" >"$d/$target"
-  if cmp -s "$bindir/$target" "$d/$target"; then
-    echo "FAIL: mutant '$name' is identical; the check is a no-op"; fail=1
+  if ! mutate_file "$bindir/$target" "$d/$target" "${args[@]}"; then
+    echo "FAIL: mutant '$name': $mutate_err"; fail=1
   elif ! bash -n "$d/$target" 2>/dev/null; then
     echo "FAIL: mutant '$name' does not parse; it would be caught for the wrong reason"; fail=1
   elif ! "$check" "$d"; then echo "ok: mutant '$name' is caught by $check"

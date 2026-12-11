@@ -10,6 +10,8 @@ here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=test/lib/sandbox.sh
 . "$here/lib/sandbox.sh"
 sandbox_assert
+# shellcheck source=test/lib/mutate.sh
+. "$here/lib/mutate.sh"
 lib="$here/../bin/lib/gh-mise.sh"
 fail=0
 
@@ -91,13 +93,12 @@ refuses "a --separate-git-dir checkout fails" "$lib" "$tmp/sepwork"
 # Discrimination (evidence-over-guesswork §4). The lib's guards are new, so
 # each is mutated on its own. mutant() must run in the caller's shell (not a
 # command substitution) so a no-op mutant sets the caller's fail; it writes to
-# $tmp/mutant-<name>.sh, and a sed that matched nothing is detected and FAILs.
+# $tmp/mutant-<name>.sh, and a sed that failed, matched nothing or emptied the
+# file is detected and FAILs (mutate_file, test/lib/mutate.sh).
 mutant() {  # mutant <name> <sed expression>
   local m="$tmp/mutant-$1.sh"
-  sed "$2" "$lib" >"$m"
-  if cmp -s "$lib" "$m"; then
-    echo "FAIL: mutant '$1' is identical to gh-mise.sh; the check is a no-op" >&2; fail=1
-  fi
+  mutate_file "$lib" "$m" "$2" \
+    || { echo "FAIL: mutant '$1' of gh-mise.sh: $mutate_err" >&2; fail=1; }
 }
 # Anchoring at the worktree's own toplevel instead of the common dir's parent.
 mutant toplevel '/^gh_mise_main_root()/,/^}/s#^  common=.*#  common="$(git -C "$d" rev-parse --show-toplevel 2>/dev/null)/.git" || return 1#'

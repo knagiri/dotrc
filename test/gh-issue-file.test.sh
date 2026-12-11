@@ -12,6 +12,8 @@ here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=test/lib/sandbox.sh
 . "$here/lib/sandbox.sh"
 sandbox_assert
+# shellcheck source=test/lib/mutate.sh
+. "$here/lib/mutate.sh"
 # The wrapper resolves its repo from cwd (git rev-parse --show-toplevel), so
 # pin cwd to this checkout instead of wherever the test was launched from.
 cd "$here/.." || exit 1
@@ -640,11 +642,10 @@ done
 privmut() {  # privmut <name> <file under bin/> <sed expr>; sets $privmut_dir
   privmut_dir="$tmp/privmut-$1"; rm -rf "$privmut_dir"; mkdir -p "$privmut_dir"
   cp -a "$bindir/." "$privmut_dir/"
-  sed "$3" "$bindir/$2" >"$privmut_dir/$2"
+  # mutate_file (test/lib/mutate.sh): a failed, empty or no-op mutant FAILs
+  mutate_file "$bindir/$2" "$privmut_dir/$2" "$3" \
+    || { echo "FAIL: the $1 mutant: $mutate_err"; fail=1; }
   chmod +x "$privmut_dir/$2"
-  if cmp -s "$bindir/$2" "$privmut_dir/$2"; then
-    echo "FAIL: the $1 mutant is identical; the check below is a no-op"; fail=1
-  fi
 }
 privmut nocall gh-issue-file '/private-check@dotrc$/d'
 ( cd "$isorepo" && env GH_PRIVATE=false GH_ARGS_FILE="$tmp/args" PATH="$stubdir:$PATH" \
