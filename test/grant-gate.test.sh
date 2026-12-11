@@ -383,17 +383,21 @@ EOF
 
 # ---- runner -----------------------------------------------------------------
 # run <libdir> <fixture>: gg_scan over the fixture's diff with the lib in <libdir>,
-# under the callers' set -euo pipefail. Sets rc (the subshell's status: non-0 means
+# under the callers' set -euo pipefail. Sets rc (the child bash's status: non-0 means
 # errexit tripped inside gg_scan) and out (gg_reasons, one per line). Each
 # gg_fetch_file call is appended to $work/fetches as "<path> <sha>".
+# gg_scan runs as a bare statement in a child bash: a subshell would inherit
+# "errexit ignored" from the `if` / `||` / `!` context the checks run in, and its
+# set -e would do nothing (same reason as gg_reasons_of).
 run() {
   local f="$fix/$2" exp
   exp="${EXPECTED:-$(grep -c '^diff --git ' "$f/diff")}"
   : >"$work/fetches"
-  out="$(exec 2>"$work/stderr"
-    set -euo pipefail
+  rc=0
+  out="$(bash -c 'set -euo pipefail
+    lib="$1" f="$2" work="$3" base="$4" head="$5" exp="$6"
     # shellcheck source=bin/lib/grant-gate.sh
-    . "$1/grant-gate.sh"
+    . "$lib/grant-gate.sh"
     gg_fetch_file() {
       echo "$1 $2" >>"$work/fetches"
       [ -f "$f/files/$2/$1" ] || { echo "gh: Not Found (HTTP 404)" >&2; return 1; }
@@ -401,11 +405,10 @@ run() {
     }
     # shellcheck disable=SC2034  # read by gg_scan
     gg_subject="#42"
-    gg_scan "$f/diff" "${GG_BASE_OID:-$BASE}" "$HEAD" "$exp" "$work/scratch"
+    gg_scan "$f/diff" "$base" "$head" "$exp" "$work/scratch"
     # shellcheck disable=SC2154  # gg_reasons is set by gg_scan
-    printf '%s\n' ${gg_reasons[@]+"${gg_reasons[@]}"}
-  )"
-  rc=$?
+    printf "%s\n" ${gg_reasons[@]+"${gg_reasons[@]}"}' \
+    _ "$1" "$f" "$work" "${GG_BASE_OID:-$BASE}" "$HEAD" "$exp" 2>"$work/stderr")" || rc=$?
 }
 
 # stopped <libdir> <fixture> <text expected in a reason>
@@ -562,6 +565,8 @@ mutant nofmextract check_allowed_tools 's/^    NR == 1 { l = \$0;/    NR == 1 { 
 # keeps its second line, which then runs after `true ||`)
 # a command failing inside gg_scan must reach the caller's set -e (check_gg_args runs gg_scan bare)
 mutant gg_scan_fails check_gg_args 's/^  gg_reasons=()$/  false; gg_reasons=()/'
+# the same for a failure deep in the scan, seen through the fixture runner
+mutant gg_scan_fails_fixture check_unrelated 's/^  \[ -n "\$gg_f_hdr" \] || return 0$/  false; [ -n "$gg_f_hdr" ] || return 0/'
 mutant noargcount check_gg_args 's/^  if \[ \$# -ne 5 \]; then/  if false; then/'
 mutant nobasehex check_gg_args 's/\[\[ "\$gg_base" =~ \^\[0-9a-f\]{40}\$ \&\& /[[ /'
 mutant noheadhex check_gg_args 's/ \&\& "\$gg_head" =~ \^\[0-9a-f\]{40}\$ \]\]/ ]]/'
