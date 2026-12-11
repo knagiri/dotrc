@@ -47,7 +47,7 @@ AGENT_ROLE_SECOND_OPINION=opposite
 AGENT_ROLE_CRAWL=agy
 ```
 
-この配置では、対話窓口を Claude Code 側に残しつつ、消費量の大きい委譲実装（`AGENT_ROLE_DELEGATE=agy`）を `agy` 側へ逃がせる。`agy` 委譲セッション内で `pr-review-loop` を回す場合は、汎用レビュー役・修正役も呼び出し元（orchestrator）と同一の `agy` 側で動き、1 巡目の特化専門レビュー 4 観点（該当変更時）が `AGENT_ROLE_REVIEW=opposite` で指摘の細かい `claude` 側へ送られる（独立起動の `agent-review` も同様に呼び出し元の逆、agent 外シェルからは `AGENT_DEFAULT` の `claude` で起動する）。行き詰まり時の診断（`second-opinion`）は `AGENT_ROLE_SECOND_OPINION=opposite` により `claude` 対話からは `agy` へ、`agy` 委譲セッションからは `claude` へ双方向に送る。`AGENT_ROLE_CRAWL=agy` は Phase 4（§4）で `issue-crawl` が参照予定の定義済みキーであり、現行の `issue-crawl` 自体は未切替で `claude` を直接呼び出す。
+この配置では、対話窓口を Claude Code 側に残しつつ、消費量の大きい委譲実装（`AGENT_ROLE_DELEGATE=agy`）を `agy` 側へ逃がせる。`agy` 委譲セッション内で `pr-review-loop` を回す場合は、汎用レビュー役・修正役も呼び出し元（orchestrator）と同一の `agy` 側で動き、1 巡目の特化専門レビュー 4 観点（該当変更時）が `AGENT_ROLE_REVIEW=opposite` で指摘の細かい `claude` 側へ送られる（独立起動の `agent-review` も同様に呼び出し元の逆、agent 外シェルからは `AGENT_DEFAULT` の `claude` で起動する）。行き詰まり時の診断（`second-opinion`）は `AGENT_ROLE_SECOND_OPINION=opposite` により `claude` 対話からは `agy` へ、`agy` 委譲セッションからは `claude` へ双方向に送る。日次の `issue-crawl` は振り分けの判断を `AGENT_ROLE_CRAWL=agy` で `agy` 側へ送る（§4）。
 
 解決順はどのコマンドでも揃える。
 
@@ -261,7 +261,7 @@ agent-session handoff [--to claude|agy] [--mark-done] [--launch] [<session-id>]
 
 `claude-digest` は廃止対象のため含めず、日次自動化は `issue-crawl` と `agent-queue-watch` に絞る。
 
-- `issue-crawl`（[agent-issue-workflow.md](agent-issue-workflow.md)）: クラスタリング実行を `AGENT_ROLE_CRAWL`、グループ委譲を `agent-worktree`（`AGENT_ROLE_DELEGATE` に従う）へ切り替える。`agy` 委譲時の無人起動ゲートは `claude-queue daemon-running` ではなく既存 tmux server の生存確認とし、systemd service の環境変数を新規 server へ持ち込まない既存の不変条件を維持する。
+- `issue-crawl`（[agent-issue-workflow.md](agent-issue-workflow.md)）: クラスタリングの判断を `AGENT_ROLE_CRAWL` で解決した agent に、グループ委譲を `agent-worktree --agent <AGENT_ROLE_DELEGATE の解決結果> --model heavy` に任せる。クラスタリングの agent は tool なしで判断（操作の計画）だけを返し、`issue-crawl` が計画を検証して `gh-issue-group` で書く。agent 種別ごとに許可設定の効き方が違っても、書き込み経路を agent に渡さない形で境界をスクリプト側に持たせるためである。無人起動ゲートは解決結果で切り替え、`claude` は `agent-queue daemon-running`、`agy` は既存 tmux server の生存確認とし、systemd service の環境変数を新規 daemon / server へ持ち込まない不変条件を維持する。
 - systemd user units: `dot/systemd-user/agent-queue-watch.{service,timer}` へ移行し、`issue-crawl.service` は内部呼び出しを `agent-*` へ更新する。
 
 ## 段階的な移行順（依存関係）

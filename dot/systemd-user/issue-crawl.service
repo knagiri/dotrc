@@ -12,15 +12,18 @@
 # PATH is set explicitly because a systemd user unit inherits none of the
 # shell's: ~/.bashrc returns early for non-interactive shells, so the
 # dotrc bin directory it appends is never on the PATH here. The pass needs
-# `claude`, `gh`, `git`, `jq`, `mise` (the token path of bin/lib/gh-mise.sh),
-# `claude-queue` and the dotrc wrappers on it.
+# `gh`, `git`, `jq`, `mise` (the token path of bin/lib/gh-mise.sh), the
+# clustering agent (`agy` or `claude`, per AGENT_ROLE_CRAWL), `agent-queue` and
+# `tmux` (the delegation gates) and the dotrc wrappers on it.
 #
 # KillMode is left at its default (control-group), which kills whatever the
-# service started when it exits. The crawler never starts a claude daemon
-# itself: it delegates only when `claude-queue daemon-running` says one is
-# already up, and its `claude -p` call was measured not to start one (in an
-# empty config dir `claude -p` added no `claude daemon run` process, while
-# `claude --bg` in the same dir did).
+# service started when it exits. The crawler never starts the place a delegate
+# runs in: it delegates to claude only when `agent-queue daemon-running` says a
+# daemon is already up, and to agy only when a tmux server already answers
+# (agent-worktree runs agy in a detached tmux session, which would otherwise
+# start a server carrying this service's env). Its clustering `claude -p` call
+# was measured not to start a daemon (in an empty config dir `claude -p` added
+# no `claude daemon run` process, while `claude --bg` in the same dir did).
 #
 # Requires `loginctl enable-linger <user>` to run while logged out.
 
@@ -31,6 +34,7 @@ Description=issue-crawl: expire, cluster and delegate agent observation issues
 Type=oneshot
 Environment=PATH=%h/ghq/github.com/knagiri/dotrc/bin:%h/.local/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=/usr/bin/nice -n 10 %h/ghq/github.com/knagiri/dotrc/bin/issue-crawl
-# The clustering step is an LLM call that can run for minutes. The limit exists
-# to cut off a stuck `claude -p` so one pass cannot pile up behind the next tick.
+# The clustering step is an LLM call that can run for minutes; issue-crawl cuts
+# it off itself (ISSUE_CRAWL_CLUSTER_TIMEOUT, 20 min by default). This limit is
+# the outer bound, so one pass cannot pile up behind the next tick.
 TimeoutStartSec=30min
