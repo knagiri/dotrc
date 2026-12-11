@@ -72,20 +72,18 @@ PATH="$stubdir:$PATH" "$bindir/gh-automerge" 42 --admin >/dev/null 2>&1; [ $? -n
 # CI workflows hits almost immediately -- so that one refusal, and only it, must
 # fall through to a direct merge.
 #
-# The grant gate (test/gh-automerge.test.sh) reads the PR before merging, so the
-# stub answers `pr view` with a base branch and a head commit id, the base tip (`api .../git/ref/heads/...`) and the compare diff (`api .../compare/...`)
-# with a diff that has no grant change, and the base branch's rules (`api .../rules/branches/...`)
-# with one strict pull_request rule; only `pr merge` calls are logged.
+# gh-automerge reads the PR and its base branch's rules before merging
+# (test/gh-automerge.test.sh), so the stub answers `pr view` with a base branch
+# and a head commit id and the rules (`api .../rules/branches/...`) with one
+# strict pull_request rule; only `pr merge` calls are logged.
 amdir="$stubdir/am"; mkdir -p "$amdir"
 cat >"$amdir/gh" <<'STUB'
 #!/usr/bin/env bash
 case "$1 $2" in
   "pr view")
-    echo "main $(printf 'c%.0s' {1..40}) 1" | tr c a
+    echo "main $(printf 'c%.0s' {1..40})" | tr c a
     exit 0 ;;
-  "api repos/{owner}/{repo}/git/ref/heads/"*) printf '0%.0s' {1..40}; echo; exit 0 ;;
   "api repos/{owner}/{repo}/rules/branches/"*) echo '[{"type":"pull_request","parameters":{"required_approving_review_count":1,"dismiss_stale_reviews_on_push":true}}]'; exit 0 ;;
-  "api repos/{owner}/{repo}/compare/"*) printf '%s\n' 'diff --git a/README.md b/README.md' '--- a/README.md' '+++ b/README.md' '@@ -1 +1 @@' '-a' '+b'; exit 0 ;;
 esac
 printf '[%s]\n' "$@" >>"$GH_ARGS_FILE"
 case "$*" in
