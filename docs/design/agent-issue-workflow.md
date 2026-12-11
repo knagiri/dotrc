@@ -72,11 +72,11 @@ issue に autolink され、誤った誘導になるため。issue の template 
    PR を出した後に（`--resolved-by` で close 済みとして）、観測を `bin/gh-issue-file` で起票する。
    起票時に `--list-groups` を見て合うグループがあれば `--parent` を付ける
 2. **定期処理**: `bin/issue-crawl` を `issue-crawl.timer`（`systemd-user`、毎日 05:00）で 1 日 1 回
-   起動する。期限切れ・未分類の観測の振り分け・PR の後始末・委譲判定を順に行う。振り分けだけ
-   `claude -p` に任せ、件数・期限・委譲の判定は決定論的に行う。issue の読み書きは issue repo、
+   起動する。期限切れ・未分類の観測の振り分け・PR の後始末・委譲判定を順に行う。振り分けの判断だけ
+   agent（`AGENT_ROLE_CRAWL`、既定 `agy`）に任せ、件数・期限・委譲の判定は決定論的に行う。issue の読み書きは issue repo、
    PR・branch・worktree は dotrc（cwd は dotrc の root）で行う
-3. **委譲**: 閾値を超えたグループごとに `claude-worktree --global` で委譲先（委譲ごとに新しい
-   branch `group-<N>-<stamp>`）を起こす。委譲先は `design-from-observations` skill で観測を全部読んで構造的な改善策を設計し、
+3. **委譲**: 閾値を超えたグループごとに `agent-worktree --global --agent <AGENT_ROLE_DELEGATE の解決結果> --model heavy`
+   で委譲先（委譲ごとに新しい branch `group-<N>-<stamp>`）を起こす。委譲先は `design-from-observations` skill で観測を全部読んで構造的な改善策を設計し、
    `implement-and-review` で実装して PR（label `auto/structural`）を出す。PR 本文の冒頭に、束ねた
    観測の要旨・共通する根本原因・この策にした理由を、issue 番号も観測本文も写さずに書く。
    `pr-review-loop` で review し、merge してよければ `pr-automerge` で merge する（grant 変更を含む PR は
@@ -140,15 +140,28 @@ crawler が見ないので、人が close する。close の成立条件の限�
   固定）を通す。token は読み書きとも `MISE_ENV=gh` 経由（`bin/lib/gh-mise.sh`）で、hosts.yml の token は
   issue repo に届かなくてよい。fine-grained PAT は resource owner を 1 つ（ユーザーか 1 つの org）しか
   持てないので、hosts.yml の token を org 用にしていると個人所有の issue repo を読めないため
-  （`docs/incidents/issue-read-token-cannot-reach-issue-repo.md`）。振り分けの session も、PATH 上の `gh-issue-read` が
-  同じ dotrc checkout の mise 設定（`MISE_ENV=gh`）で読む。振り分けの session が使える書き込みは `create` / `attach` / `detach` / `set-body` / `close` だけ
-  で、`close-task`・`reopen`・`mark` は crawler の手順であり session には許さない
-- **crawler は claude の daemon を起動しない。** timer から起こすと systemd service の env が以後の
-  委譲先に配られる（`claude-tmux-worktree.md`「委譲先の env と token」）。委譲は `claude-queue daemon-running` が稼働中を返す
-  ときだけ行い、居なければ次回へ回す。振り分けの `claude -p` は daemon を起動しない（空の
-  config dir で `claude -p` を走らせても `claude daemon run` は増えず、同じ dir の `claude --bg` は
-  起動した）
-- **負荷**: nice は timer の service（`ExecStart`）側だけで掛ける。`claude -p` にも掛けると二重になり niceness が上限へ丸められる（`shared-machine-load.md`）
+  （`docs/incidents/issue-read-token-cannot-reach-issue-repo.md`）
+- **振り分けの agent は判断だけを返し、書き込みは crawler が行う。** 境界は agent の許可設定ではなく
+  crawler 側に置く。`claude -p` の `--allowedTools` はグローバル設定の allow（`Bash(gh-issue-group *)` を含む）を
+  狭められず、`agy -p` は allow 外のコマンドも確認なしに実行し、deny が allow に勝つので「全部 deny して
+  一部だけ allow」も書けない。`--sandbox` 下の `agy` では gh が認証できない。したがって agent には
+  書き込み経路を一切渡さない。crawler が観測とグループを読み、乱数マーカーで囲んだ信頼できない
+  入力としてプロンプトに入れ、agent は tool なし（`claude` は `--tools ""`、`agy` は
+  `read_file`・`write_file`・`mcp`・`command` をすべて deny）、空の作業 dir、gh の token と repo の env なしで
+  操作の計画（`attach` / `create` / `merge` / `set_body`）を JSON で返す。crawler はその計画を
+  書き込み前に全件検証し（`bin/lib/issue-crawl-plan.jq`）、1 件でも違反があれば何も書かない。
+  `merge` は sub-issue の付け替えと元グループの close を 1 つにまとめた操作で、付け替えが 1 件でも
+  失敗したら元グループを閉じない（閉じるときは not planned。completed で閉じると次の pass が配下の
+  観測を「完了したグループの残り」として閉じる）。単独の `detach`・`close` と、`close-task`・`reopen`・`mark` は
+  計画に出せない。`agy` の `search_web` は deny で止められないので、プロンプトで禁じるだけである
+- **crawler は委譲先の居場所を自分で起こさない。** claude の daemon や tmux server を timer から起こすと、
+  systemd service の env が以後の委譲先に配られる（`claude-tmux-worktree.md`「委譲先の env と token」）。
+  委譲は `AGENT_ROLE_DELEGATE` の解決結果ごとに、既に居るときだけ行い、居なければ次回へ回す。
+  `claude` は `agent-queue daemon-running` が稼働中を返すとき、`agy`（`agent-worktree` が detached tmux
+  session で起こす）は `tmux list-sessions` が既存の server に届いたときである。振り分けの `claude -p` は
+  daemon を起動しない（空の config dir で `claude -p` を走らせても `claude daemon run` は増えず、同じ dir の
+  `claude --bg` は起動した）
+- **負荷**: nice は timer の service（`ExecStart`）側だけで掛ける。振り分けの agent にも掛けると二重になり niceness が上限へ丸められる（`shared-machine-load.md`）
 - **勤務先由来の具体名が public に出る経路は、委譲先の PR だけ。** 観測を読んだ委譲先が内容を
   PR 本文・title・commit message・差分・branch 名へ写すと、public に載る。`task-<N>-<slug>` の
   slug は issue の title から作られやすい。issue repo の名前と issue の URL も public に出さない。
@@ -197,7 +210,7 @@ form を正典にすると本文骨格をラッパーへ再実装することに
 
 ## 既知の限界
 
-- 振り分けの質は `claude -p` の判断に依存する。誤った束ね方は次回以降の振り分けで直るが、
+- 振り分けの質は agent の判断に依存する。誤った束ね方は次回以降の振り分けで直るが、
   閾値に届いた時点の束ね方で委譲される
 - 最新の branch は、local・origin の ref と PR の head 名から引く。PR を出す前に branch が消えると
   1 つ前の branch を最新と見なす
@@ -206,16 +219,15 @@ form を正典にすると本文骨格をラッパーへ再実装することに
   人が `gh-issue-group mark <N> clear` で外す
 - dotrc 以外の repo を対象にした task は crawler が close しない。人が close する
 - crawler の `gh issue list` と `gh pr list`（automatic PR 一覧・merged PR 一覧 `--state merged`）は
-  `--limit 1000`、振り分けの `claude -p` と `--list-groups` は `--limit 200` までしか読まない。
-  超えた分は読まれない
+  `--limit 1000`、`--list-groups` は `--limit 200` までしか読まない。超えた分は読まれない
+- 振り分けの agent に本文ごと渡すのは親の無い観測だけで、グループに入った観測は本文を渡さず、
+  グループの本文と sub-issue の title で中身を伝える（直近の観測の本文をすべて渡すと入力に収まらない）。
+  `agy` は stdin の入力が約 190KB を超えると末尾を黙って切り詰める。プロンプトの最終行に置いた乱数の
+  token を計画に写させ、写せていない計画は捨てるので、切り詰められた日は振り分けが止まる
 - task の close は、`task-<N>-` で始まる branch の merged PR が過去に 1 本でもあれば成立する。
   PR を複数に分けた task は最初の merge で閉じるので、最後の PR より前の PR は branch 名を
   `task-<N>-` で始めない。reopen して `status/delegated` に戻した task は、過去の merged PR が
   残っているので次の pass で即 close される。再着手では `status/delegated` に戻さず、人が close する
-- 素の `gh issue view` / `gh issue list` は他 repo の閲覧用に allow が残っており、`--allowedTools` は
-  事前承認を足すだけで制限しない。手順から外れて素の gh で読むと、`-R` を付け忘れた場合に cwd の
-  public な dotrc の同番号 issue を読みうる（読むだけで書けない）。振り分けの `claude -p` は
-  `GH_REPO` を issue repo に向けて、この読み取りが public repo に落ちないようにしている
 - 委譲先が観測の内容を PR へ写す経路は、規約・レビュー役の観点で守るだけで、機械的な
   歯止めが無い
 
@@ -277,5 +289,5 @@ systemctl --user daemon-reload
 systemctl --user enable --now issue-crawl.timer
 ```
 
-`src/claude-queue` の `daemon-running` を使うので、merge 後に main checkout で
-`make -C src/claude-queue install` を実行する。
+`claude` への委譲は `src/agent-queue` の `daemon-running` を使うので、merge 後に main checkout で
+`make -C src/agent-queue install` を実行する。
