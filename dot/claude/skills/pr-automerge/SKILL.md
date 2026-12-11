@@ -22,7 +22,7 @@ approve を依頼するかにだけ使い、`approve_gate` キーがちょうど
 
 - **この skill の終端状態は「auto-merge を有効化したこと（clean な PR では `gh-automerge` の fallback による直接 merge）」であって「PR が merge されたこと」ではない。** 実際に merge されるかは repo の branch protection（required checks / required approvals）が決める。**merge されていないことを異常とみなして調査してはならない。** 裏返しに、**既に merge が成立している状態も等しく正常な終端**である（required check の無い repo では `--auto` がその場で merge を成立させ、clean 拒否のときは手順 2 の fallback が直接 merge する）。終端は「有効化されて待っている」か「もう merge された」かのどちらかで、後者も異常とみなさない（手順 3）。
 - **review を経ていない HEAD を merge しない。** 手順 0 のゲートを通らなければ、それ以降の手順へ進まない。
-- auto-merge の有効化は **`gh-automerge <PR> <HEAD_SHA>`** ラッパーのみ（内部で、head が `<HEAD_SHA>` であること・base branch の rule が review を必須にしていること・grant 変更が無いことを確かめたあと `gh pr merge --auto --merge --match-head-commit <HEAD_SHA>`）。同じラッパーの `--disable` 形（無効化）はこの skill では使わない（既存 PR へ修正を積む間の一時停止として `implement-and-review` が使う）。`mergeStateStatus` が `CLEAN` な PR は GitHub が auto-merge の有効化自体を拒否する（待つものが無いため）ので、そのときだけラッパーが `gh pr merge --merge --match-head-commit <head>` へ fallback する — branch protection は fallback 後も GitHub 側でそのまま効く。事前に CI に **fail が無いこと**を **`gh-pr-checks <PR>`** ラッパーで確認する（pending は可 — auto-merge が待つ）。raw `gh pr merge` は使わない。`gh pr checks` も使わない（fine-grained PAT では check runs を読む権限が存在せず必ず失敗する）。
+- auto-merge の有効化は **`gh-automerge <PR> <HEAD_SHA>`** ラッパーのみ（内部で、head が `<HEAD_SHA>` であること・base branch の rule が review を必須にしていることを確かめたあと `gh pr merge --auto --merge --match-head-commit <HEAD_SHA>`。PR の中身は判定しない）。同じラッパーの `--disable` 形（無効化）はこの skill では使わない（既存 PR へ修正を積む間の一時停止として `implement-and-review` が使う）。`mergeStateStatus` が `CLEAN` な PR は GitHub が auto-merge の有効化自体を拒否する（待つものが無いため）ので、そのときだけラッパーが `gh pr merge --merge --match-head-commit <head>` へ fallback する — branch protection は fallback 後も GitHub 側でそのまま効く。事前に CI に **fail が無いこと**を **`gh-pr-checks <PR>`** ラッパーで確認する（pending は可 — auto-merge が待つ）。raw `gh pr merge` は使わない。`gh pr checks` も使わない（fine-grained PAT では check runs を読む権限が存在せず必ず失敗する）。
 - approve の依頼は **`gh-request-approval <PR> <HEAD_SHA>`** だけで行う。repo の approve workflow を起動するだけで、
   approve を待たず merge もしない。依頼しなかった・依頼が失敗したときも auto-merge は同じく `gh-automerge` で張り、
   PR は人の approve を待つ。「確認した」は人か repo 側の bot の approve で表し、それを飛ばす手段（`--force` 等）は無い。
@@ -43,8 +43,12 @@ review の独立性（author とは別文脈のレビュー役）は grant 変�
 入る。approve を人間に残せば、grant の広さは merge 前に必ず一度は人目を通る。だから条件を
 「誰が書くか」ではなく merge ゲート側へ置く。
 
-この規約を読み落としてこの skill を呼んでも止まるよう、`gh-automerge` 自身が PR の差分を見て
-grant 変更があれば merge を撃たずに exit 5 で返す（判定条件は `bin/lib/grant-gate.sh` のヘッダ）。
+この規約を読み落としてこの skill を呼んでも、grant 変更は人の approve なしには merge されない。
+`gh-automerge` は base branch の rule が approve を必須にし、push で古い approve を外すことを確かめてから
+auto-merge を張る（満たさなければ exit 7 で張らない）。approve を出す repo 側の workflow は grant 変更を
+含む差分を approve しない（dotrc では `.github/workflows/approve-agent-pr.yml`。判定は
+`.github/scripts/approve-agent-pr.sh` のヘッダ）ので、その PR は人の approve を待つ。`gh-automerge` 自身は
+PR の中身を判定しない。
 
 実例: dotrc/docs/incidents/review-skipped-with-merge.md
 
@@ -53,16 +57,16 @@ grant 変更があれば merge を撃たずに exit 5 で返す（判定条件�
 この skill の merge 操作の正典。理由（フラグを素通ししない、clean 拒否 fallback が要る理由）は
 `dotrc/docs/design/gh-wrappers.md`。
 
-- `gh-automerge <PR> <HEAD_SHA>`: merge の前に PR を読む（`gh pr view`、`gh api` の branch rules・base の tip・
-  compare diff・contents。いずれも read-only）。通れば `gh pr merge --auto --merge --match-head-commit <HEAD_SHA> <PR>`
+- `gh-automerge <PR> <HEAD_SHA>`: merge の前に PR を読む（`gh pr view` と `gh api` の branch rules。
+  いずれも read-only）。通れば `gh pr merge --auto --merge --match-head-commit <HEAD_SHA> <PR>`
   を撃つ。失敗の stderr に `clean status` が含まれるとき
   （待つものが無い PR に auto-merge は張れないと GitHub が拒否したとき）だけ
   `gh pr merge --merge --match-head-commit <head> <PR>` へ fallback する。それ以外の失敗（required check 未達、conflict、repo で
   auto-merge が無効、など）は fallback せず終了コードごと返す。auto-merge が無効な repo では merge
   ステップが完了しないので、手順 5 で停止・報告する
-- exit 5: PR が grant 変更を含む（または差分を判定できなかった）ので merge を撃たなかった。
-  stderr が理由のファイルを挙げる。merge を見送り、PR と stderr の理由を手順 5 で報告して止まる。
-  再試行しない（grant 変更を含む、または grant 変更か判定できない PR は人間に回す。merge は人間が approve してから行う）
+- exit 1: 引数が不正、または PR（base branch と head）を読めなかった。merge を撃たない。手順 5 で
+  stderr の理由を報告して止まる。`gh pr merge` 自身の失敗も 1 を返しうるので、どちらかは stderr で見分ける
+- exit 5 は使わない（欠番）
 - exit 6: PR の head が `<HEAD_SHA>` でない（収束後に commit が積まれた）。merge を撃たない。手順 5 で報告して止まる
 - exit 7: base branch の rule が review を必須にしていない（`pull_request` rule の count が 1 未満、または
   push で古い approve を外さない）か、rule を読めなかった。設定せずに終わる（fail closed）。人の merge に戻す旨を
@@ -132,7 +136,7 @@ grant 変更があれば merge を撃たずに exit 5 で返す（判定条件�
       `bin/gh-request-approval` のヘッダの Exit codes）。終了コードと stderr の 1 行を
       手順 4 / 5 の報告に書く。`ok` でなければ実行せず、その値を報告に書く。
    2. `gh-automerge <PR> <HEAD_SHA>` を実行する（clean 拒否のときだけ同じ SHA 固定の `gh pr merge --merge` へ
-      fallback する）。exit 5 / 6 / 7 なら auto-merge は設定されていないので、人の merge に戻す旨を手順 5 で
+      fallback する）。非 0（exit 1 / 6 / 7 と `gh pr merge` が返す他の非 0）なら auto-merge は設定されていないので、人の merge に戻す旨を手順 5 で
       報告する。
    **撃つ前に、PR 本文が現在の HEAD と整合しているかを確かめる。** 本文は PR 作成時点の状態を
    記述しており、`pr-review-loop` の修正役は diff だけを直して本文には触れない。修正 commit が入っていなくても、
@@ -181,7 +185,7 @@ grant 変更があれば merge を撃たずに exit 5 で返す（判定条件�
    （`MERGED`。`--auto` の即時成立でも手順 2 の fallback でも同じ値になる）か。「有効化済み」と
    決め打ちで書くと、後者に達した場合に報告文が実際の結果を表せない。
 5. **停止・報告**（auto-merge を有効化しなかった場合）: 停止理由（手順 0 のゲート、手順 1 の CI の
-   fail とその cancelled のみ切り分け、手順 2 の `gh-automerge` の exit 5（grant 変更）・exit 6（head 不一致）・
+   fail とその cancelled のみ切り分け、手順 2 の `gh-automerge` の exit 1（引数不正・PR を読めない・`gh pr merge` の失敗。stderr で見分ける）・exit 6（head 不一致）・
    exit 7（review を必須にする rule が無い・読めない）、手順 3 の `NOT_TERMINAL`）と残課題、`<APPROVE_GATE>` と
    `gh-request-approval` の結果を箇条書きで要約し、
    **session の最終メッセージとして出力**する。PR は開いたまま、PR への投稿はしない（人間が引き取る）。

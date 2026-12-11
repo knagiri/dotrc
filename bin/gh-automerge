@@ -8,8 +8,13 @@ set -euo pipefail
 # with no flag passthrough, so a caller (incl. a prompt-injected reviewer agent) cannot
 # append --admin or other protection-bypassing flags. This lets the merge grant be
 # allowlisted narrowly as `Bash(gh-automerge *)` instead of the broad `gh pr merge *`.
-# Before that call the grant gate below reads the PR (`gh pr view` and `gh api`
-# for the base branch tip, the compare diff and the file contents, all read-only).
+# Before that call it reads the PR (`gh pr view`) and the rules of its base branch
+# (`gh api .../rules/branches/<base>`), both read-only.
+#
+# It does not judge what the PR changes. Whether a change may merge without a human
+# is decided by who approves it: auto-merge waits for the approvals the branch rules
+# require (checked below), the repo's approve workflow does not approve a change it
+# refuses (e.g. a grant change), and a push dismisses the approvals given before it.
 #
 # Clean-status fallback: GitHub's enablePullRequestAutoMerge refuses a PR whose
 # mergeStateStatus is CLEAN with "Pull request is in clean status" -- there is
@@ -21,48 +26,31 @@ set -euo pipefail
 # bypasses nothing, and --admin remains unreachable. Any other failure (unmet
 # required check, conflict, ...) is passed back to the caller untouched.
 #
-# Grant gate: before any merge call, the PR is checked for a grant change, and
-# if it has one nothing is issued and the exit code is 5 (no other path here
-# uses 5; gh itself documents 0/1/2/4). stderr names each offending file and
-# says the PR waits for a human approval. What counts as a grant change, what
-# fails closed and what the gate does not see is judged by bin/lib/grant-gate.sh
-# (see its header) on the diff `gh api repos/{owner}/{repo}/compare/<base>...<head>`
-# with the diff media type, file contents read with `gh api .../contents`.
-# This wrapper adds: an unreadable PR, base tip or diff also refuses. <base> is the
-# base branch's current tip (read with `gh api .../git/ref/heads/<baseRefName>`), so
-# the range starts at its merge base with the head, not the PR's baseRefOid: that
-# one is a snapshot GitHub does not move when the base advances, so a head that merged
-# the newer base and then reverted a frontmatter change from it would not show that
-# file in a compare from the snapshot. A frontmatter change landed on the base after the
-# tip was read is the one case left; it is over-detected or the count check stops it.
-# The settings files, frontmatter and symlinks are all it judges; the rest is covered by a
-# convention on the human side (a PR that changes grants is merged only after a
-# human approves it), not by this wrapper, and the range of the gate is not
-# widened here.
+# Reading the PR: `gh pr view` gives the base branch name and the head commit. A
+# failed read, a head that is not 40 hex digits or a base branch name outside a narrow
+# form (it goes into a URL path) issues nothing and exits 1.
 #
-# Head pinning: the gate judges the diff of the head it read, but auto-merge
-# merges whatever the head is when it fires, and GitHub keeps auto-merge enabled
-# when someone with write access pushes. Without a pin, a grant change pushed
-# after the gate passed would merge unchecked. Both merge calls therefore pass
-# --match-head-commit <head>, which gh sends as `expectedHeadOid` to
+# Head pinning: auto-merge merges whatever the head is when it fires, and GitHub
+# keeps auto-merge enabled when someone with write access pushes. Both merge calls
+# therefore pass --match-head-commit <head>, so what merges is the head that was read
+# (with <SHA>, the head the caller reviewed). gh sends it as `expectedHeadOid` to
 # enablePullRequestAutoMerge (--auto) and to mergePullRequest (fallback). For
 # mergePullRequest GitHub documents the check ("OID that the pull request head
 # ref must match to allow merge"); for enablePullRequestAutoMerge it documents
 # only "The expected head OID of the pull request", not what a later push does.
-# Completeness of the diff: the expected file count handed to the lib's check is
-# the PR's changedFiles, read in the same call as the head SHA.
-# The diff is taken between two SHAs (`compare/<tip>...<head>`; three dots start at the
-# merge base, which is the range the merge brings in), not from the moving head
-# (`gh pr diff` takes no SHA), so the diff judged and the head pinned are the same
-# commit. The auto path does not guarantee anything for a push after auto-merge is
-# enabled; --disable (below) turns an enabled auto-merge off.
+# On the auto path a later push still dismisses the approvals (the rules check below
+# requires that), so the new head waits for a new approval; --disable (below) turns an
+# enabled auto-merge off.
 #
 # <SHA> (optional, 40 lower-case hex digits, validated before any gh call): the head
-# the gate reads must equal it, else nothing is issued and the exit code is 6 (unused
-# elsewhere here; gh itself documents 0/1/2/4). So the head the gate judges and the
-# merge calls pin is exactly the given SHA; without <SHA> it is whatever head was read.
+# read must equal it, else nothing is issued and the exit code is 6 (unused
+# elsewhere here; gh itself documents 0/1/2/4). So the head the merge calls pin is
+# exactly the given SHA; without <SHA> it is whatever head was read.
 #
-# Branch rules check: after reading the PR and before the grant gate or any merge
+# Exit code 5 is not used (it once meant a grant change found in the diff; that
+# judgment now belongs to the approve side, see above).
+#
+# Branch rules check: after reading the PR and before any merge
 # call, the rules in force on the base branch (`gh api
 # repos/{owner}/{repo}/rules/branches/<baseRefName>?per_page=100`) must require a
 # review. Of all `pull_request` rules the strictest counts (the largest
@@ -133,8 +121,6 @@ fi
 here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 # shellcheck source=bin/lib/gh-mise.sh
 . "$here/lib/gh-mise.sh"
-# shellcheck source=bin/lib/grant-gate.sh
-. "$here/lib/grant-gate.sh"
 gh_mise_use "$(gh_mise_repo_root)"
 
 if [ "$disable" -eq 1 ]; then
@@ -179,43 +165,28 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 err="$tmp/err"
 
-# ---- grant gate (see the header) -------------------------------------------
-gate_refuse() {  # gate_refuse <reason line>... -> exit 5, nothing issued
-  {
-    echo "gh-automerge: #$pr contains a grant change; not merging -- wait for a human to approve it"
-    printf '  %s\n' "$@"
-  } >&2
-  exit 5
-}
-
-# Raw content of <path> at <sha> for the grant gate (bin/lib/grant-gate.sh). Each
-# path segment is percent-encoded.
-gg_fetch_file() {  # gg_fetch_file <path> <sha>
-  local enc
-  enc="$(jq -rn --arg p "$1" '$p | split("/") | map(@uri) | join("/")')" || return 1
-  gh_mise api "repos/{owner}/{repo}/contents/$enc?ref=$2" -H 'Accept: application/vnd.github.raw'
+read_refuse() {  # read_refuse <reason> -> exit 1, nothing issued
+  echo "gh-automerge: $1; not merging" >&2
+  exit 1
 }
 
 # The head read here is pinned with --match-head-commit below (see "Head
-# pinning" in the header). The base is read as a branch name and resolved to the
-# branch's current tip below: the PR's baseRefOid is only a snapshot that GitHub
-# does not move when the base advances, so a range taken from it would not be
-# the range the merge brings in.
-view="$(gh_mise pr view "$pr" --json baseRefName,headRefOid,changedFiles \
-  --jq '"\(.baseRefName) \(.headRefOid) \(.changedFiles)"' 2>"$err")" \
-  || gate_refuse "could not read the base branch and head commit of #$pr: $(head -c 300 "$err")"
-read -r base_ref head_oid changed_files <<<"$view"
-[[ "${head_oid:-}" =~ ^[0-9a-f]{40}$ ]] \
-  || gate_refuse "unexpected head commit for #$pr: $view"
-# With <SHA>, judge and pin exactly the given head: a different head is refused
-# here, before the rules check, the gate and any merge call.
+# pinning" in the header); the base branch name is used for the rules check.
+view="$(gh_mise pr view "$pr" --json baseRefName,headRefOid \
+  --jq '"\(.baseRefName) \(.headRefOid)"' 2>"$err")" \
+  || read_refuse "could not read the base branch and head commit of #$pr: $(head -c 300 "$err")"
+read -r base_ref head_oid extra <<<"$view"
+[[ "${head_oid:-}" =~ ^[0-9a-f]{40}$ && -z "${extra:-}" ]] \
+  || read_refuse "unexpected head commit for #$pr: $view"
+# With <SHA>, pin exactly the given head: a different head is refused
+# here, before the rules check and any merge call.
 if [ -n "$want_sha" ] && [ "$head_oid" != "$want_sha" ]; then
   echo "gh-automerge: #$pr head is $head_oid, not the given $want_sha; not merging" >&2
   exit 6
 fi
 # Narrow on purpose: a name outside it is refused instead of being put in a URL path.
 [[ "${base_ref:-}" =~ ^[A-Za-z0-9._][A-Za-z0-9._/-]*$ && "$base_ref" != *..* ]] \
-  || gate_refuse "unexpected base branch name for #$pr: $view"
+  || read_refuse "unexpected base branch name for #$pr: $view"
 
 # ---- branch rules check (see the header) -------------------------------------
 rules_refuse() {  # rules_refuse <reason> -> exit 7, nothing issued
@@ -244,27 +215,6 @@ rules_count="${rules_seen% *}"; rules_dismiss="${rules_seen#* }"
 { [ "$rules_count" -ge 1 ] && [ "$rules_dismiss" = true ]; } \
   || rules_refuse "base branch $base_ref does not require a review that a push invalidates (required_approving_review_count=$rules_count, dismiss_stale_reviews_on_push=$rules_dismiss)"
 # ---- end of branch rules check -----------------------------------------------
-
-[[ "${changed_files:-}" =~ ^[0-9]+$ ]] \
-  || gate_refuse "unexpected changed file count for #$pr: $view"
-# GET /repos/{owner}/{repo}/git/ref/{ref} returns {"ref": ..., "object": {"sha": ...}};
-# ref is `heads/<branch>`, and a `/` inside the branch name stays a `/`.
-base_oid="$(gh_mise api "repos/{owner}/{repo}/git/ref/heads/$base_ref" --jq '.object.sha' 2>"$err")" \
-  || gate_refuse "could not read the tip of base branch $base_ref of #$pr: $(head -c 300 "$err")"
-[[ "$base_oid" =~ ^[0-9a-f]{40}$ ]] \
-  || gate_refuse "unexpected tip of base branch $base_ref of #$pr: $base_oid"
-# By SHA, so a push after the read above cannot change what is judged. A failure
-# fails closed.
-gh_mise api "repos/{owner}/{repo}/compare/$base_oid...$head_oid" \
-  -H 'Accept: application/vnd.github.diff' >"$tmp/diff" 2>"$err" \
-  || gate_refuse "could not read the diff of #$pr: $(head -c 300 "$err")"
-
-# The verdict and its completeness check (the diff's file blocks must equal
-# changedFiles, read in the same call as the head) are in the lib.
-gg_subject="#$pr"
-gg_scan "$tmp/diff" "$base_oid" "$head_oid" "$changed_files" "$tmp"
-[ "${#gg_reasons[@]}" -eq 0 ] || gate_refuse "${gg_reasons[@]}"
-# ---- end of grant gate -------------------------------------------------------
 
 rc=0
 gh_mise pr merge --auto --merge --match-head-commit "$head_oid" "$pr" 2>"$err" || rc=$?

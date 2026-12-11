@@ -120,6 +120,7 @@ STUB
 cat >"$stubdir/agent-worktree" <<'STUB'
 #!/usr/bin/env bash
 printf 'agent-worktree %s\n' "$*" >>"$CALLS"
+printf '%s\n' "$PWD" >>"$CALLS.pwd"
 exit "${WT_RC:-0}"
 STUB
 # TMUX_RC / TMUX_ERR: what `tmux list-sessions` exits with and prints on stderr.
@@ -336,7 +337,7 @@ else echo "FAIL: rejected marking calls=$(cat "$calls")"; fail=1; fi
 # Delegation: one slot left (one open auto PR), so only the largest group goes,
 # on a branch of its own and marked before the worktree starts.
 wt="$(grep -c '^agent-worktree ' "$calls")"
-if [ "$wt" -eq 1 ] && grep -q '^agent-worktree --global --agent claude --model heavy group-2-20260630000000 -- ' "$calls" \
+if [ "$wt" -eq 1 ] && grep -q '^agent-worktree --agent claude --model heavy group-2-20260630000000 -- ' "$calls" \
   && called "gh-issue-group mark 2 delegated"; then
   echo "ok: the cap leaves one slot, filled by the group with the most observations"
 else echo "FAIL: delegation wt=$wt calls=$(cat "$calls")"; fail=1; fi
@@ -351,6 +352,20 @@ else echo "FAIL: rejected group delegated"; fail=1; fi
 if ! grep '^agent-worktree ' "$calls" | grep -q "$secret"; then
   echo "ok: the delegation prompt carries no observation body"
 else echo "FAIL: observation body leaked into the delegation prompt"; fail=1; fi
+
+# The delegated worktree is anchored to agent-worktree's cwd, and since
+# agent-worktree lost --global that cwd (the `cd "$root"` in issue-crawl) is the
+# only thing keeping it on this repo. Run from an unrelated directory: every
+# agent-worktree call must still start in the repo root. The main run is
+# repeated afterwards so the checks below see its calls again.
+rm -f "$calls.pwd"
+( cd "$tmp" && run; exit "$rc" ); rc=$?
+want_root="$(git -C "$here/.." rev-parse --show-toplevel)"
+if [ "$rc" -eq 0 ] && [ -s "$calls.pwd" ] \
+  && [ "$(sort -u "$calls.pwd")" = "$want_root" ]; then
+  echo "ok: agent-worktree starts in the repo root even when issue-crawl runs from elsewhere"
+else echo "FAIL: delegation cwd rc=$rc want=$want_root got=$(cat "$calls.pwd" 2>/dev/null)"; fail=1; fi
+run
 
 # Clustering. AGENT_ROLE_CRAWL defaults to agy. The agent gets the fixed prompt,
 # then the unparented observations and candidate groups as marked data, then
@@ -583,7 +598,7 @@ prs "$(pr 401 CLOSED null '"2026-06-01T12:00:00Z"' group-4-20260610000000)" \
   "$(pr 501 CLOSED null '"2026-06-25T00:00:00Z"' group-5-20260615000000)"
 run
 if called "gh-issue-group mark 4 clear" \
-  && grep -q '^agent-worktree --global --agent claude --model heavy group-4-20260630000000 -- ' "$calls"; then
+  && grep -q '^agent-worktree --agent claude --model heavy group-4-20260630000000 -- ' "$calls"; then
   echo "ok: a rejected group with observations newer than its closed PR is cleared and delegated again"
 else echo "FAIL: rejection lift calls=$(cat "$calls")"; fail=1; fi
 
@@ -1206,12 +1221,12 @@ printf '%s\n' "$noop_plan" >"$fix/plan.json"
 prs
 AGENT_ROLE_DELEGATE=agy run
 if [ "$rc" -eq 0 ] && grep -qxF 'tmux list-sessions' "$calls" && ! grep -q '^agent-queue ' "$calls" \
-  && grep -q '^agent-worktree --global --agent agy --model heavy group-20-20260630000000 -- ' "$calls"; then
+  && grep -q '^agent-worktree --agent agy --model heavy group-20-20260630000000 -- ' "$calls"; then
   echo "ok: an agy delegate starts when a tmux server is up, via agent-worktree --agent agy --model heavy"
 else echo "FAIL: agy delegate rc=$rc calls=$(cat "$calls")"; fail=1; fi
 run
 if [ "$rc" -eq 0 ] && grep -qxF 'agent-queue daemon-running' "$calls" && ! grep -q '^tmux ' "$calls" \
-  && grep -q '^agent-worktree --global --agent claude --model heavy group-20-' "$calls"; then
+  && grep -q '^agent-worktree --agent claude --model heavy group-20-' "$calls"; then
   echo "ok: a claude delegate is gated on agent-queue daemon-running, not tmux"
 else echo "FAIL: claude delegate rc=$rc calls=$(cat "$calls")"; fail=1; fi
 gate_skips() {  # gate_skips <script>: 0 iff all "no server" answers skip quietly

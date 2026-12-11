@@ -38,7 +38,7 @@
 #               here is closed
 #   4. delegate open groups that are neither delegated nor rejected and count
 #               at least 3, largest first, while fewer than 2 are in flight,
-#               via `agent-worktree --global --agent <AGENT_ROLE_DELEGATE>
+#               via `agent-worktree --agent <AGENT_ROLE_DELEGATE>
 #               --model heavy` on a fresh `group-<N>-<stamp>` branch; the
 #               group is marked delegated before the worktree starts and cleared
 #               again if it fails to start. Skipped when the resolved agent has
@@ -647,7 +647,7 @@ if [ -n "$candidates" ]; then
         # running delegate on a group the next pass sees as free.
         act "delegate: mark group #$g delegated" gh-issue-group mark "$g" delegated || continue
         if act "delegate: group #$g (count $c, branch $branch, $delegate_agent)" \
-          agent-worktree --global --agent "$delegate_agent" --model heavy "$branch" -- "$msg"; then
+          agent-worktree --agent "$delegate_agent" --model heavy "$branch" -- "$msg"; then
           in_flight=$((in_flight + 1))
         else
           act "delegate: group #$g did not start; mark clear" gh-issue-group mark "$g" clear

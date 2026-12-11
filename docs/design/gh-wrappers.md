@@ -74,14 +74,17 @@ fallback が無いと auto-merge が構造的に届かない。そこでこの�
 auto-merge が無効、など）は fallback せず終了コードごと返す。auto-merge が無効な repo では
 fallback は効かず、merge ステップは完了しない。
 
-## `gh-automerge` の grant 変更ゲート
+## grant 変更を merge 前に人へ回す仕組み
 
 grant 変更を含む PR を auto-merge させない規約の正典は `pr-automerge` skill にある。しかし
 その規約を守る場面は `pr-automerge` を呼ばない場面なので、正典の本文が読まれる経路が無い。
-読み落としたまま呼ばれても止まるよう、allowlist で許可された唯一の merge 経路である
-`gh-automerge` が merge の前に PR の差分を見て、grant 変更があれば merge を撃たずに exit 5 で返す。判定は
-`gh-request-approval` と共有する `bin/lib/grant-gate.sh` が行い、判定条件はそのヘッダ、どの差分を渡すか
-（base の tip・head の固定）はラッパーのヘッダが正典である。
+読み落としたまま呼ばれても止まるよう、機械的な担保を approve の側に置く。`gh-automerge` は base branch の
+rule が approve を必須にし、push で古い approve を外すことを確かめてから auto-merge を張る（下記）。approve を
+出す repo 側のワークフローは grant 変更を含む差分を approve しないので、その PR は人の approve を待つ。
+`gh-automerge` 自身は PR の中身を判定しない。
+
+中身による grant 検出は `bin/lib/grant-gate.sh` にあり、`gh-request-approval` と dotrc の approve 用
+ワークフローが使う。判定条件はそのヘッダ、どの差分を渡すかは各呼び出し側のヘッダが正典である。
 
 判定は取りこぼしを許さず過検出を許す側に倒す。過検出のコストは人間の approve を 1 回挟む
 ことだけだが、取りこぼすと広い grant が人目を通らず main へ入る。settings ファイルはファイル
@@ -96,38 +99,37 @@ closed）。frontmatter を比べるファイルは、base と head のどちら
 symlink（mode 120000）は、パスによらず差分のどこかに現れたら止める。`skills/<new>` や
 `agents/<dir>` に skill・agent を含むディレクトリへの link を足すと、ファイル名が一致しないまま
 deploy 後の frontmatter（grant）が増える。repo に symlink は無いので、過検出のコストはほぼ無い。
-差分は `gh pr diff`（SHA を取れない）ではなく `compare/<tip>...<head>` を diff media type で取る。
-`<tip>` は base branch の現在の tip で、`baseRefName` を読んで `git/ref/heads/<baseRefName>` で SHA に
-解決する。PR の `baseRefOid` は base が進んでも更新されない snapshot なので使わない（head が新しい base を
-merge したうえで base 側の frontmatter 変更を戻すと、snapshot 起点の compare ではその file が無変更に見えて
-漏れる）。three-dot は merge base 起点なので merge が持ち込む範囲と同じになり、判定した diff と固定する
-head が同じ commit にそろう。大きな差分の diff media type の挙動（打ち切り・件数上限・エラー）は公式 docs に
-記述が無く、200 でファイルが欠ける可能性を排除できない。そこで判定したファイル数を同じ呼び出しで読んだ
-`changedFiles` と照合し、不一致、`changedFiles` が数値でない、または 300 以上（compare の `files`
-配列の上限。完全性の保証が無い）のときは止める。
+判定したファイル数は呼び出し側が差分とは別に得た件数と照合する。大きな差分の diff media type の挙動
+（打ち切り・件数上限・エラー）は公式 docs に記述が無く、200 でファイルが欠ける可能性を排除できないため。
 
-ゲートが見るのは settings ファイルと frontmatter だけである。`bin/` の allowlist 済み wrapper の
-本体、スクリプトに書いた `--permission-mode` / `--allowedTools`、hook の実体、deploy の link map
-の変更は通る。これらは人間側の規約で担保する。grant 変更を含む PR では、委譲プロンプトで
-`pr-automerge` を呼ばせず、merge は人間が approve してから行う。ゲートの範囲を広げて機械的に
-止めることはしない。広げるほど過検出（人間の approve を挟む回数）が増え、判定の根拠も
-frontmatter のような構造から外れるため。
+呼び出し側が差分を渡すときの要件は 2 つある。base 側は PR の `baseRefOid` ではなく base branch の現在の
+tip で読む。`baseRefOid` は base が進んでも更新されない snapshot なので、head が新しい base を merge した
+うえで base 側の frontmatter 変更を戻すと、snapshot 起点の compare ではその file が無変更に見えて漏れる。
+差分は `gh pr diff`（SHA を取れない）ではなく SHA 固定の `compare/<tip>...<head>`（three-dot）で取る。
+three-dot は merge base 起点なので merge が持ち込む範囲と同じになり、判定した diff と固定する head が
+同じ commit にそろう。
 
-判定した head は `--match-head-commit` で固定する。ゲートが見るのは判定時点の head の差分だが、
-auto-merge は有効化後に push された commit ごと merge しうる（write 権限者の push では
-auto-merge は解除されない）。固定しないと、ゲート通過後に grant 変更を push すれば素通りする。
-gh はこの SHA を `expectedHeadOid` として auto-merge 有効化と直接 merge の両方の mutation に渡す。
-直接 merge では GitHub が head の一致を merge の条件として明記しているが、auto-merge 有効化では
-「期待する head OID」としか書かれておらず、後の push での挙動は文書化されていない。そのため
-auto 経路では保証ではなく打てる最善の手当てであり、auto-merge が有効な PR へ push する側は先に
-`--disable` で解除する（下記）。
+`bin/lib/grant-gate.sh` が見るのは settings ファイルと frontmatter と symlink だけである。`bin/` の
+allowlist 済み wrapper の本体、スクリプトに書いた `--permission-mode` / `--allowedTools`、hook の実体、
+deploy の link map の変更は通る。dotrc では approve 用ワークフローがこのうち dotrc 固有の対象を別に拒否し
+（下記）、それ以外は人間側の規約（grant 変更を含む PR では委譲プロンプトで `pr-automerge` を呼ばせない）で
+担保する。lib の範囲を広げて機械的に止めることはしない。広げるほど過検出（人間の approve を挟む回数）が
+増え、判定の根拠も frontmatter のような構造から外れるため。
 
 実例: dotrc/docs/incidents/convention-in-skill-not-invoked.md
 
 ## `gh-automerge` の head 指定と branch rules の確認
 
-`<SHA>` を渡すと、読んだ head がそれと違えば何も撃たず exit 6 で返す。判定する head と固定する
-head が呼び出し側の見た SHA そのものになる。
+`<SHA>` を渡すと、読んだ head がそれと違えば何も撃たず exit 6 で返す。固定する head が呼び出し側の
+見た（review が収束した）SHA そのものになる。
+
+読んだ head は `--match-head-commit` で固定する。auto-merge は有効化後に push された commit ごと merge
+しうる（write 権限者の push では auto-merge は解除されない）。gh はこの SHA を `expectedHeadOid` として
+auto-merge 有効化と直接 merge の両方の mutation に渡す。直接 merge では GitHub が head の一致を merge の
+条件として明記しているが、auto-merge 有効化では「期待する head OID」としか書かれておらず、後の push での
+挙動は文書化されていない。auto 経路で後から push された head は、push で古い approve が外れる（下の rule
+確認が前提にする）ので新しい approve を待つ。auto-merge が有効な PR へ push する側は先に `--disable` で
+解除する（下記）。
 
 auto-merge を張る前に、base branch に効いている rules（`rules/branches/<base>`）が review を要求して
 いるかを見る。読めない場合と「review 不要」の場合は区別できず、review を要求しない repo で auto-merge を
@@ -145,7 +147,7 @@ auto-merge を張る前に、base branch に効いている rules（`rules/branc
 
 設定を置いた repo で、PR のゲートを確かめてから repo 側の approve 用ワークフローを起動して approve を
 依頼するだけのラッパーである。approve を待たず、merge にも auto-merge の有効化にも触れない。ゲートには
-保護パスと、`gh-automerge` と共有する `bin/lib/grant-gate.sh` による中身の grant 検出を含む。ゲートを
+保護パスと、`bin/lib/grant-gate.sh` による中身の grant 検出を含む。ゲートを
 飛ばす option は持たない。ワークフローを直接 dispatch すればこのラッパーは素通りされるので、関所の実体は
 repo 側のワークフローであり、このラッパーは依頼前の事前チェックにあたる。
 

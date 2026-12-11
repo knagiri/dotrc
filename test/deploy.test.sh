@@ -102,7 +102,7 @@ check "the re-run still expands dot/ entries" \
 stderr_a="$sandbox/stderr_a"
 run_capture_stderr "$repo/bin/deploy.sh" "$home_a" "$stderr_a"
 check "re-running deploy.sh reports the skip on stderr instead of staying silent" \
-  "$(if grep -qF 'already in' "$stderr_a" && grep -qF 'skipped' "$stderr_a"
+  "$(if grep -qE 'already in .*; skipped' "$stderr_a"
      then echo 0; else echo 1; fi)"
 
 # --- Case B: the same two runs without the guard ----------------------------
@@ -534,6 +534,197 @@ check "deploy.sh builds bin/agent-queue and replaces legacy bin/claude-queue wit
   "$(if [ "$rc_l1" -eq 0 ] && [ "$rc_l2" -eq 0 ] \
        && [ -x "$lrepo/bin/agent-queue" ] && [ ! -L "$lrepo/bin/agent-queue" ] \
        && [ -L "$lrepo/bin/claude-queue" ] && [ "$(readlink "$lrepo/bin/claude-queue")" = "agent-queue" ]
+     then echo 0; else echo 1; fi)"
+
+# --- Case M: dotrc/config template creation ----------------------------------
+# Created with commented-out defaults (mode 600) only when absent, honouring
+# XDG_CONFIG_HOME; re-runs never touch an existing file. A failing generator
+# leaves no empty/partial file behind.
+mrepo="$sandbox/mrepo"
+mkdir -p "$mrepo/bin/lib" "$mrepo/rc" "$mrepo/dot/example"
+: >"$mrepo/rc/bashrc"
+: >"$mrepo/dot/example/file"
+cp "$src" "$mrepo/bin/deploy.sh"
+cp "$here/../bin/dotrc-config-template" "$mrepo/bin/dotrc-config-template"
+cp "$here/../bin/lib/dotrc-config.sh" "$mrepo/bin/lib/dotrc-config.sh"
+cp "$here/../bin/lib/agent-role.sh" "$mrepo/bin/lib/agent-role.sh"
+cp "$here/../bin/lib/agent-quota-config.sh" "$mrepo/bin/lib/agent-quota-config.sh"
+chmod +x "$mrepo/bin/deploy.sh" "$mrepo/bin/dotrc-config-template"
+mrepo="$(cd "$mrepo" && pwd -P)"
+
+home_m="$sandbox/home_m"; mkdir -p "$home_m"
+stderr_m1="$sandbox/stderr_m1"
+run_capture_stderr "$mrepo/bin/deploy.sh" "$home_m" "$stderr_m1"; rc_m1=$?
+mcfg="$home_m/.config/dotrc/config"
+check "a missing dotrc/config is created, mode 600, with all 3 config systems commented out" \
+  "$(if [ "$rc_m1" -eq 0 ] && [ "$(stat -c %a "$mcfg" 2>/dev/null)" = 600 ] \
+       && grep -qF "deploy.sh: created $mcfg" "$stderr_m1" \
+       && grep -qx '# ISSUE_REPO=' "$mcfg" \
+       && grep -qE '^# AGENT_DEFAULT=.+' "$mcfg" \
+       && grep -qE '^# AGENT_ROLE_DELEGATE=.+' "$mcfg" \
+       && grep -qE '^# AGENT_MODEL_CLAUDE_HEAVY=.+' "$mcfg" \
+       && grep -qE '^# AGENT_QUOTA_WEEKLY_HIGH_PCT=.+' "$mcfg" \
+       && ! grep -qE '^[[:space:]]*[^#[:space:]]' "$mcfg"
+     then echo 0; else echo 1; fi)"
+
+# Reading the generated template as-is falls back to builtin defaults and treats
+# ISSUE_REPO as unset (exit 1).
+check "the generated template leaves builtin defaults intact and ISSUE_REPO unset" \
+  "$(if sandboxed "$home_m" env \
+         -u ISSUE_REPO -u AGENT_DEFAULT -u AGENT_ROLE_DELEGATE -u AGENT_MODEL_CLAUDE_HEAVY \
+         -u AGENT_QUOTA_WEEKLY_HIGH_PCT \
+         bash -c '
+           . "$1/bin/lib/dotrc-config.sh"
+           . "$1/bin/lib/agent-role.sh"
+           . "$1/bin/lib/agent-quota-config.sh"
+           rc=0; dotrc_config ISSUE_REPO >/dev/null 2>&1 || rc=$?
+           [ "$rc" -eq 1 ] || exit 1
+           [ "$(agent_default_agent)" = "claude" ] || exit 1
+           [ "$(dotrc_config AGENT_ROLE_DELEGATE "$(agent_role_default DELEGATE)")" = "inherit" ] || exit 1
+           [ "$(agent_resolve_model claude heavy)" = "opus" ] || exit 1
+           qdef="$(agent_quota_default AGENT_QUOTA_WEEKLY_HIGH_PCT)"
+           [ "$(dotrc_config AGENT_QUOTA_WEEKLY_HIGH_PCT "$qdef")" = "$qdef" ] || exit 1
+         ' _ "$mrepo"
+     then echo 0; else echo 1; fi)"
+
+# XDG_CONFIG_HOME moves the created file.
+home_m_xdg="$sandbox/home_m_xdg"; xdg_m="$sandbox/xdg_m"
+mkdir -p "$home_m_xdg" "$xdg_m"
+stderr_m_xdg="$sandbox/stderr_m_xdg"
+sandboxed "$home_m_xdg" env XDG_CONFIG_HOME="$xdg_m" "$mrepo/bin/deploy.sh" >/dev/null 2>"$stderr_m_xdg"; rc_m_xdg=$?
+check "XDG_CONFIG_HOME places the initial dotrc/config under XDG_CONFIG_HOME" \
+  "$(if [ "$rc_m_xdg" -eq 0 ] \
+       && [ -f "$xdg_m/dotrc/config" ] && [ "$(stat -c %a "$xdg_m/dotrc/config" 2>/dev/null)" = 600 ] \
+       && [ ! -e "$home_m_xdg/.config/dotrc/config" ] \
+       && grep -qF "deploy.sh: created $xdg_m/dotrc/config" "$stderr_m_xdg"
+     then echo 0; else echo 1; fi)"
+
+# Re-running never overwrites an existing config file.
+printf 'ISSUE_REPO=owner/hand-edited\n' >"$mcfg"
+stderr_m2="$sandbox/stderr_m2"
+run_capture_stderr "$mrepo/bin/deploy.sh" "$home_m" "$stderr_m2"
+check "a re-run leaves an existing dotrc/config untouched" \
+  "$(if [ "$(cat "$mcfg")" = 'ISSUE_REPO=owner/hand-edited' ] \
+       && ! grep -qF "deploy.sh: created $mcfg" "$stderr_m2"
+     then echo 0; else echo 1; fi)"
+
+# Discrimination control: without the absence check, the existing config is overwritten.
+sed 's|^    if \[ ! -e "${__dotrc_config}" \] && \[ ! -L "${__dotrc_config}" \]; then$|    if true; then|' \
+  "$mrepo/bin/deploy.sh" >"$mrepo/bin/deploy-clobber-cfg.sh"
+chmod +x "$mrepo/bin/deploy-clobber-cfg.sh"
+check "the dotrc/config clobber control really differs from deploy.sh" \
+  "$(if ! cmp -s "$mrepo/bin/deploy.sh" "$mrepo/bin/deploy-clobber-cfg.sh"; then echo 0; else echo 1; fi)"
+run "$mrepo/bin/deploy-clobber-cfg.sh" "$home_m"
+check "without the absence check, an existing dotrc/config would be overwritten" \
+  "$(if ! grep -qx 'ISSUE_REPO=owner/hand-edited' "$mcfg" && grep -qx '# ISSUE_REPO=' "$mcfg"
+     then echo 0; else echo 1; fi)"
+
+# Generator failure leaves no empty or corrupt file behind.
+mfail="$sandbox/mfail"
+mkdir -p "$mfail/bin/lib" "$mfail/rc" "$mfail/dot/example"
+: >"$mfail/rc/bashrc"
+: >"$mfail/dot/example/file"
+cp "$src" "$mfail/bin/deploy.sh"
+cp "$here/../bin/lib/dotrc-config.sh" "$mfail/bin/lib/dotrc-config.sh"
+printf '#!/usr/bin/env bash\necho partial\nexit 1\n' >"$mfail/bin/dotrc-config-template"
+chmod +x "$mfail/bin/deploy.sh" "$mfail/bin/dotrc-config-template"
+mfail="$(cd "$mfail" && pwd -P)"
+home_m_fail="$sandbox/home_m_fail"; mkdir -p "$home_m_fail"
+stderr_m_fail="$sandbox/stderr_m_fail"
+run_capture_stderr "$mfail/bin/deploy.sh" "$home_m_fail" "$stderr_m_fail"; rc_m_fail=$?
+leftover_tmp="$(find "$home_m_fail/.config/dotrc" -maxdepth 1 -name '.config.*' 2>/dev/null)"
+check "a failing template generator exits 0, leaves no dotrc/config or temp file behind, and continues deploy" \
+  "$(if [ "$rc_m_fail" -eq 0 ] && [ ! -e "$home_m_fail/.config/dotrc/config" ] && [ -z "$leftover_tmp" ] \
+       && grep -qF "deploy.sh: failed to generate $home_m_fail/.config/dotrc/config" "$stderr_m_fail" \
+       && [ -L "$home_m_fail/.example" ]
+     then echo 0; else echo 1; fi)"
+
+# Empty stdout with exit 0 must not create an empty config file.
+mempty="$sandbox/mempty"
+mkdir -p "$mempty/bin/lib" "$mempty/rc" "$mempty/dot/example"
+: >"$mempty/rc/bashrc"
+: >"$mempty/dot/example/file"
+cp "$src" "$mempty/bin/deploy.sh"
+cp "$here/../bin/lib/dotrc-config.sh" "$mempty/bin/lib/dotrc-config.sh"
+printf '#!/usr/bin/env bash\nexit 0\n' >"$mempty/bin/dotrc-config-template"
+chmod +x "$mempty/bin/deploy.sh" "$mempty/bin/dotrc-config-template"
+mempty="$(cd "$mempty" && pwd -P)"
+home_m_empty="$sandbox/home_m_empty"; mkdir -p "$home_m_empty"
+stderr_m_empty="$sandbox/stderr_m_empty"
+run_capture_stderr "$mempty/bin/deploy.sh" "$home_m_empty" "$stderr_m_empty"; rc_m_empty=$?
+leftover_empty="$(find "$home_m_empty/.config/dotrc" -maxdepth 1 -name '.config.*' 2>/dev/null)"
+check "an empty-output generator exits 0, creates no dotrc/config or temp file, and continues deploy" \
+  "$(if [ "$rc_m_empty" -eq 0 ] && [ ! -e "$home_m_empty/.config/dotrc/config" ] && [ -z "$leftover_empty" ] \
+       && grep -qF "deploy.sh: failed to generate $home_m_empty/.config/dotrc/config" "$stderr_m_empty" \
+       && [ -L "$home_m_empty/.example" ]
+     then echo 0; else echo 1; fi)"
+
+# Discrimination control: without [ -s ... ], empty stdout leaves a 0-byte config file.
+grep -vF '[ -s "${__dotrc_config_tmp}" ]' "$mempty/bin/deploy.sh" >"$mempty/bin/deploy-empty-ok.sh"
+chmod +x "$mempty/bin/deploy-empty-ok.sh"
+check "the empty-output control really differs from deploy.sh" \
+  "$(if ! cmp -s "$mempty/bin/deploy.sh" "$mempty/bin/deploy-empty-ok.sh"; then echo 0; else echo 1; fi)"
+home_m_empty2="$sandbox/home_m_empty2"; mkdir -p "$home_m_empty2"
+run "$mempty/bin/deploy-empty-ok.sh" "$home_m_empty2"
+check "without the non-empty check, empty stdout would create a 0-byte dotrc/config" \
+  "$(if [ -f "$home_m_empty2/.config/dotrc/config" ] && [ ! -s "$home_m_empty2/.config/dotrc/config" ]
+     then echo 0; else echo 1; fi)"
+
+# Broken symlink at dotrc/config is left untouched, reported on stderr, and deploy continues.
+home_m_broken="$sandbox/home_m_broken"; mkdir -p "$home_m_broken/.config/dotrc"
+ln -s "$sandbox/nonexistent-config" "$home_m_broken/.config/dotrc/config"
+stderr_m_broken="$sandbox/stderr_m_broken"
+run_capture_stderr "$mrepo/bin/deploy.sh" "$home_m_broken" "$stderr_m_broken"; rc_m_broken=$?
+check "a broken dotrc/config symlink is kept, reported on stderr, and deploy exits 0" \
+  "$(if [ "$rc_m_broken" -eq 0 ] \
+       && [ -L "$home_m_broken/.config/dotrc/config" ] \
+       && [ ! -e "$home_m_broken/.config/dotrc/config" ] \
+       && [ "$(readlink "$home_m_broken/.config/dotrc/config")" = "$sandbox/nonexistent-config" ] \
+       && grep -qF "is a broken symlink; skipped creating $home_m_broken/.config/dotrc/config" "$stderr_m_broken" \
+       && [ -L "$home_m_broken/.example" ]
+     then echo 0; else echo 1; fi)"
+
+# Discrimination control: without ! -L, a broken symlink would be replaced with a regular file.
+sed 's|^    if \[ ! -e "${__dotrc_config}" \] && \[ ! -L "${__dotrc_config}" \]; then$|    if [ ! -e "${__dotrc_config}" ]; then|' \
+  "$mrepo/bin/deploy.sh" >"$mrepo/bin/deploy-clobber-broken.sh"
+chmod +x "$mrepo/bin/deploy-clobber-broken.sh"
+check "the broken-symlink control really differs from deploy.sh" \
+  "$(if ! cmp -s "$mrepo/bin/deploy.sh" "$mrepo/bin/deploy-clobber-broken.sh"; then echo 0; else echo 1; fi)"
+home_m_broken2="$sandbox/home_m_broken2"; mkdir -p "$home_m_broken2/.config/dotrc"
+ln -s "$sandbox/nonexistent-config" "$home_m_broken2/.config/dotrc/config"
+run "$mrepo/bin/deploy-clobber-broken.sh" "$home_m_broken2"
+check "without ! -L, a broken dotrc/config symlink would be overwritten" \
+  "$(if [ ! -L "$home_m_broken2/.config/dotrc/config" ] && [ -f "$home_m_broken2/.config/dotrc/config" ]
+     then echo 0; else echo 1; fi)"
+
+# Missing/non-executable helper or generator reports the skip on stderr and continues deploy.
+mnogen="$sandbox/mnogen"
+mkdir -p "$mnogen/bin/lib" "$mnogen/rc" "$mnogen/dot/example"
+: >"$mnogen/rc/bashrc"
+: >"$mnogen/dot/example/file"
+cp "$src" "$mnogen/bin/deploy.sh"
+cp "$here/../bin/lib/dotrc-config.sh" "$mnogen/bin/lib/dotrc-config.sh"
+cp "$here/../bin/dotrc-config-template" "$mnogen/bin/dotrc-config-template"
+chmod +x "$mnogen/bin/deploy.sh"
+chmod -x "$mnogen/bin/dotrc-config-template"
+mnogen="$(cd "$mnogen" && pwd -P)"
+home_m_noexec="$sandbox/home_m_noexec"; mkdir -p "$home_m_noexec"
+stderr_m_noexec="$sandbox/stderr_m_noexec"
+run_capture_stderr "$mnogen/bin/deploy.sh" "$home_m_noexec" "$stderr_m_noexec"; rc_m_noexec=$?
+check "a non-executable dotrc-config-template reports the skip on stderr and exits 0" \
+  "$(if [ "$rc_m_noexec" -eq 0 ] && [ ! -e "$home_m_noexec/.config/dotrc/config" ] \
+       && grep -qF "missing or not executable; skipped creating dotrc/config" "$stderr_m_noexec" \
+       && [ -L "$home_m_noexec/.example" ]
+     then echo 0; else echo 1; fi)"
+
+rm -f "$mnogen/bin/lib/dotrc-config.sh"
+home_m_nohelper="$sandbox/home_m_nohelper"; mkdir -p "$home_m_nohelper"
+stderr_m_nohelper="$sandbox/stderr_m_nohelper"
+run_capture_stderr "$mnogen/bin/deploy.sh" "$home_m_nohelper" "$stderr_m_nohelper"; rc_m_nohelper=$?
+check "a missing dotrc-config.sh helper reports the skip on stderr and exits 0" \
+  "$(if [ "$rc_m_nohelper" -eq 0 ] && [ ! -e "$home_m_nohelper/.config/dotrc/config" ] \
+       && grep -qF "not found; skipped creating dotrc/config" "$stderr_m_nohelper" \
+       && [ -L "$home_m_nohelper/.example" ]
      then echo 0; else echo 1; fi)"
 
 exit "$fail"

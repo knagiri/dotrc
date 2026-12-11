@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tests for bin/gh-request-approval and bin/lib/gh-request-approval.sh (with
-# bin/lib/grant-gate.sh, whose own cases are in test/gh-automerge.test.sh).
+# bin/lib/grant-gate.sh, whose own cases are in test/grant-gate.test.sh).
 #
 # The logic (bin/lib/gh-request-approval.sh) is run directly with a gh stub
 # that plays one PR from files under $state and appends every call to a log.

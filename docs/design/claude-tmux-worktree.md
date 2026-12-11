@@ -14,7 +14,7 @@
 | worktree 分岐起動 | `bin/claude-worktree` |
 | 範囲外タスクの切り出し | `bin/claude-spinoff`（判断は `dot/claude/skills/spin-off-session/`） |
 | 委譲先の停止 | `bin/claude-stop-bg` |
-| idle な session の休眠 | `claude-queue watch`（`dot/systemd-user/claude-queue-watch.timer`） |
+| idle な session の休眠 | `agent-queue watch`（`dot/systemd-user/agent-queue-watch.timer`） |
 | エージェント運用ルール | `dot/claude/rules/session-scope.md` |
 
 ## レイヤ構成

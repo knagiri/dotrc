@@ -201,6 +201,38 @@ if [ ! -e "${REPO_DIR}/mise.gh.local.toml" ]; then
     printf '[env]\n_.file = "~/.config/gh/personal.env"\n' >"${REPO_DIR}/mise.gh.local.toml"
 fi
 
+# Machine-local dotrc config (${XDG_CONFIG_HOME:-$HOME/.config}/dotrc/config).
+# Created with commented-out defaults only when absent; a re-run never touches
+# an existing file. Write via a temp file in the same directory so a failing
+# generator never leaves an empty or partial config file behind.
+if [ ! -f "${REPO_DIR}/bin/lib/dotrc-config.sh" ]; then
+    echo "deploy.sh: ${REPO_DIR}/bin/lib/dotrc-config.sh not found; skipped creating dotrc/config" >&2
+elif [ ! -x "${REPO_DIR}/bin/dotrc-config-template" ]; then
+    echo "deploy.sh: ${REPO_DIR}/bin/dotrc-config-template missing or not executable; skipped creating dotrc/config" >&2
+else
+    # shellcheck source=bin/lib/dotrc-config.sh
+    . "${REPO_DIR}/bin/lib/dotrc-config.sh"
+    __dotrc_config="$(dotrc_config_file)"
+    if [ ! -e "${__dotrc_config}" ] && [ ! -L "${__dotrc_config}" ]; then
+        __dotrc_config_dir="$(dirname "${__dotrc_config}")"
+        if mkdir -p "${__dotrc_config_dir}" && __dotrc_config_tmp="$(umask 077 && mktemp "${__dotrc_config_dir}/.config.XXXXXX")"; then
+            if "${REPO_DIR}/bin/dotrc-config-template" >"${__dotrc_config_tmp}" \
+                && [ -s "${__dotrc_config_tmp}" ] \
+                && chmod 600 "${__dotrc_config_tmp}" \
+                && mv "${__dotrc_config_tmp}" "${__dotrc_config}"; then
+                echo "deploy.sh: created ${__dotrc_config}" >&2
+            else
+                rm -f "${__dotrc_config_tmp}"
+                echo "deploy.sh: failed to generate ${__dotrc_config}" >&2
+            fi
+        else
+            echo "deploy.sh: failed to prepare directory for ${__dotrc_config}" >&2
+        fi
+    elif [ -L "${__dotrc_config}" ] && [ ! -e "${__dotrc_config}" ]; then
+        echo "deploy.sh: ${__dotrc_config} is a broken symlink; skipped creating ${__dotrc_config}" >&2
+    fi
+fi
+
 # git hook: githooks/post-merge rebuilds bin/agent-queue after a pull that
 # changes src/agent-queue. Linked as a symlink so later edits to the hook take
 # effect without a re-run. `--git-path` resolves to the common dir's hooks/
