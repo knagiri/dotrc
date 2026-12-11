@@ -36,7 +36,8 @@
 #     one modified in place counts when its frontmatter at <base-oid> differs from
 #     the one at <head-oid> (read with gg_fetch_file), or when either side has no
 #     frontmatter that opens on line 1 and closes, because then the two cannot be
-#     compared. Body-only edits of a file that has frontmatter pass;
+#     compared. Body-only edits of a file that has frontmatter pass.
+#     Both kinds of name are matched case-insensitively (Settings.json, Agents/x.md);
 #   - any path with mode 120000 (symlink) on either side, whatever its name: a link
 #     named `skills/<new>` or `agents/<dir>` that points at a directory of skills or
 #     agents changes what is deployed without any file name matching the above.
@@ -62,13 +63,16 @@
 gg_reasons=()
 gg_subject="the PR"
 
+# Names are matched case-insensitively: on a case-insensitive file system (macOS's
+# default) a Settings.json or an Agents/x.md is the file Claude Code reads, and
+# matching more than that only costs a human approval (fails closed).
 # basename settings.json / settings.local.json / managed-settings.json.
-gg_is_settings() { [[ "${1##*/}" =~ ^(managed-)?settings(\.local)?\.json$ ]]; }
+gg_is_settings() { local b="${1##*/}"; [[ "${b,,}" =~ ^(managed-)?settings(\.local)?\.json$ ]]; }
 # Files whose frontmatter grants tools: SKILL.md, agent and command definitions.
 # `.?claude/` covers both ~/.claude/commands and dotrc's dot/claude/commands.
 gg_is_fm_file() {
-  local p="$1" b="${1##*/}"
-  [[ "${b,,}" == skill.md ]] && return 0
+  local p="${1,,}"
+  [[ "${p##*/}" == skill.md ]] && return 0
   [[ "$p" =~ (^|/)agents/.+\.md$ ]] && return 0
   [[ "$p" =~ (^|/)\.?claude/commands/.+\.md$ ]]
 }

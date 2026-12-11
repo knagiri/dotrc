@@ -95,6 +95,9 @@ hunk を取りこぼしうるため。差分や内容が読めないときは gr
 closed）。frontmatter を比べるファイルは、base と head のどちらかで frontmatter を検出できなければ
 （1 行目で開かない・閉じない）比較できないので止める。検出できない同士を
 空文字列の一致として通すと、frontmatter の書き方を崩すだけで素通りするため。
+ファイル名とディレクトリ名（settings ファイル、`SKILL.md`、`agents/`・`commands/`）は大文字小文字を
+区別せずに照合する。大文字小文字を区別しない file system（macOS の既定）では `Settings.json` や
+`Agents/x.md` も Claude Code が読む同じファイル・ディレクトリになりうるので、区別すると取りこぼす側に倒れる。
 
 symlink（mode 120000）は、パスによらず差分のどこかに現れたら止める。`skills/<new>` や
 `agents/<dir>` に skill・agent を含むディレクトリへの link を足すと、ファイル名が一致しないまま

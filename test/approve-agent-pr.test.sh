@@ -318,6 +318,13 @@ ck_linkmap() {  # deploy's link map: entries of dot/ and of a touched dot/<dir>/
   reset_state; files_of dot/nvim/init.lua; rm "$state/dirs/$sha/dot/nvim.json"; aap "$1"; refused
 }
 
+ck_case() {  # a target or dot/ spelled in another case (one file on a case-insensitive FS)
+  local p
+  for p in BIN/lib/new.sh Githooks/pre-commit bin/Deploy.sh Bin/Wrap RC/bashrc Dot/Git/config Dot/newtool/x; do
+    reset_state; files_of "$p"; aap "$1"; refused && grep -qF "$p" "$tmp/err" || { echo "  (case $p)"; return 1; }
+  done
+}
+
 ck_fail_closed() {  # what the gate cannot read or recognise refuses
   local pat f
   for pat in dot 'dot/*.service' 'src/*/Makefile'; do
@@ -338,7 +345,7 @@ ck_fail_closed() {  # what the gate cannot read or recognise refuses
   done
 }
 
-checks="ck_happy ck_inputs ck_ref ck_actor ck_pr ck_human ck_head_race ck_review_response ck_b_gates ck_base_moved ck_targets ck_linkmap ck_fail_closed"
+checks="ck_happy ck_inputs ck_ref ck_actor ck_pr ck_human ck_head_race ck_review_response ck_b_gates ck_base_moved ck_targets ck_linkmap ck_case ck_fail_closed"
 for c in $checks; do
   if "$c" "$repo/.github/scripts/approve-agent-pr.sh"; then echo "ok: $c"
   else echo "FAIL: $c rc=$rc log=$(cat "$tmp/log") err=$(cat "$tmp/err")"; fail=1; fi
@@ -436,8 +443,11 @@ expect_broken nodismissresp '&& aap_dismiss "$nwo" "$pr" "$review_id" "The revie
 expect_broken nopostbyhand '; an approval may have been recorded: check #$pr and dismiss it by hand"' '"' ck_review_response
 expect_broken_lib nolinkmap 'cmp -s "$aap_scratch/base-names" "$aap_scratch/head-names"' 'true' ck_linkmap
 expect_broken_lib nosubdir 'dot/*/*) d="${p#dot/}"; dirs+=("dot/${d%%/*}") ;;' 'dot/*/*) ;;' ck_linkmap
-expect_broken_lib notopdir 'case "$p" in dot/*) dirs+=(dot) ;; esac' ':' ck_linkmap
+expect_broken_lib notopdir '      dot/*) dirs+=(dot) ;;' '      dot/*) ;;' ck_linkmap
 expect_broken_lib nodirsfile 'done <"$aap_scratch/dirs"' 'done </dev/null' ck_linkmap
+expect_broken_lib nocaseexact 'exact) if [ "${p,,}" = "${t,,}" ]' 'exact) if [ "$p" = "$t" ]' ck_case
+expect_broken_lib nocaseprefix 'prefix) if [[ "${p,,}" == "${t,,}"* ]]' 'prefix) if [[ "$p" == "$t"* ]]' ck_case
+expect_broken_lib nocasedot 'if [[ "${p,,}" == dot/* ]]; then' 'if false; then' ck_case
 expect_broken_lib nonamesuffix '([^A-Za-z0-9_.-]|$)' '' ck_happy
 expect_broken nodotrcrefuse 'if [ "${#aap_reasons[@]}" -ne 0 ]; then' 'if false; then' ck_targets
 
