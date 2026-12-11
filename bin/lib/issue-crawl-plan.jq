@@ -7,8 +7,7 @@
 # written. Arguments:
 #   token   the random token the prompt ends with: a plan that does not echo it
 #           was made from a truncated prompt
-#   groups  the candidate groups, each {number, state, delegated, subs}, where
-#           subs is the full list of its sub-issue numbers
+#   groups  the candidate groups, each {number, state, delegated}
 #   obs     the recent observations, each {number, parent} (parent: number|null)
 #
 # Rules (a plan is all or nothing):
@@ -29,7 +28,7 @@ def _int: type == "number" and . == floor and . > 0;
 def _ctrl: test("[\u0000-\u0008\u000b-\u001f\u007f]");
 def _title_ok:
   type == "string" and length >= 1 and length <= 120
-  and (test("[\n\r]") | not) and (_ctrl | not) and (test("^\\s*$") | not);
+  and (test("[\n\r\t]") | not) and (_ctrl | not) and (test("^\\s*$") | not);
 def _body_ok:
   type == "string" and length <= 10000 and (_ctrl | not)
   and test("(^|\n)## 共通する根本原因[ \t]*(\n|$)")
@@ -62,7 +61,6 @@ def plan_errors($token; $groups; $obs):
     elif $plan.input_end != $token then ["plan: input_end does not echo the token (truncated prompt?)"]
     else
       ($plan.operations | to_entries) as $ops
-      | ($ops | map(.value.op)) as $kinds
       | [ $ops[] | .key as $i | .value | _shape_errors($i)[] ] as $shape
       | if $shape != [] then $shape
         else

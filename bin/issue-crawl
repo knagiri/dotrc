@@ -22,8 +22,9 @@
 #               dot/claude/crawler/cluster-prompt.md, and get back a plan of
 #               operations (attach / create / merge / set_body). The agent
 #               only judges: it runs with no tool at all (claude: --tools "";
-#               agy: every tool kind denied), in an empty dir, without the
-#               gh token env. The plan is validated in full
+#               agy: read_file / write_file / mcp / command denied, and
+#               search_web only forbidden by the prompt), in an empty dir,
+#               without the gh token env. The plan is validated in full
 #               (bin/lib/issue-crawl-plan.jq) and written through
 #               gh-issue-group only if no operation breaks a rule
 #   3. follow   judged on the PRs of the group's newest `group-<N>-<stamp>`
@@ -293,6 +294,24 @@ done <<<"$leftovers"
 # the global allow list (which grants gh-issue-group), and agy -p runs commands
 # outside its allow list without asking, so neither may be handed a write path.
 
+# cluster_exit_error <agent> <rc> <stderr-file> <result-text> <raw-file> <head|tail>
+# -- report a non-zero agent exit: the end of stderr, or when that is empty the
+# result text and then the head/tail of the raw stdout (an error envelope is
+# printed there); rc 124 / 137 (timeout, then its kill) name the timeout.
+cluster_exit_error() {
+  local agent="$1" rc="$2" err="$3" res="$4" raw="$5" side="$6" msg why=""
+  msg="$(tail -n 3 "$err" | tr '\n' ' ')"
+  if [ -z "${msg//[[:space:]]/}" ]; then
+    msg="$res"
+    if [ -z "${msg//[[:space:]]/}" ]; then
+      if [ "$side" = head ]; then msg="$(head -c 300 "$raw")"; else msg="$(tail -c 300 "$raw")"; fi
+      msg="$(printf '%s' "$msg" | tr '\n' ' ')"
+    fi
+  fi
+  case "$rc" in 124|137) why=" (timeout after ${cluster_timeout}s)" ;; esac
+  echo "error: cluster: $agent exited $rc$why: $msg" >&2
+}
+
 # cluster_agent_run <agent> <model> <prompt-file> <plan-out> -- run the agent
 # on the prompt in an empty dir, with the caller's agent markers, the tmux pane
 # and the gh token env removed (AGENT_QUEUE_IGNORE=1 keeps it out of the
@@ -313,13 +332,14 @@ cluster_agent_run() {
         --tools "" --no-session-persistence --disable-slash-commands --strict-mcp-config --no-chrome \
         --permission-mode dontAsk --output-format json --json-schema "$schema" \
         <"$prompt_file" >"$raw" 2>"$err" ) || rc=$?
-    [ "$rc" = 0 ] || { echo "error: cluster: claude exited $rc: $(tail -n 3 "$err" | tr '\n' ' ')" >&2; return 1; }
+    [ "$rc" = 0 ] || { cluster_exit_error claude "$rc" "$err" "$(jq -r '.result? // empty | strings' "$raw" 2>/dev/null | head -c 300)" "$raw" head; return 1; }
     jq -e 'select(.type == "result" and .is_error != true) | .structured_output | objects' "$raw" >"$out" 2>/dev/null \
       || { echo "error: cluster: claude returned no plan: $(head -c 300 "$raw" | tr '\n' ' ')" >&2; return 1; }
   else
     # agy has only read_file and run_command (plus write and MCP) that touch the
-    # machine; all are denied. search_web cannot be denied: the prompt forbids
-    # it, and the data it could leak is what this pass already holds. The
+    # machine; all are denied. search_web cannot be denied: only the prompt
+    # forbids it, so a residual risk remains: data of the private issue repo
+    # could leave as a search query. The
     # prompt goes in on stdin (stream-json): an argv prompt stops at the
     # kernel's 128 KiB per-argument limit, and agy would have to be allowed
     # read_file to page through a file instead.
@@ -329,7 +349,7 @@ cluster_agent_run() {
     ( cd "$cdir/cwd" && "${envp[@]}" timeout -k 30 "$cluster_timeout" agy --sandbox --disable-slash-commands \
         --settings "$deny" --model "$model" --input-format stream-json --output-format stream-json \
         --json-schema "$schema" <"$cdir/input.ndjson" >"$raw" 2>"$err" ) || rc=$?
-    [ "$rc" = 0 ] || { echo "error: cluster: agy exited $rc: $(tail -n 3 "$err" | tr '\n' ' ')" >&2; return 1; }
+    [ "$rc" = 0 ] || { cluster_exit_error agy "$rc" "$err" "$(jq -rs '[.[] | select(.event == "result")] | last | .result? // empty | tostring' "$raw" 2>/dev/null | head -c 300)" "$raw" tail; return 1; }
     jq -s -e '[.[] | select(.event == "result")] | last | .result | select(.status == "SUCCESS")
         | .structured_output | objects' "$raw" >"$out" 2>/dev/null \
       || { echo "error: cluster: agy returned no plan: $(tail -c 300 "$raw" | tr '\n' ' ')" >&2; return 1; }
@@ -341,16 +361,24 @@ cluster_agent_run() {
 # write; every failure is reported through act (failed=1) and the rest goes on,
 # except within one merge (see below).
 cluster_apply() {
-  local plan="$1" cand="$2" i op g t title out num s ok
+  local plan="$1" cand="$2" i op g t title out num s ok n_ops order subs_raw
   local -a obsn subs moved
-  [ "$(jq '.operations | length' "$plan")" -gt 0 ] || { echo "cluster: nothing to change"; return 0; }
+  # Read the count and the execution order before the first write: a jq failure
+  # here must not look like "nothing to change" or end in zero operations run.
+  n_ops="$(jq '.operations | length' "$plan")" \
+    || { echo "error: cluster: cannot read the plan" >&2; return 1; }
+  [ "$n_ops" -gt 0 ] || { echo "cluster: nothing to change"; return 0; }
+  order="$(jq -r '.operations | to_entries
+    | sort_by({create: 0, attach: 1, merge: 2, set_body: 3}[.value.op]) | .[].key' "$plan")" \
+    || { echo "error: cluster: cannot read the plan" >&2; return 1; }
   cluster_wrote=1
   # The list is read on fd 3 so that no command run below can eat it from stdin.
   while read -r i <&3; do
     [ -n "$i" ] || continue
     op="$(jq -r --argjson i "$i" '.operations[$i].op' "$plan")"
     mapfile -t obsn < <(jq -r --argjson i "$i" '.operations[$i].observations[]' "$plan")
-    jq -r --argjson i "$i" '.operations[$i].body' "$plan" >"$cdir/body-$i.md"
+    jq -r --argjson i "$i" '.operations[$i].body' "$plan" >"$cdir/body-$i.md" \
+      || { echo "error: cluster: cannot write the body of operation $i; skipped" >&2; failed=1; continue; }
     case "$op" in
       create)
         title="$(jq -r --argjson i "$i" '.operations[$i].title' "$plan")"
@@ -375,7 +403,9 @@ cluster_apply() {
         # close what it held as leftovers).
         s="$(jq -r --argjson i "$i" '.operations[$i].source_group' "$plan")"
         t="$(jq -r --argjson i "$i" '.operations[$i].target_group' "$plan")"
-        mapfile -t subs < <(jq -r --argjson s "$s" '.[] | select(.number == $s) | .sub_issues[].number' "$cand")
+        # Checked: an unreadable list must not look like a source with no sub-issues, which would close it.
+        subs_raw="$(jq -r --argjson s "$s" '.[] | select(.number == $s) | .sub_issues[].number' "$cand")" || { echo "error: cluster: cannot read the sub-issues of #$s; merge into #$t skipped, #$s left open" >&2; failed=1; continue; }
+        subs=(); [ -z "$subs_raw" ] || mapfile -t subs <<<"$subs_raw"
         ok=1; moved=()
         for n in "${subs[@]}"; do
           if act "cluster: merge #$s into #$t: detach #$n" gh-issue-group detach "$n"; then moved+=("$n")
@@ -394,8 +424,7 @@ cluster_apply() {
         g="$(jq -r --argjson i "$i" '.operations[$i].group' "$plan")"
         act "cluster: set body of group #$g" gh-issue-group set-body "$g" "$cdir/body-$i.md" ;;
     esac
-  done 3< <(jq -r '.operations | to_entries
-    | sort_by({create: 0, attach: 1, merge: 2, set_body: 3}[.value.op]) | .[].key' "$plan")
+  done 3<<<"$order"
 }
 
 # cluster <prompt-file> -- step 2 outside --dry-run. Returns 1 after printing
@@ -450,7 +479,7 @@ cluster() {
   cluster_agent_run "$agent" "$model" "$cdir/prompt" "$cdir/plan.json" || return 1
 
   errs="$(jq -r -L "$here/lib" --arg token "$token" \
-      --slurpfile g <(jq -c 'map({number, state, delegated, subs: [.sub_issues[].number]})' "$cdir/cand.json") \
+      --slurpfile g <(jq -c 'map({number, state, delegated})' "$cdir/cand.json") \
       --slurpfile o <(jq -c 'map({number, parent})' "$cdir/obs.json") \
       'include "issue-crawl-plan"; plan_errors($token; $g[0]; $o[0])[]' "$cdir/plan.json")" \
     || { echo "error: cluster: cannot validate the plan" >&2; return 1; }
