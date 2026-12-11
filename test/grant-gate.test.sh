@@ -486,11 +486,16 @@ check_enc_path() {
 # gg_scan's own argument checks, called directly (a bad argument becomes a reason).
 gg_reasons_of() {  # gg_reasons_of <lib> <gg_scan args...> -> the reasons, one per line
   # <lib> is the real lib or a mutant's copy, so the path is not constant.
-  # shellcheck source=bin/lib/grant-gate.sh disable=SC2154
-  ( set -euo pipefail; . "$1"; shift; gg_fetch_file() { return 1; }
-    rc=0; gg_scan "$@" 2>&1 || rc=$?
-    if [ "$rc" -ne 0 ]; then echo "rc=$rc"; exit 0; fi
-    printf '%s\n' ${gg_reasons[@]+"${gg_reasons[@]}"} )
+  # gg_scan is a bare statement under set -e, as in its caller. That needs a child
+  # bash: a subshell inherits "errexit ignored" from any `if` / `||` / `!` context
+  # around the call (the checks run inside `if`), so set -e in it would do nothing.
+  # A nonzero status of the child becomes an "rc=<n>" line.
+  local out rc=0
+  out="$(bash -c 'set -euo pipefail; . "$1"; shift; gg_fetch_file() { return 1; }
+    gg_scan "$@" 2>&1
+    printf "%s\n" ${gg_reasons[@]+"${gg_reasons[@]}"}' _ "$@")" || rc=$?
+  [ "$rc" -eq 0 ] || out="rc=$rc"
+  printf '%s\n' "$out"
 }
 check_gg_args() {
   local lib="$1/grant-gate.sh" good="$fix/unrelated/diff" r r1
@@ -555,6 +560,8 @@ mutant nofmextract check_allowed_tools 's/^    NR == 1 { l = \$0;/    NR == 1 { 
   's/END { if (!open) exit 3; if (!closed) exit 2 }/END { }/'
 # gg_scan's argument checks, each replaced by a no-op (a check split over two lines
 # keeps its second line, which then runs after `true ||`)
+# a command failing inside gg_scan must reach the caller's set -e (check_gg_args runs gg_scan bare)
+mutant gg_scan_fails check_gg_args 's/^  gg_reasons=()$/  false; gg_reasons=()/'
 mutant noargcount check_gg_args 's/^  if \[ \$# -ne 5 \]; then/  if false; then/'
 mutant nobasehex check_gg_args 's/\[\[ "\$gg_base" =~ \^\[0-9a-f\]{40}\$ \&\& /[[ /'
 mutant noheadhex check_gg_args 's/ \&\& "\$gg_head" =~ \^\[0-9a-f\]{40}\$ \]\]/ ]]/'
