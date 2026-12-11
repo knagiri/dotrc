@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# dotrc-config-template -- print the latest commented-out template for dotrc's
+# machine-local config file (${XDG_CONFIG_HOME:-$HOME/.config}/dotrc/config)
+# to stdout.
+#
+# Usage: dotrc-config-template [-h|--help]
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+usage: dotrc-config-template [-h|--help]
+
+Print the latest commented-out template for ${XDG_CONFIG_HOME:-$HOME/.config}/dotrc/config
+to stdout.
+EOF
+}
+
+if [ $# -gt 0 ]; then
+  case "$1" in
+    -h|--help)
+      if [ $# -gt 1 ]; then
+        echo "dotrc-config-template: unexpected argument: $2" >&2
+        usage >&2
+        exit 1
+      fi
+      usage
+      exit 0
+      ;;
+    *)
+      echo "dotrc-config-template: unknown argument: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+fi
+
+here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+# shellcheck source=bin/lib/agent-role.sh
+. "$here/lib/agent-role.sh"
+# shellcheck source=bin/lib/agent-quota-config.sh
+. "$here/lib/agent-quota-config.sh"
+
+cat <<'EOF'
+# dotrc machine-local configuration
+# Path: ${XDG_CONFIG_HOME:-$HOME/.config}/dotrc/config (untracked)
+#
+# Format: one KEY=value per line.
+# - Blank lines and lines starting with '#' are ignored.
+# - Values are taken literally after the first '=' (no quoting or expansion).
+# - Uncomment a line (remove the leading '# ') to override its builtin default.
+# - Non-empty same-named environment variables take precedence over this file.
+# - Run `dotrc-config-template` to inspect the latest defaults.
+
+# --- Issue repository --------------------------------------------------------
+# Required by agent issue commands (no builtin default).
+# Set to a private GitHub repository in OWNER/NAME format.
+# ISSUE_REPO=
+
+# --- Agent role & model routing ----------------------------------------------
+EOF
+agent_role_config_template
+printf '\n# --- Agent quota thresholds --------------------------------------------------\n'
+agent_quota_config_template

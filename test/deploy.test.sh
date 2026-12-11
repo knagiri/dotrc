@@ -536,4 +536,106 @@ check "deploy.sh builds bin/agent-queue and replaces legacy bin/claude-queue wit
        && [ -L "$lrepo/bin/claude-queue" ] && [ "$(readlink "$lrepo/bin/claude-queue")" = "agent-queue" ]
      then echo 0; else echo 1; fi)"
 
+# --- Case M: dotrc/config template creation ----------------------------------
+# Created with commented-out defaults (mode 600) only when absent, honouring
+# XDG_CONFIG_HOME; re-runs never touch an existing file. A failing generator
+# leaves no empty/partial file behind.
+mrepo="$sandbox/mrepo"
+mkdir -p "$mrepo/bin/lib" "$mrepo/rc" "$mrepo/dot/example"
+: >"$mrepo/rc/bashrc"
+: >"$mrepo/dot/example/file"
+cp "$src" "$mrepo/bin/deploy.sh"
+cp "$here/../bin/dotrc-config-template" "$mrepo/bin/dotrc-config-template"
+cp "$here/../bin/lib/dotrc-config.sh" "$mrepo/bin/lib/dotrc-config.sh"
+cp "$here/../bin/lib/agent-role.sh" "$mrepo/bin/lib/agent-role.sh"
+cp "$here/../bin/lib/agent-quota-config.sh" "$mrepo/bin/lib/agent-quota-config.sh"
+chmod +x "$mrepo/bin/deploy.sh" "$mrepo/bin/dotrc-config-template"
+mrepo="$(cd "$mrepo" && pwd -P)"
+
+home_m="$sandbox/home_m"; mkdir -p "$home_m"
+stderr_m1="$sandbox/stderr_m1"
+run_capture_stderr "$mrepo/bin/deploy.sh" "$home_m" "$stderr_m1"; rc_m1=$?
+mcfg="$home_m/.config/dotrc/config"
+check "a missing dotrc/config is created, mode 600, with all 3 config systems commented out" \
+  "$(if [ "$rc_m1" -eq 0 ] && [ "$(stat -c %a "$mcfg" 2>/dev/null)" = 600 ] \
+       && grep -qF "deploy.sh: created $mcfg" "$stderr_m1" \
+       && grep -qx '# ISSUE_REPO=' "$mcfg" \
+       && grep -qE '^# AGENT_DEFAULT=.+' "$mcfg" \
+       && grep -qE '^# AGENT_ROLE_DELEGATE=.+' "$mcfg" \
+       && grep -qE '^# AGENT_MODEL_CLAUDE_HEAVY=.+' "$mcfg" \
+       && grep -qE '^# AGENT_QUOTA_WEEKLY_HIGH_PCT=.+' "$mcfg" \
+       && ! grep -qE '^[[:space:]]*[^#[:space:]]' "$mcfg"
+     then echo 0; else echo 1; fi)"
+
+# Reading the generated template as-is falls back to builtin defaults and treats
+# ISSUE_REPO as unset (exit 1).
+check "the generated template leaves builtin defaults intact and ISSUE_REPO unset" \
+  "$(if sandboxed "$home_m" env \
+         -u ISSUE_REPO -u AGENT_DEFAULT -u AGENT_ROLE_DELEGATE -u AGENT_MODEL_CLAUDE_HEAVY \
+         -u AGENT_QUOTA_WEEKLY_HIGH_PCT \
+         bash -c '
+           . "$1/bin/lib/dotrc-config.sh"
+           . "$1/bin/lib/agent-role.sh"
+           . "$1/bin/lib/agent-quota-config.sh"
+           rc=0; dotrc_config ISSUE_REPO >/dev/null 2>&1 || rc=$?
+           [ "$rc" -eq 1 ] || exit 1
+           [ "$(agent_default_agent)" = "claude" ] || exit 1
+           [ "$(dotrc_config AGENT_ROLE_DELEGATE "$(agent_role_default DELEGATE)")" = "inherit" ] || exit 1
+           [ "$(agent_resolve_model claude heavy)" = "opus" ] || exit 1
+           qdef="$(agent_quota_default AGENT_QUOTA_WEEKLY_HIGH_PCT)"
+           [ "$(dotrc_config AGENT_QUOTA_WEEKLY_HIGH_PCT "$qdef")" = "$qdef" ] || exit 1
+         ' _ "$mrepo"
+     then echo 0; else echo 1; fi)"
+
+# XDG_CONFIG_HOME moves the created file.
+home_m_xdg="$sandbox/home_m_xdg"; xdg_m="$sandbox/xdg_m"
+mkdir -p "$home_m_xdg" "$xdg_m"
+stderr_m_xdg="$sandbox/stderr_m_xdg"
+sandboxed "$home_m_xdg" env XDG_CONFIG_HOME="$xdg_m" "$mrepo/bin/deploy.sh" >/dev/null 2>"$stderr_m_xdg"; rc_m_xdg=$?
+check "XDG_CONFIG_HOME places the initial dotrc/config under XDG_CONFIG_HOME" \
+  "$(if [ "$rc_m_xdg" -eq 0 ] \
+       && [ -f "$xdg_m/dotrc/config" ] && [ "$(stat -c %a "$xdg_m/dotrc/config" 2>/dev/null)" = 600 ] \
+       && [ ! -e "$home_m_xdg/.config/dotrc/config" ] \
+       && grep -qF "deploy.sh: created $xdg_m/dotrc/config" "$stderr_m_xdg"
+     then echo 0; else echo 1; fi)"
+
+# Re-running never overwrites an existing config file.
+printf 'ISSUE_REPO=owner/hand-edited\n' >"$mcfg"
+stderr_m2="$sandbox/stderr_m2"
+run_capture_stderr "$mrepo/bin/deploy.sh" "$home_m" "$stderr_m2"
+check "a re-run leaves an existing dotrc/config untouched" \
+  "$(if [ "$(cat "$mcfg")" = 'ISSUE_REPO=owner/hand-edited' ] \
+       && ! grep -qF "deploy.sh: created $mcfg" "$stderr_m2"
+     then echo 0; else echo 1; fi)"
+
+# Discrimination control: without the absence check, the existing config is overwritten.
+sed 's|^    if \[ ! -e "${__dotrc_config}" \] && \[ ! -L "${__dotrc_config}" \]; then$|    if true; then|' \
+  "$mrepo/bin/deploy.sh" >"$mrepo/bin/deploy-clobber-cfg.sh"
+chmod +x "$mrepo/bin/deploy-clobber-cfg.sh"
+check "the dotrc/config clobber control really differs from deploy.sh" \
+  "$(if ! cmp -s "$mrepo/bin/deploy.sh" "$mrepo/bin/deploy-clobber-cfg.sh"; then echo 0; else echo 1; fi)"
+run "$mrepo/bin/deploy-clobber-cfg.sh" "$home_m"
+check "without the absence check, an existing dotrc/config would be overwritten" \
+  "$(if ! grep -qx 'ISSUE_REPO=owner/hand-edited' "$mcfg" && grep -qx '# ISSUE_REPO=' "$mcfg"
+     then echo 0; else echo 1; fi)"
+
+# Generator failure leaves no empty or corrupt file behind.
+mfail="$sandbox/mfail"
+mkdir -p "$mfail/bin/lib" "$mfail/rc" "$mfail/dot/example"
+: >"$mfail/rc/bashrc"
+: >"$mfail/dot/example/file"
+cp "$src" "$mfail/bin/deploy.sh"
+cp "$here/../bin/lib/dotrc-config.sh" "$mfail/bin/lib/dotrc-config.sh"
+printf '#!/usr/bin/env bash\necho partial\nexit 1\n' >"$mfail/bin/dotrc-config-template"
+chmod +x "$mfail/bin/deploy.sh" "$mfail/bin/dotrc-config-template"
+mfail="$(cd "$mfail" && pwd -P)"
+home_m_fail="$sandbox/home_m_fail"; mkdir -p "$home_m_fail"
+stderr_m_fail="$sandbox/stderr_m_fail"
+run_capture_stderr "$mfail/bin/deploy.sh" "$home_m_fail" "$stderr_m_fail"
+leftover_tmp="$(find "$home_m_fail/.config/dotrc" -maxdepth 1 -name '.config.*' 2>/dev/null)"
+check "a failing template generator leaves no dotrc/config or temp file behind" \
+  "$(if [ ! -e "$home_m_fail/.config/dotrc/config" ] && [ -z "$leftover_tmp" ] \
+       && grep -qF "deploy.sh: failed to generate $home_m_fail/.config/dotrc/config" "$stderr_m_fail"
+     then echo 0; else echo 1; fi)"
+
 exit "$fail"
