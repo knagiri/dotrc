@@ -102,14 +102,24 @@ gh_mise_main_root() {
 # gh_mise <gh args...> -- what the wrappers call wherever they used to run `gh`.
 # gh's exit code is propagated unchanged through both branches, which
 # dot/claude/rules/issue-workflow.md §2 relies on for gh-issue-file.
+# GH_REPO is removed from gh's environment: gh takes it as -R for every command
+# that would otherwise use the repo of its cwd, `{owner}/{repo}` in `gh api`
+# included, so a GH_REPO the caller happens to carry (e.g. a session started
+# with GH_REPO pointed at another repo) would make a wrapper read -- or merge --
+# a PR of that repo instead of the one gh_mise runs in. A wrapper that means
+# another repo names it with -R. GH_HOST stays: with it set, gh refuses a cwd
+# whose remotes are on another host rather than retargeting the call.
 gh_mise() {
   if [ -z "$gh_mise_dir" ]; then
     echo "gh_mise: no directory set; call gh_mise_use first" >&2
     return 1
   fi
-  if command -v mise >/dev/null 2>&1; then
-    MISE_ENV=gh mise exec -C "$gh_mise_dir" -- gh "$@"
-  else
-    ( cd "$gh_mise_dir" && exec gh "$@" )
-  fi
+  (
+    unset GH_REPO
+    if command -v mise >/dev/null 2>&1; then
+      MISE_ENV=gh mise exec -C "$gh_mise_dir" -- gh "$@"
+    else
+      cd "$gh_mise_dir" && exec gh "$@"
+    fi
+  )
 }

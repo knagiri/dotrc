@@ -20,7 +20,10 @@ allowlist にどう載せるかは `dot/claude/rules/claude-settings.md`「gh �
 `bin/` の gh ラッパーはすべて `bin/lib/gh-mise.sh` を source し、`MISE_ENV=gh` を付けた 1 回の
 `mise exec` で書き込み用の個人 PAT を載せて gh を呼ぶ。PAT を shell の env に置かないのは設計上の
 意図で、理由は `bin/lib/gh-mise.sh` のヘッダと `dotrc/docs/design/claude-tmux-worktree.md`
-「委譲先の env と token」にある。`gh-issue-file` の設計理由（起票経路を 1 つに絞る理由）は
+「委譲先の env と token」にある。同じ呼び出しで呼び出し元の `GH_REPO` を gh へ渡さない。gh は
+`GH_REPO` を `-R` 相当に使う（`gh api` の `{owner}/{repo}` も含む）ので、別 repo を指す `GH_REPO` を
+持った session から呼ぶと、ラッパーが cwd の repo ではなくその repo の PR を読み、merge まで張りうる
+ため。別 repo を対象にするラッパーは `-R` で明示する。`gh-issue-file` の設計理由（起票経路を 1 つに絞る理由）は
 `docs/design/agent-issue-workflow.md` にある。
 
 ## grant を最小化するためにラッパーを置く
