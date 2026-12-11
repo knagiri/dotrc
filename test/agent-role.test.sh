@@ -111,8 +111,8 @@ call_model() {
   done
   [ "${1-}" = "--" ] && shift
   out="$(env \
-    -u AGENT_MODEL_CLAUDE_HEAVY -u AGENT_MODEL_CLAUDE_STANDARD -u AGENT_MODEL_CLAUDE_LIGHT \
-    -u AGENT_MODEL_AGY_HEAVY -u AGENT_MODEL_AGY_STANDARD -u AGENT_MODEL_AGY_LIGHT \
+    -u AGENT_MODEL_CLAUDE_ULTRA -u AGENT_MODEL_CLAUDE_HEAVY -u AGENT_MODEL_CLAUDE_STANDARD -u AGENT_MODEL_CLAUDE_LIGHT \
+    -u AGENT_MODEL_AGY_ULTRA -u AGENT_MODEL_AGY_HEAVY -u AGENT_MODEL_AGY_STANDARD -u AGENT_MODEL_AGY_LIGHT \
     "${env_args[@]}" \
     bash -c '. "$1"; shift; agent_resolve_model "$@"' _ "$lib" "$@" 2>"$tmp/err")"
   rc=$?
@@ -120,6 +120,9 @@ call_model() {
 }
 
 rm -f "$cfg"
+
+call_model -- claude ultra
+expect "claude ultra defaults to fable" 0 "fable"
 
 call_model -- claude heavy
 expect "claude heavy defaults to opus" 0 "opus"
@@ -130,14 +133,17 @@ expect "claude standard defaults to sonnet" 0 "sonnet"
 call_model -- claude light
 expect "claude light defaults to haiku" 0 "haiku"
 
+call_model -- agy ultra
+expect "agy ultra defaults to gemini-4-carbon-high" 0 "gemini-4-carbon-high"
+
 call_model -- agy heavy
 expect "agy heavy defaults to gemini-4-neon-high" 0 "gemini-4-neon-high"
 
 call_model -- agy standard
-expect "agy standard defaults to gemini-4-carbon-high" 0 "gemini-4-carbon-high"
+expect "agy standard defaults to gemini-4-neon-medium" 0 "gemini-4-neon-medium"
 
 call_model -- agy light
-expect "agy light defaults to gemini-4-carbon-low" 0 "gemini-4-carbon-low"
+expect "agy light defaults to gemini-4-hydrogen-medium" 0 "gemini-4-hydrogen-medium"
 
 call_model -- claude opus
 expect "concrete claude model passes through verbatim" 0 "opus"
@@ -145,9 +151,25 @@ expect "concrete claude model passes through verbatim" 0 "opus"
 call_model -- agy gemini-4-neon-xhigh
 expect "concrete agy model passes through verbatim" 0 "gemini-4-neon-xhigh"
 
-printf '%s\n' 'AGENT_MODEL_CLAUDE_HEAVY=fable' 'AGENT_MODEL_AGY_HEAVY=gemini-4-neon-xhigh' >"$cfg"
+printf '%s\n' \
+  'AGENT_MODEL_CLAUDE_ULTRA=fable-next' \
+  'AGENT_MODEL_CLAUDE_HEAVY=fable' \
+  'AGENT_MODEL_AGY_ULTRA=gemini-4-carbon-xhigh' \
+  'AGENT_MODEL_AGY_HEAVY=gemini-4-neon-xhigh' >"$cfg"
+call_model -- claude ultra
+expect "config overrides claude ultra tier" 0 "fable-next"
+
+call_model AGENT_MODEL_CLAUDE_ULTRA=fable-env -- claude ultra
+expect "env overrides config for claude ultra tier" 0 "fable-env"
+
 call_model -- claude heavy
 expect "config overrides claude heavy tier" 0 "fable"
+
+call_model -- agy ultra
+expect "config overrides agy ultra tier" 0 "gemini-4-carbon-xhigh"
+
+call_model AGENT_MODEL_AGY_ULTRA=gemini-4-carbon-env -- agy ultra
+expect "env overrides config for agy ultra tier" 0 "gemini-4-carbon-env"
 
 call_model -- agy heavy
 expect "config overrides agy heavy tier" 0 "gemini-4-neon-xhigh"
