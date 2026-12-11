@@ -1,7 +1,7 @@
-# One pass of claude-queue's unattended upkeep: reconcile the queue DB, wake the
+# One pass of agent-queue's unattended upkeep: reconcile the queue DB, wake the
 # sessions whose watched PR has news, then hibernate sessions idle past the
 # threshold (stop the process, keep the work open). Paired with
-# claude-queue-watch.timer.
+# agent-queue-watch.timer.
 #
 # `deploy.sh` symlinks dot/systemd-user/* into ~/.config/systemd/user, so this
 # file is not templated at deploy time and the repo path below is written out in
@@ -13,24 +13,26 @@
 # shell's: ~/.bashrc returns early for non-interactive shells, so the
 # dotrc bin directory it appends is never on the PATH here. The pass needs
 # `claude` (agents, stop, resume), `tmux`, `gh`, `mise` (the token path of
-# bin/lib/gh-mise.sh) on it as well.
+# bin/lib/gh-mise.sh) on it as well. ~/.local/bin is also where `agy`
+# (Antigravity CLI) is installed; the pass finds live agy sessions by reading
+# /proc rather than by running `agy`.
 #
 # KillMode is left at its default (control-group), which kills whatever the
 # service started when it exits. The pass starts nothing long-lived: reading
 # and stopping start no daemon (measured with an empty config dir: `claude
 # agents --json` and `claude stop` added no `claude daemon run` process), and
 # waking a session only ever launches into a tmux server or a claude daemon
-# that is already running, skipping it otherwise (internal/prwatch Deliver).
+# that is already running, skipping it otherwise (internal/deliver Deliver).
 #
 # Requires `loginctl enable-linger <user>` to run while logged out.
 
 [Unit]
-Description=claude-queue watch: reconcile and hibernate idle Claude Code sessions
+Description=agent-queue watch: reconcile and hibernate idle agent sessions
 
 [Service]
 Type=oneshot
 Environment=PATH=%h/ghq/github.com/knagiri/dotrc/bin:%h/.local/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=%h/ghq/github.com/knagiri/dotrc/bin/claude-queue watch
+ExecStart=%h/ghq/github.com/knagiri/dotrc/bin/agent-queue watch
 # Each interactive stop waits up to 10s for the session to leave the
 # `claude agents` listing, so a pass over many idle sessions takes a while; it
 # should still never pile up behind the next tick.

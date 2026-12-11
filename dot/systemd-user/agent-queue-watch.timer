@@ -1,4 +1,4 @@
-# Run claude-queue watch every few minutes. Each run is one pass and exits;
+# Run agent-queue watch every few minutes. Each run is one pass and exits;
 # nothing stays resident.
 #
 # Passes do not overlap because systemd does not start a oneshot service
@@ -7,10 +7,10 @@
 # Enable with:
 #   loginctl enable-linger "$USER"
 #   systemctl --user daemon-reload
-#   systemctl --user enable --now claude-queue-watch.timer
+#   systemctl --user enable --now agent-queue-watch.timer
 
 [Unit]
-Description=claude-queue watch every 3 minutes
+Description=agent-queue watch every 3 minutes
 
 [Timer]
 OnBootSec=2min
