@@ -102,6 +102,13 @@ deploy 後の frontmatter（grant）が増える。repo に symlink は無いの
 判定したファイル数は呼び出し側が差分とは別に得た件数と照合する。大きな差分の diff media type の挙動
 （打ち切り・件数上限・エラー）は公式 docs に記述が無く、200 でファイルが欠ける可能性を排除できないため。
 
+呼び出し側が差分を渡すときの要件は 2 つある。base 側は PR の `baseRefOid` ではなく base branch の現在の
+tip で読む。`baseRefOid` は base が進んでも更新されない snapshot なので、head が新しい base を merge した
+うえで base 側の frontmatter 変更を戻すと、snapshot 起点の compare ではその file が無変更に見えて漏れる。
+差分は `gh pr diff`（SHA を取れない）ではなく SHA 固定の `compare/<tip>...<head>`（three-dot）で取る。
+three-dot は merge base 起点なので merge が持ち込む範囲と同じになり、判定した diff と固定する head が
+同じ commit にそろう。
+
 `bin/lib/grant-gate.sh` が見るのは settings ファイルと frontmatter と symlink だけである。`bin/` の
 allowlist 済み wrapper の本体、スクリプトに書いた `--permission-mode` / `--allowedTools`、hook の実体、
 deploy の link map の変更は通る。dotrc では approve 用ワークフローがこのうち dotrc 固有の対象を別に拒否し

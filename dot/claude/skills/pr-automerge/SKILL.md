@@ -136,7 +136,7 @@ PR の中身を判定しない。
       `bin/gh-request-approval` のヘッダの Exit codes）。終了コードと stderr の 1 行を
       手順 4 / 5 の報告に書く。`ok` でなければ実行せず、その値を報告に書く。
    2. `gh-automerge <PR> <HEAD_SHA>` を実行する（clean 拒否のときだけ同じ SHA 固定の `gh pr merge --merge` へ
-      fallback する）。exit 1 / 6 / 7 なら auto-merge は設定されていないので、人の merge に戻す旨を手順 5 で
+      fallback する）。非 0（exit 1 / 6 / 7 と `gh pr merge` が返す他の非 0）なら auto-merge は設定されていないので、人の merge に戻す旨を手順 5 で
       報告する。
    **撃つ前に、PR 本文が現在の HEAD と整合しているかを確かめる。** 本文は PR 作成時点の状態を
    記述しており、`pr-review-loop` の修正役は diff だけを直して本文には触れない。修正 commit が入っていなくても、
@@ -185,7 +185,7 @@ PR の中身を判定しない。
    （`MERGED`。`--auto` の即時成立でも手順 2 の fallback でも同じ値になる）か。「有効化済み」と
    決め打ちで書くと、後者に達した場合に報告文が実際の結果を表せない。
 5. **停止・報告**（auto-merge を有効化しなかった場合）: 停止理由（手順 0 のゲート、手順 1 の CI の
-   fail とその cancelled のみ切り分け、手順 2 の `gh-automerge` の exit 1（PR を読めない）・exit 6（head 不一致）・
+   fail とその cancelled のみ切り分け、手順 2 の `gh-automerge` の exit 1（引数不正・PR を読めない・`gh pr merge` の失敗。stderr で見分ける）・exit 6（head 不一致）・
    exit 7（review を必須にする rule が無い・読めない）、手順 3 の `NOT_TERMINAL`）と残課題、`<APPROVE_GATE>` と
    `gh-request-approval` の結果を箇条書きで要約し、
    **session の最終メッセージとして出力**する。PR は開いたまま、PR への投稿はしない（人間が引き取る）。

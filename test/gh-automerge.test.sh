@@ -23,9 +23,9 @@ stub="$work/stub"; mkdir -p "$stub"
 HEAD=2222222222222222222222222222222222222222
 
 # gh stub.
-# `pr view` prints what the wrapper's --jq would produce: the "<baseRefName> <head>" line
-# (GH_BASEREF, default main; GH_HEAD; GH_VIEW_EXTRA, if set, is appended as a third field;
-# GH_VIEW_FAIL=1: the call fails).
+# `pr view` builds the JSON {baseRefName: $GH_BASEREF (default main), headRefOid: $GH_HEAD}, fails
+# if --json asks for any other field, and prints the wrapper's own --jq filter evaluated on it
+# (GH_VIEW_EXTRA, if set, is appended as a third field; GH_VIEW_FAIL=1: the call fails).
 # `api repos/{owner}/{repo}/rules/branches/<baseRefName>?per_page=100` prints $GH_RULES (default: one
 # pull_request rule with count 1 and dismiss true); GH_RULES_FAIL=1: the call fails. Only that exact
 # endpoint for $GH_BASEREF exists; each call is appended to $GH_RULES_LOG.
@@ -39,7 +39,16 @@ DEFAULT_RULES='[{"type":"deletion"},{"type":"pull_request","parameters":{"requir
 case "$1 $2" in
   "pr view")
     [ "${GH_VIEW_FAIL:-0}" = 1 ] && { echo "HTTP 500" >&2; exit 1; }
-    echo "${GH_BASEREF-main} $GH_HEAD${GH_VIEW_EXTRA:+ $GH_VIEW_EXTRA}"
+    fields=""; filter=""; shift 2
+    while [ $# -gt 0 ]; do
+      case "$1" in --json) fields="$2"; shift 2 ;; --jq) filter="$2"; shift 2 ;; *) shift ;; esac
+    done
+    for f in ${fields//,/ }; do
+      case "$f" in baseRefName|headRefOid) ;; *) echo "gh stub: unknown --json field: $f" >&2; exit 1 ;; esac
+    done
+    json="$(jq -n --arg b "${GH_BASEREF-main}" --arg h "$GH_HEAD" '{baseRefName:$b,headRefOid:$h}')"
+    out="$(jq -r "$filter" <<<"$json")" || exit 1
+    echo "$out${GH_VIEW_EXTRA:+ $GH_VIEW_EXTRA}"
     exit 0 ;;
   "pr merge")
     printf '[%s]\n' "$@" >>"$GH_MERGE_LOG"
@@ -118,8 +127,8 @@ check_view_null() {
   RUN_ENV=(GH_HEAD=null); refused1 "$1" "unexpected head commit"
   local r=$?; RUN_ENV=(); return $r
 }
-# A third field (e.g. an older stub or --jq that still prints changedFiles) must not
-# be glued onto the head.
+# A third field (e.g. a --jq that still prints changedFiles) must refuse the read,
+# not be silently dropped.
 check_view_extra() {
   RUN_ENV=(GH_VIEW_EXTRA=1); refused1 "$1" "unexpected head commit"
   local r=$?; RUN_ENV=(); return $r
@@ -262,6 +271,7 @@ mutant nopin check_unrelated 's/ --match-head-commit "\$head_oid" "\$pr" 2>/ "$p
 mutant nopin_fallback check_fallback_pin 's/^gh_mise pr merge --merge --match-head-commit "\$head_oid" "\$pr"$/gh_mise pr merge --merge "$pr"/'
 mutant noviewfail check_view_fail 's/|| read_refuse "could not read the base branch and head commit/|| true "could not read the base branch and head commit/'
 mutant nooid check_view_null 's/^\[\[ "\${head_oid:-}" =~ .* \\$/true \\/'
+mutant badquery check_unrelated 's/\\(\.headRefOid)/\\(.headRefName)/'
 mutant noextra check_view_extra 's/ \&\& -z "\${extra:-}" \]\]/ ]]/'
 mutant nobranch_check check_bad_branch 's/^\[\[ "\${base_ref:-}" =~ .* \\$/true \\/'
 mutant readexit7 check_view_fail 's/^  exit 1$/  exit 7/'

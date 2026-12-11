@@ -487,7 +487,10 @@ check_enc_path() {
 gg_reasons_of() {  # gg_reasons_of <lib> <gg_scan args...> -> the reasons, one per line
   # <lib> is the real lib or a mutant's copy, so the path is not constant.
   # shellcheck source=bin/lib/grant-gate.sh disable=SC2154
-  ( set +u; . "$1"; shift; gg_fetch_file() { return 1; }; gg_scan "$@" 2>&1; printf '%s\n' "${gg_reasons[@]}" )
+  ( set -euo pipefail; . "$1"; shift; gg_fetch_file() { return 1; }
+    rc=0; gg_scan "$@" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then echo "rc=$rc"; exit 0; fi
+    printf '%s\n' ${gg_reasons[@]+"${gg_reasons[@]}"} )
 }
 check_gg_args() {
   local lib="$1/grant-gate.sh" good="$fix/unrelated/diff" r r1
@@ -594,7 +597,7 @@ mutant pipe_into_awk check_big_body "s/gg_frontmatter <<<\"\\\$gg_c\"/printf '%s
 mutant nodeleted check_deleted_skill \
   's/^  if \[ "\$gg_f_deleted" -eq 1 \] || \[ -z "\$new" \]; then/  if false; then/'
 # A deleted file is stopped by the deleted branch, the path mismatch and the failing
-# head-side fetch; only removing all three lets it merge.
+# head-side fetch; only removing all three lets it pass.
 mutant nodeleted_all check_deleted_skill_stops \
   's/^  if \[ "\$gg_f_deleted" -eq 1 \] || \[ -z "\$new" \]; then/  if false; then/' \
   's/^  if \[ "\$gg_f_renamed" -eq 1 \] || \[ "\$old" != "\$new" \]; then/  if false; then/' \
