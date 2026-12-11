@@ -103,7 +103,7 @@ idle であることの検査は孤児でも変えない。
 ## 休眠の運用
 
 常駐する claude プロセスは 1 本あたり数百 MB を使い、閉じられずに残った session が数十本になると
-十数 GB を占める。`systemd-user` の timer（`claude-queue-watch.timer`）が数分おきに `claude-queue watch`
+十数 GB を占める。`systemd-user` の timer（`agent-queue-watch.timer`）が数分おきに `agent-queue watch`
 を 1 回起動し、しばらく動いていない session のプロセスを止めてメモリを返す。止めても作業は open のまま
 gone として一覧に残り、resume すれば同じ session id で戻る。
 
