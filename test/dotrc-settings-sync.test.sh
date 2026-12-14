@@ -628,10 +628,10 @@ check "migrate claude --source: replaces symlink with real file, preserves track
 # Re-running migrate with --source on already-migrated target refuses; without --source delegates to sync.
 run_sync migrate --repo "$env_repo" --source "$saved_src" claude >/dev/null 2>&1
 rc_dup=$?
-run_sync migrate --repo "$env_repo" claude >/dev/null 2>&1
+run_sync migrate --repo "$env_repo" claude >"$tmp/mig_idem.out" 2>"$tmp/mig_idem.err"
 rc_idem=$?
-check "migrate re-run: refuses --source when already migrated, delegates to sync without --source" \
-  "$([ "$rc_dup" -ne 0 ] && [ "$rc_idem" -eq 0 ] && echo 0 || echo 1)"
+check "migrate re-run: refuses --source when already migrated, delegates to sync without --source and emits no stdout" \
+  "$([ "$rc_dup" -ne 0 ] && [ "$rc_idem" -eq 0 ] && [ ! -s "$tmp/mig_idem.out" ] && echo 0 || echo 1)"
 
 # 8b. Claude symlink without --source
 new_env "mig_claude_sym"
@@ -642,10 +642,11 @@ mkdir -p "$env_home/.claude"
 ln -s "$env_repo/dot/claude/settings.json" "$env_home/.claude/settings.json"
 run_sync migrate --repo "$env_repo" claude >"$tmp/mig_cs.out" 2>"$tmp/mig_cs.err"
 rc=$?
-check "migrate claude symlink (no --source): replaces symlink with real file and empty overlay" \
+check "migrate claude symlink (no --source): replaces symlink with real file, empty overlay, and prints {} on stdout" \
   "$([ "$rc" -eq 0 ] \
      && [ -f "$env_home/.claude/settings.json" ] && [ ! -L "$env_home/.claude/settings.json" ] \
      && json_eq "$env_cfg/dotrc/claude-settings.local.json" '{}' \
+     && json_eq "$tmp/mig_cs.out" '{}' \
      && echo 0 || echo 1)"
 
 # 8c. Agy real-file migration with git log history union
@@ -756,10 +757,11 @@ printf '{"permissions":{"allow":["Bash(dup *)","Bash(dup *)"]}}\n' >"$env_repo/d
 mkdir -p "$env_home/.claude" "$env_cfg/dotrc"
 ln -s "$tmp/does-not-exist.json" "$env_home/.claude/settings.json"
 printf '{"preExisting": true}\n' >"$env_cfg/dotrc/claude-settings.local.json"
-run_sync migrate --repo "$env_repo" claude 2>"$tmp/mig_broken.err"
+run_sync migrate --repo "$env_repo" claude >"$tmp/mig_broken.out" 2>"$tmp/mig_broken.err"
 rc_br=$?
-check "migrate broken symlink: warns, replaces with real file, preserves pre-existing overlay" \
+check "migrate broken symlink: warns, replaces with real file, preserves pre-existing overlay, and emits no stdout" \
   "$([ "$rc_br" -eq 0 ] \
+     && [ ! -s "$tmp/mig_broken.out" ] \
      && grep -q 'broken symlink' "$tmp/mig_broken.err" \
      && [ -f "$env_home/.claude/settings.json" ] && [ ! -L "$env_home/.claude/settings.json" ] \
      && jq -e '.preExisting == true and .permissions.allow == ["Bash(dup *)", "Bash(dup *)"]' "$env_home/.claude/settings.json" >/dev/null 2>&1 \
@@ -785,10 +787,11 @@ check "migrate agy git --follow: subtracts element from before file rename" \
 # Fresh machine migrate (no live file at all)
 new_env "mig_fresh"
 printf '{"theme": "dark"}\n' >"$env_repo/dot/claude/settings.json"
-run_sync migrate --repo "$env_repo" claude >/dev/null 2>&1
+run_sync migrate --repo "$env_repo" claude >"$tmp/mig_fresh.out" 2>"$tmp/mig_fresh.err"
 rc_fr=$?
-check "migrate fresh machine (absent live): creates real live, empty overlay, and state" \
+check "migrate fresh machine (absent live): creates real live, empty overlay, and state, and emits no stdout" \
   "$([ "$rc_fr" -eq 0 ] \
+     && [ ! -s "$tmp/mig_fresh.out" ] \
      && [ -f "$env_home/.claude/settings.json" ] && [ "$(file_perm "$env_home/.claude/settings.json")" = "600" ] \
      && json_eq "$env_cfg/dotrc/claude-settings.local.json" '{}' \
      && [ -f "$env_state/dotrc/claude-settings/last_common.json" ] \
@@ -993,6 +996,97 @@ check "migrate git show failure: warns with revision and error and continues wit
   "$([ "$rc_mgsf" -eq 0 ] \
      && grep -q 'failed to read historical revision' "$tmp/mig_gsf.err" \
      && json_eq "$env_cfg/dotrc/claude-settings.local.json" '{"localKey":"keep"}' && echo 0 || echo 1)"
+
+# Corrupt symlink target aborts migrate exit 1, creates pre-migrate-corrupt backup, leaves live/state untouched.
+new_env "mig_corrupt_sym"
+printf '{"theme": "dark"}\n' >"$env_repo/dot/claude/settings.json"
+mkdir -p "$env_home/.claude"
+corrupt_sym_target="$tmp/mig_corrupt_sym/broken-target.json"
+printf '{invalid-json' >"$corrupt_sym_target"
+ln -s "$corrupt_sym_target" "$env_home/.claude/settings.json"
+run_sync migrate --repo "$env_repo" claude >"$tmp/mig_csym.out" 2>"$tmp/mig_csym.err"
+rc_mcs=$?
+mcs_backups=("$env_state/dotrc/claude-settings"/backup-pre-migrate-corrupt-*.json)
+check "migrate corrupt symlink target: backs up, reports detail, aborts exit 1 without updating live or state" \
+  "$([ "$rc_mcs" -ne 0 ] \
+     && [ ! -s "$tmp/mig_csym.out" ] \
+     && grep -q 'symlink target is not valid JSON' "$tmp/mig_csym.err" \
+     && [ -f "${mcs_backups[0]}" ] && cmp -s "$corrupt_sym_target" "${mcs_backups[0]}" \
+     && [ "$(file_perm "${mcs_backups[0]}")" = "600" ] \
+     && [ -L "$env_home/.claude/settings.json" ] \
+     && [ "$(readlink "$env_home/.claude/settings.json")" = "$corrupt_sym_target" ] \
+     && [ ! -e "$env_cfg/dotrc/claude-settings.local.json" ] \
+     && [ ! -e "$env_state/dotrc/claude-settings/last_common.json" ] \
+     && [ ! -e "$env_state/dotrc/claude-settings/last_generated.json" ] \
+     && echo 0 || echo 1)"
+
+# Corrupt existing real live file aborts migrate exit 1, creates pre-migrate-corrupt backup, leaves live/state untouched.
+new_env "mig_corrupt_real"
+printf '{"theme": "dark"}\n' >"$env_repo/dot/claude/settings.json"
+mkdir -p "$env_home/.claude"
+printf '[1, 2]\n' >"$env_home/.claude/settings.json"
+cp "$env_home/.claude/settings.json" "$tmp/mig_creal_before"
+run_sync migrate --repo "$env_repo" claude >"$tmp/mig_creal.out" 2>"$tmp/mig_creal.err"
+rc_mcr=$?
+mcr_backups=("$env_state/dotrc/claude-settings"/backup-pre-migrate-corrupt-*.json)
+check "migrate corrupt real live file: backs up, reports detail, aborts exit 1 without updating live or state" \
+  "$([ "$rc_mcr" -ne 0 ] \
+     && [ ! -s "$tmp/mig_creal.out" ] \
+     && grep -q 'existing live file is not valid JSON' "$tmp/mig_creal.err" \
+     && grep -q 'expected JSON object, found array' "$tmp/mig_creal.err" \
+     && [ -f "${mcr_backups[0]}" ] && cmp -s "$tmp/mig_creal_before" "${mcr_backups[0]}" \
+     && [ "$(file_perm "${mcr_backups[0]}")" = "600" ] \
+     && [ -f "$env_home/.claude/settings.json" ] && [ ! -L "$env_home/.claude/settings.json" ] \
+     && cmp -s "$env_home/.claude/settings.json" "$tmp/mig_creal_before" \
+     && [ ! -e "$env_cfg/dotrc/claude-settings.local.json" ] \
+     && [ ! -e "$env_state/dotrc/claude-settings/last_common.json" ] \
+     && [ ! -e "$env_state/dotrc/claude-settings/last_generated.json" ] \
+     && echo 0 || echo 1)"
+
+# Invalid output from json_merge / json_subtract reports error detail to stderr and aborts exit 1.
+new_env "json_op_invalid"
+printf '{"theme": "dark"}\n' >"$env_repo/dot/claude/settings.json"
+run_sync sync --repo "$env_repo" claude 2>/dev/null
+cp "$env_state/dotrc/claude-settings/last_generated.json" "$tmp/joi_lg_before"
+real_jq="$(command -v jq)"
+stub_jq_merge="$tmp/stub-jq-merge"
+mkdir -p "$stub_jq_merge"
+cat >"$stub_jq_merge/jq" <<EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do
+  if [[ "\$arg" == *"deep_merge("* ]]; then
+    printf '[1, 2]\n'
+    exit 0
+  fi
+done
+exec "$real_jq" "\$@"
+EOF
+chmod +x "$stub_jq_merge/jq"
+PATH="$stub_jq_merge:$PATH" run_sync sync --repo "$env_repo" claude 2>"$tmp/joi_merge.err"
+rc_jm=$?
+
+printf '{"theme": "dark", "local": 1}\n' >"$env_home/.claude/settings.json"
+stub_jq_sub="$tmp/stub-jq-sub"
+mkdir -p "$stub_jq_sub"
+cat >"$stub_jq_sub/jq" <<EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do
+  if [[ "\$arg" == *"subtract_val("* ]]; then
+    printf 'null\n'
+    exit 0
+  fi
+done
+exec "$real_jq" "\$@"
+EOF
+chmod +x "$stub_jq_sub/jq"
+PATH="$stub_jq_sub:$PATH" run_sync sync --repo "$env_repo" claude 2>"$tmp/joi_sub.err"
+rc_js=$?
+check "json_merge / json_subtract validation failure: prints detail to stderr and aborts exit 1" \
+  "$([ "$rc_jm" -eq 1 ] && [ "$rc_js" -eq 1 ] \
+     && grep -q 'merge output is not a valid JSON object (expected JSON object, found array)' "$tmp/joi_merge.err" \
+     && grep -q 'subtract output is not a valid JSON object (expected JSON object, found null)' "$tmp/joi_sub.err" \
+     && cmp -s "$env_state/dotrc/claude-settings/last_generated.json" "$tmp/joi_lg_before" \
+     && echo 0 || echo 1)"
 
 # ---------------------------------------------------------------------------
 # 9. Discrimination controls (mutants must fail the assertions they guard)

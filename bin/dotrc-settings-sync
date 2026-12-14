@@ -457,16 +457,25 @@ drift_warnings($overlay[0]; $lc[0]; $nc[0]; $has_lc),
 container_mismatch_warnings($overlay[0]; $nc[0]; [])
 EOF
 
+validate_generated_json() {
+  local op="$1" out_file="$2"
+  local target="${t_name:-unknown}"
+  if ! is_json_object "$out_file"; then
+    echo "dotrc-settings-sync: [$target] ${op} output is not a valid JSON object ($(describe_json_object_error "$out_file"))" >&2
+    return 1
+  fi
+}
+
 json_merge() {
   local common_file="$1" local_file="$2" out_file="$3"
   jq --slurpfile common "$common_file" --slurpfile local "$local_file" -n "$JQ_MERGE" >"$out_file" || return 1
-  is_json_object "$out_file" || return 1
+  validate_generated_json "merge" "$out_file"
 }
 
 json_subtract() {
   local live_file="$1" bases_file="$2" out_file="$3"
   jq --slurpfile live "$live_file" --slurpfile bases "$bases_file" -n "$JQ_SUBTRACT" >"$out_file" || return 1
-  is_json_object "$out_file" || return 1
+  validate_generated_json "subtract" "$out_file"
 }
 
 emit_warnings() {
@@ -719,10 +728,6 @@ sync_target() {
       fi
 
       json_merge "$common_file" "$effective_overlay" "$merged_file" || exit 1
-      if ! is_json_object "$merged_file"; then
-        echo "dotrc-settings-sync: [$target] generated JSON validation failed ($(describe_json_object_error "$merged_file"))" >&2
-        exit 1
-      fi
 
       # Stage generated live file in the target directory before final hash check.
       local live_dir
@@ -928,10 +933,6 @@ migrate_target() {
 
     json_merge "$existing_overlay" "$captured_file" "$effective_overlay" || exit 1
     json_merge "$common_file" "$effective_overlay" "$merged_file" || exit 1
-    if ! is_json_object "$merged_file"; then
-      echo "dotrc-settings-sync: [$target] generated JSON validation failed ($(describe_json_object_error "$merged_file"))" >&2
-      exit 1
-    fi
 
     local live_dir
     live_dir="$(dirname "$t_live")" || exit 1
