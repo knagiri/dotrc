@@ -37,7 +37,7 @@ MCP を含む）。読むものはすべてこのプロンプトの末尾に入�
    2 つあれば、小さいほうを `source_group`、大きいほうを `target_group` にする。呼び出し元が
    source の sub-issue をすべて target へ移し、target の本文を `body` に置き換え、source を
    閉じる。source は open なグループに限る
-4. **`set_body`**（`group`, `body`）: `attach` で束ね方が変わったグループの本文を書き直す
+4. **`set_body`**（`group`, `body`）: この計画で `attach` か `merge` の先になったグループの本文を書き直す（`merge` 単体で完結するなら `merge` の `body` で足りる）
 
 制約:
 

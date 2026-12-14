@@ -147,7 +147,7 @@ crawler が見ないので、人が close する。close の成立条件の限�
   一部だけ allow」も書けない。`--sandbox` 下の `agy` では gh が認証できない。したがって agent には
   書き込み経路を一切渡さない。crawler が観測とグループを読み、乱数マーカーで囲んだ信頼できない
   入力としてプロンプトに入れ、agent は tool なし（`claude` は `--tools ""`、`agy` は
-  `read_file`・`write_file`・`mcp`・`command` をすべて deny）、空の作業 dir、gh の token と repo の env なしで
+  `read_file`・`write_file`・`mcp`・`command`・`read_url`・`execute_url`・`download_url` をすべて deny）、空の作業 dir、gh の token と repo の env なしで
   操作の計画（`attach` / `create` / `merge` / `set_body`）を JSON で返す。crawler はその計画を
   書き込み前に全件検証し（`bin/lib/issue-crawl-plan.jq`）、1 件でも違反があれば何も書かない。
   `merge` は sub-issue の付け替えと元グループの close を 1 つにまとめた操作で、付け替えが 1 件でも
