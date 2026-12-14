@@ -24,7 +24,7 @@ scratch ディレクトリを cwd にし、許可ルール無し・auto mode で
 ## 直し方
 
 `bin/lib/agy-skills-sync.sh` を新設し、`bin/deploy.sh` から `~/.gemini/config/skills/` へ実ファイルの
-再帰コピー（ソース内 symlink も `-L` で実体化、各ディレクトリ直下に `.dotrc-agy-generated` マーカー配置）
+再帰コピー（ソース内 symlink も `-L` で実体化、各 skill ディレクトリ直下に `.dotrc-agy-generated` マーカー配置）
 として同期する方式へ切り替えた。旧 deploy 由来の `<src-dir>` 配下を指す symlink は移行・prune し、
 手置きのディレクトリ／ファイルおよび外部 symlink は警告して保護する。
 

@@ -79,8 +79,10 @@ merge して終わりにすると、repo 上は正しいのにホーム側は未
 入っていれば追記しない）。ガードはマーカー文字列の一致しか見ないので、既存ブロックが
 （checkout パスの変更等で）別の checkout を指していても「入っている」と判定して追記を
 skip する。その場合 `deploy.sh` は stderr に一言出す（`already in ...; skipped (it may
-point at another checkout)`）ので、黙って乖離することは無い。Go が入っている環境では
-agent-queue の `make install` は再実行のたびに走る。
+point at another checkout)`）ので、黙って乖離することは無い。`~/.gemini/config/skills/`
+配下の `.dotrc-agy-generated` 付きディレクトリは再実行のたびに丸ごと削除・再生成されるため
+生成コピーへの手編集は失われ、マーカー無しの手置きエントリや外部 symlink は警告を出して
+skip される。Go が入っている環境では agent-queue の `make install` は再実行のたびに走る。
 
 ガードが入る前に再実行した環境には、DOTRC ブロックが重複したまま残っていることがある。
 ガードは既存の重複を掃除しないので（ホームのファイルを書き換える話なのでスクリプトには

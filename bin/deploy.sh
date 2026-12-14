@@ -120,7 +120,8 @@ fi
 if [ -f "${REPO_DIR}/bin/lib/agy-skills-sync.sh" ] && [ -d "${__dotfiles_path}/claude/skills" ]; then
     # shellcheck source=bin/lib/agy-skills-sync.sh
     . "${REPO_DIR}/bin/lib/agy-skills-sync.sh"
-    agy_sync_skills "${__dotfiles_path}/claude/skills" "${HOME}/.gemini/config/skills"
+    agy_sync_skills "${__dotfiles_path}/claude/skills" "${HOME}/.gemini/config/skills" \
+        || echo "deploy.sh: some Antigravity skills failed to sync (see above)" >&2
 fi
 
 # mise: trust this checkout's configs, including those of every worktree under

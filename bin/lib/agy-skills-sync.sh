@@ -75,10 +75,10 @@ agy_skill_link_under_src() {
   done
   base="$(basename "$cand")"
   if [ "$base" = "." ] || [ "$base" = ".." ] || [ "$cand" = "/" ]; then
-    resolved="$(cd "$cand" 2>/dev/null && pwd -P)" || return 1
+    resolved="$(CDPATH='' cd -P -- "$cand" 2>/dev/null && pwd -P)" || return 1
   else
     parent="$(dirname "$cand")"
-    parent_real="$(cd "$parent" 2>/dev/null && pwd -P)" || return 1
+    parent_real="$(CDPATH='' cd -P -- "$parent" 2>/dev/null && pwd -P)" || return 1
     resolved="${parent_real}/${base}"
   fi
   src_prefix="${src_real%/}/"
@@ -92,9 +92,9 @@ agy_skill_link_under_src() {
 # Copy <src-skill-dir> into a temporary directory beside <dst-skill-dir>,
 # dereferencing symlinks and preserving permissions, write the generated
 # marker, then replace <dst-skill-dir>. Returns 0 on success, 1 on failure
-# without removing an existing <dst-skill-dir> if copying fails.
+# without losing an existing <dst-skill-dir>.
 agy_install_skill_dir() {
-  local src_entry="$1" dst="$2" dst_dir="$3" name="$4" tmp_dir
+  local src_entry="$1" dst="$2" dst_dir="$3" name="$4" tmp_dir backup_dir=""
   tmp_dir="$(mktemp -d "${dst_dir}/.${name}.tmp.XXXXXX")" || {
     echo "agy-skills-sync: failed to create temp dir for $dst" >&2
     return 1
@@ -106,23 +106,36 @@ agy_install_skill_dir() {
     echo "agy-skills-sync: failed to copy $src_entry to $dst; skipped" >&2
     return 1
   fi
-  if [ -L "$dst" ]; then
-    if ! rm -f -- "$dst"; then
+  if [ -L "$dst" ] || [ -e "$dst" ]; then
+    backup_dir="$(mktemp -d "${dst_dir}/.${name}.bak.XXXXXX")" || {
       rm -rf -- "$tmp_dir"
-      echo "agy-skills-sync: failed to remove legacy symlink $dst" >&2
+      echo "agy-skills-sync: failed to create backup dir for $dst" >&2
       return 1
-    fi
-  elif [ -e "$dst" ]; then
-    if ! rm -rf -- "$dst"; then
+    }
+    if ! mv -- "$dst" "${backup_dir}/old"; then
       rm -rf -- "$tmp_dir"
-      echo "agy-skills-sync: failed to remove previous $dst" >&2
+      rmdir -- "$backup_dir" 2>/dev/null || rm -rf -- "$backup_dir"
+      echo "agy-skills-sync: failed to back up previous $dst" >&2
       return 1
     fi
   fi
   if ! mv -- "$tmp_dir" "$dst"; then
     rm -rf -- "$tmp_dir"
+    if [ -n "$backup_dir" ]; then
+      if mv -- "${backup_dir}/old" "$dst"; then
+        rmdir -- "$backup_dir" 2>/dev/null || rm -rf -- "$backup_dir"
+      else
+        echo "agy-skills-sync: failed to restore backup for $dst from ${backup_dir}/old" >&2
+      fi
+    fi
     echo "agy-skills-sync: failed to move $tmp_dir to $dst" >&2
     return 1
+  fi
+  if [ -n "$backup_dir" ]; then
+    if ! rm -rf -- "$backup_dir"; then
+      echo "agy-skills-sync: failed to remove backup $backup_dir" >&2
+      return 1
+    fi
   fi
   return 0
 }
@@ -133,8 +146,14 @@ agy_sync_skills() {
   [ "$src_dir" = "/" ] || src_dir="${src_dir%/}"
   [ "$dst_dir" = "/" ] || dst_dir="${dst_dir%/}"
   [ -d "$src_dir" ] || return 0
-  src_real="$(cd "$src_dir" && pwd -P)" || return 1
-  mkdir -p "$dst_dir"
+  if ! src_real="$(CDPATH='' cd -P -- "$src_dir" 2>/dev/null && pwd -P)"; then
+    echo "agy-skills-sync: failed to resolve source dir $src_dir" >&2
+    return 1
+  fi
+  if ! mkdir -p -- "$dst_dir"; then
+    echo "agy-skills-sync: failed to create $dst_dir" >&2
+    return 1
+  fi
 
   for src_entry in "$src_dir"/*; do
     [ -d "$src_entry" ] && [ -f "${src_entry}/SKILL.md" ] || continue
@@ -168,10 +187,16 @@ agy_sync_skills() {
     fi
     if [ -L "$dst" ]; then
       if agy_skill_link_under_src "$dst" "$src_real"; then
-        rm -f -- "$dst"
+        if ! rm -f -- "$dst"; then
+          echo "agy-skills-sync: failed to prune $dst" >&2
+          rc=1
+        fi
       fi
     elif agy_skill_has_marker "$dst"; then
-      rm -rf -- "$dst"
+      if ! rm -rf -- "$dst"; then
+        echo "agy-skills-sync: failed to prune $dst" >&2
+        rc=1
+      fi
     fi
   done
 
