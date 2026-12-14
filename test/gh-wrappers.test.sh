@@ -991,10 +991,16 @@ chmod +x "$awaitstub/gh"
 install_mise_stub "$awaitstub"
 
 # Fast clocks so the state machine is exercised in ~1s, not ~10min.
-awaitenv() { env GH_AWAIT_REVIEWS_TIMEOUT=3 GH_AWAIT_REVIEWS_QUIET=1 \
-  GH_AWAIT_REVIEWS_GRACE=1 GH_AWAIT_REVIEWS_POLL=1 \
-  GH_STUB_DIR="$1" GH_STUB_COUNT="$1/.count" PATH="$awaitstub:$PATH" \
-  "$bindir/gh-await-reviews" "${@:2}"; }
+# Each fixture dir gets its own GH_AWAIT_REVIEWS_STATE_DIR so same-HEAD timeout
+# memory never leaks across independent cases sharing PR 42 / head_sha "bbb".
+awaitenv_bin() {  # awaitenv_bin <bindir> <fixture-dir> [args...]
+  env GH_AWAIT_REVIEWS_TIMEOUT=3 GH_AWAIT_REVIEWS_QUIET=1 \
+    GH_AWAIT_REVIEWS_GRACE=1 GH_AWAIT_REVIEWS_POLL=1 \
+    GH_AWAIT_REVIEWS_STATE_DIR="$2/.state" \
+    GH_STUB_DIR="$2" GH_STUB_COUNT="$2/.count" PATH="$awaitstub:$PATH" \
+    "$1/gh-await-reviews" "${@:3}"
+}
+awaitenv() { awaitenv_bin "$bindir" "$@"; }
 
 old='2020-01-01T00:00:00Z'
 
@@ -1056,20 +1062,19 @@ if [ "$rc" -eq 0 ] \
   echo "ok: gh-await-reviews settles after GRACE when no automated review runs"
 else echo "FAIL: gh-await-reviews grace rc=$rc out=$out"; fail=1; fi
 
-# Case E: a non-copilot participant (e.g. coderabbit) is tracked without any
-# pre-arrival signal, and the PR author's own comment is not tracked. The
-# wrapper's --jq already drops the author, so the fixture only carries others.
-# CRT is old for the same reason as case D.
+# Case E: a non-bot participant (e.g. a human reviewer) is tracked without any
+# pre-arrival signal, and does not populate `expected`. CRT is old for the same
+# reason as case D.
 fx="$awaitstub/e"; mkdir -p "$fx"
-printf 'CRT\t%s\nACT\tcoderabbitai\t%s\n' "$old" "$old" >"$fx/1"
+printf 'CRT\t%s\nACT\talice\t%s\n' "$old" "$old" >"$fx/1"
 out=$(awaitenv "$fx" 42 2>/dev/null); rc=$?
 if [ "$rc" -eq 0 ] \
-  && printf '%s' "$out" | grep -q '"login":"coderabbitai"' \
+  && printf '%s' "$out" | grep -q '"login":"alice"' \
   && printf '%s' "$out" | grep -q '"expected":\[\]' \
   && printf '%s' "$out" | grep -q '"expected_unknown":true' \
   && printf '%s' "$out" | grep -q '"settled":true'; then
-  echo "ok: gh-await-reviews tracks a non-copilot participant with no pre-arrival signal"
-else echo "FAIL: gh-await-reviews tracks coderabbit rc=$rc out=$out"; fail=1; fi
+  echo "ok: gh-await-reviews tracks a non-bot participant with no pre-arrival signal"
+else echo "FAIL: gh-await-reviews tracks human participant rc=$rc out=$out"; fail=1; fi
 
 # Case F: PR just created (CRT ~= now), nothing posted, no reviewer requested.
 # The floor (EXPECTED_FLOOR=90) outlives TIMEOUT=3, so an empty `expected`
@@ -1080,6 +1085,7 @@ fx="$awaitstub/f"; mkdir -p "$fx"
 printf 'CRT\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$fx/1"
 out=$(env GH_AWAIT_REVIEWS_TIMEOUT=3 GH_AWAIT_REVIEWS_QUIET=1 GH_AWAIT_REVIEWS_GRACE=1 \
   GH_AWAIT_REVIEWS_POLL=1 GH_AWAIT_REVIEWS_EXPECTED_FLOOR=90 \
+  GH_AWAIT_REVIEWS_STATE_DIR="$fx/.state" \
   GH_STUB_DIR="$fx" GH_STUB_COUNT="$fx/.count" PATH="$awaitstub:$PATH" \
   "$bindir/gh-await-reviews" 42 2>/dev/null); rc=$?
 if [ "$rc" -eq 0 ] \
@@ -1097,6 +1103,7 @@ fx="$awaitstub/g"; mkdir -p "$fx"
 printf 'CRT\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$fx/1"
 out=$(env GH_AWAIT_REVIEWS_TIMEOUT=3 GH_AWAIT_REVIEWS_QUIET=1 GH_AWAIT_REVIEWS_GRACE=1 \
   GH_AWAIT_REVIEWS_POLL=1 GH_AWAIT_REVIEWS_EXPECTED_FLOOR=1 \
+  GH_AWAIT_REVIEWS_STATE_DIR="$fx/.state" \
   GH_STUB_DIR="$fx" GH_STUB_COUNT="$fx/.count" PATH="$awaitstub:$PATH" \
   "$bindir/gh-await-reviews" 42 2>/dev/null); rc=$?
 if [ "$rc" -eq 0 ] \
@@ -1166,12 +1173,12 @@ else echo "FAIL: gh-await-reviews HEAD review settles rc=$rc out=$out"; fail=1; 
 # Case K: standalone comments carry no commit, so only those newer than the
 # HEAD commit count: the pre-push comment is dropped, the post-push one kept.
 fx="$awaitstub/k"; mkdir -p "$fx"
-pr_json '[]' '[{"author":{"login":"coderabbitai"},"createdAt":"2020-01-01T00:12:00Z"},{"author":{"login":"alice"},"createdAt":"2020-01-02T00:20:00Z"}]' >"$fx/1"
+pr_json '[]' '[{"author":{"login":"bob"},"createdAt":"2020-01-01T00:12:00Z"},{"author":{"login":"alice"},"createdAt":"2020-01-02T00:20:00Z"}]' >"$fx/1"
 out=$(awaitenv "$fx" 42 2>/dev/null); rc=$?
 if [ "$rc" -eq 0 ] \
   && printf '%s' "$out" | grep -q '"settled":true' \
   && printf '%s' "$out" | grep -q '"login":"alice"' \
-  && ! printf '%s' "$out" | grep -q 'coderabbitai' \
+  && ! printf '%s' "$out" | grep -q '"bob"' \
   && printf '%s' "$out" | grep -q '"last_activity_at":"2020-01-02T00:20:00Z"'; then
   echo "ok: gh-await-reviews counts only comments newer than the HEAD commit"
 else echo "FAIL: gh-await-reviews comment HEAD filter rc=$rc out=$out"; fail=1; fi
@@ -1197,6 +1204,7 @@ fx="$awaitstub/m"; mkdir -p "$fx"
 pr_json '[]' '[]' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$fx/1"
 out=$(env GH_AWAIT_REVIEWS_TIMEOUT=3 GH_AWAIT_REVIEWS_QUIET=1 GH_AWAIT_REVIEWS_GRACE=1 \
   GH_AWAIT_REVIEWS_POLL=1 GH_AWAIT_REVIEWS_EXPECTED_FLOOR=90 \
+  GH_AWAIT_REVIEWS_STATE_DIR="$fx/.state" \
   GH_STUB_DIR="$fx" GH_STUB_COUNT="$fx/.count" PATH="$awaitstub:$PATH" \
   "$bindir/gh-await-reviews" 42 2>/dev/null); rc=$?
 if [ "$rc" -eq 0 ] \
@@ -1204,6 +1212,190 @@ if [ "$rc" -eq 0 ] \
   && printf '%s' "$out" | grep -q '"expected_unknown":true'; then
   echo "ok: gh-await-reviews floor also runs from the HEAD commit time"
 else echo "FAIL: gh-await-reviews floor from HEAD commit rc=$rc out=$out"; fail=1; fi
+
+# Helper for extended PR JSON fixtures with custom reviewRequests and head SHA.
+# pr_json_ex <head-sha> <reviewRequests-json> <reviews-json> <comments-json>
+pr_json_ex() {
+  jq -n --arg head "$1" --argjson reqs "$2" --argjson reviews "$3" --argjson comments "$4" '
+    {author: {login: "me"}, createdAt: "2020-01-01T00:00:00Z", headRefOid: $head,
+     commits: [{oid: "aaa", committedDate: "2020-01-01T00:00:00Z"},
+               {oid: $head, committedDate: "2020-01-02T00:00:00Z"}],
+     reviewRequests: $reqs, reviews: $reviews, comments: $comments}'
+}
+
+# Case N: a known non-Copilot review bot (coderabbitai) absent from
+# reviewRequests is learned from PR history (earlier review / walkthrough
+# comment). A standalone walkthrough comment on HEAD does NOT satisfy arrival;
+# waiting continues until a HEAD-targeted review arrives (or times out).
+cr_old='{"author":{"login":"coderabbitai"},"submittedAt":"2020-01-01T00:10:00Z","commit":{"oid":"aaa"},"body":"**Actionable comments posted: 0**"}'
+cr_new='{"author":{"login":"coderabbitai"},"submittedAt":"2020-01-02T00:15:00Z","commit":{"oid":"bbb"},"body":"**Actionable comments posted: 1**"}'
+cr_walkthrough='{"author":{"login":"coderabbitai"},"createdAt":"2020-01-02T00:05:00Z","body":"<!-- This is an auto-generated comment: summarize by coderabbit.ai -->\nWalkthrough"}'
+
+aw_check_coderabbit_waits() {  # <bindir> -> 0 iff walkthrough-only times out with missing=[coderabbitai]
+  local fx="$awaitstub/n1"; rm -rf "$fx"; mkdir -p "$fx"
+  pr_json_ex bbb '[]' "[$cr_old]" "[$cr_walkthrough]" >"$fx/1"
+  local out rc
+  out=$(awaitenv_bin "$1" "$fx" 42 2>/dev/null); rc=$?
+  [ "$rc" -eq 0 ] \
+    && printf '%s' "$out" | jq -e '.timed_out == true and .settled == false and .expected_unknown == false and .missing == ["coderabbitai"] and (.expected[0] | .name == "coderabbitai" and .signal == "pr_history" and .arrived == false)' >/dev/null
+}
+if aw_check_coderabbit_waits "$bindir"; then
+  echo "ok: gh-await-reviews expects coderabbitai from PR history and does not treat walkthrough comment as arrival"
+else echo "FAIL: gh-await-reviews coderabbitai history/walkthrough"; fail=1; fi
+
+fx="$awaitstub/n2"; mkdir -p "$fx"
+pr_json_ex bbb '[]' "[$cr_old]" "[$cr_walkthrough]" >"$fx/1"
+pr_json_ex bbb '[]' "[$cr_old,$cr_new]" "[$cr_walkthrough]" >"$fx/2"
+out=$(awaitenv "$fx" 42 2>/dev/null); rc=$?
+if [ "$rc" -eq 0 ] \
+  && printf '%s' "$out" | jq -e '.settled == true and .timed_out == false and .missing == [] and (.expected[0] | .name == "coderabbitai" and .arrived == true and .at == "2020-01-02T00:15:00Z") and .last_activity_at == "2020-01-02T00:15:00Z"' >/dev/null; then
+  echo "ok: gh-await-reviews settles once coderabbitai HEAD-targeted review arrives"
+else echo "FAIL: gh-await-reviews coderabbitai arrival rc=$rc out=$out"; fail=1; fi
+
+# Case O: Copilot quota_exceeded / unable_to_review notice marks copilot
+# unavailable, removes it from missing/expected, does not count the notice as
+# review activity, and settles immediately without waiting for timeout/grace.
+cop_quota='{"author":{"login":"copilot-pull-request-reviewer"},"submittedAt":"2020-01-01T00:10:00Z","commit":{"oid":"aaa"},"body":"Copilot was unable to review this pull request because the user who requested the review has insufficient remaining quota."}'
+cop_err_head='{"author":{"login":"copilot-pull-request-reviewer"},"submittedAt":"2020-01-02T00:05:00Z","commit":{"oid":"bbb"},"body":"Copilot encountered an error and was unable to review this pull request."}'
+
+aw_check_copilot_unavail() {  # <bindir> -> 0 iff both quota and error notices settle immediately as unavailable
+  local fx1="$awaitstub/o1" fx2="$awaitstub/o2" out1 out2 rc1 rc2
+  rm -rf "$fx1" "$fx2"; mkdir -p "$fx1" "$fx2"
+  pr_json_ex bbb '[{"login":"copilot-pull-request-reviewer"}]' "[$cop_quota]" '[]' >"$fx1/1"
+  out1=$(awaitenv_bin "$1" "$fx1" 42 2>/dev/null); rc1=$?
+  pr_json_ex bbb '[]' "[$cop_err_head]" '[]' >"$fx2/1"
+  out2=$(awaitenv_bin "$1" "$fx2" 42 2>/dev/null); rc2=$?
+  [ "$rc1" -eq 0 ] && [ "$rc2" -eq 0 ] \
+    && printf '%s' "$out1" | jq -e '.settled == true and .timed_out == false and .waited_seconds < 2 and .expected == [] and .expected_unknown == false and .missing == [] and .unavailable == [{name:"copilot",reason:"quota_exceeded"}] and .observed == [] and .last_activity_at == null' >/dev/null \
+    && printf '%s' "$out2" | jq -e '.settled == true and .timed_out == false and .waited_seconds < 2 and .unavailable == [{name:"copilot",reason:"unable_to_review"}] and .observed == [] and .last_activity_at == null' >/dev/null
+}
+if aw_check_copilot_unavail "$bindir"; then
+  echo "ok: gh-await-reviews settles immediately with unavailable on Copilot quota/error notices without counting them as activity"
+else echo "FAIL: gh-await-reviews Copilot unavailable"; fail=1; fi
+
+# Case P: Copilot recovery -- after a quota notice on an earlier commit, a
+# subsequent normal review clears the unavailable status, so a newer HEAD
+# waits for Copilot again.
+cop_recovered='{"author":{"login":"copilot-pull-request-reviewer"},"submittedAt":"2020-01-01T01:00:00Z","commit":{"oid":"a2"},"body":"### 🟢 Approval recommended\n\nNo issues."}'
+fx="$awaitstub/p"; mkdir -p "$fx"
+pr_json_ex bbb '[]' "[$cop_quota,$cop_recovered]" '[]' >"$fx/1"
+out=$(awaitenv "$fx" 42 2>/dev/null); rc=$?
+if [ "$rc" -eq 0 ] \
+  && printf '%s' "$out" | jq -e '.timed_out == true and .unavailable == [] and .missing == ["copilot"]' >/dev/null; then
+  echo "ok: gh-await-reviews resumes waiting for Copilot once a normal review follows a quota notice"
+else echo "FAIL: gh-await-reviews Copilot recovery rc=$rc out=$out"; fail=1; fi
+
+# Case Q: CodeRabbit unavailable markers (rate limited / paused / skipped /
+# failed) settle immediately with unavailable; a HEAD-targeted review overrides
+# the marker and reports arrived.
+aw_check_coderabbit_unavail() {  # <bindir> -> 0 iff all 4 markers mark unavailable and HEAD review overrides
+  local pair marker reason fx out rc
+  for pair in \
+    "rate limited:rate_limited" \
+    "review paused:paused" \
+    "skip review:skipped" \
+    "failure:failed"; do
+    marker="${pair%%:*}"
+    reason="${pair#*:}"
+    fx="$awaitstub/q-${reason}"; rm -rf "$fx"; mkdir -p "$fx"
+    pr_json_ex bbb '[]' "[$cr_old]" \
+      "[{\"author\":{\"login\":\"coderabbitai\"},\"createdAt\":\"2020-01-01T00:05:00Z\",\"body\":\"<!-- This is an auto-generated comment: ${marker} by coderabbit.ai -->\"}]" >"$fx/1"
+    out=$(awaitenv_bin "$1" "$fx" 42 2>/dev/null); rc=$?
+    [ "$rc" -eq 0 ] \
+      && printf '%s' "$out" | jq -e --arg r "$reason" '.settled == true and .timed_out == false and .waited_seconds < 2 and .expected == [] and .expected_unknown == false and .missing == [] and .unavailable == [{name:"coderabbitai",reason:$r}]' >/dev/null \
+      || return 1
+  done
+  # Override: HEAD-targeted review arrived despite marker remaining in comment.
+  fx="$awaitstub/q-override"; rm -rf "$fx"; mkdir -p "$fx"
+  pr_json_ex bbb '[]' "[$cr_old,$cr_new]" \
+    '[{"author":{"login":"coderabbitai"},"createdAt":"2020-01-01T00:05:00Z","body":"<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->"}]' >"$fx/1"
+  out=$(awaitenv_bin "$1" "$fx" 42 2>/dev/null); rc=$?
+  [ "$rc" -eq 0 ] \
+    && printf '%s' "$out" | jq -e '.settled == true and .unavailable == [] and .missing == [] and (.expected[0] | .name == "coderabbitai" and .arrived == true) and .last_activity_at == "2020-01-02T00:15:00Z"' >/dev/null
+}
+if aw_check_coderabbit_unavail "$bindir"; then
+  echo "ok: gh-await-reviews detects CodeRabbit unavailable markers and lets a HEAD review override them"
+else echo "FAIL: gh-await-reviews CodeRabbit unavailable"; fail=1; fi
+
+# Case R: same-HEAD timeout memory -- a bot that does not re-review new pushes
+# times out on the 1st call for HEAD=bbb, returns immediately on the 2nd call
+# for the same HEAD (with previously_timed_out=true), still settles and reports
+# a late review if one arrives on bbb, and waits again when HEAD advances to ccc.
+aw_check_same_head_memory() {  # <bindir> -> 0 iff all 4 phases behave as designed
+  local fx="$awaitstub/r" out1 out2 out3 out4 rc1 rc2 rc3 rc4
+  rm -rf "$fx"; mkdir -p "$fx"
+  # 1st call on HEAD=bbb: waits until timeout (3s).
+  pr_json_ex bbb '[]' "[$cop_old]" '[]' >"$fx/1"
+  out1=$(awaitenv_bin "$1" "$fx" 42 2>/dev/null); rc1=$?
+  # 2nd call on same HEAD=bbb (same state dir): returns immediately (<2s).
+  rm -f "$fx/.count"
+  out2=$(awaitenv_bin "$1" "$fx" 42 2>/dev/null); rc2=$?
+  # 3rd call on same HEAD=bbb once a late review arrives: settles with arrived=true.
+  rm -f "$fx/.count"
+  pr_json_ex bbb '[]' "[$cop_old,$cop_new]" '[]' >"$fx/1"
+  out3=$(awaitenv_bin "$1" "$fx" 42 2>/dev/null); rc3=$?
+  # 4th call after HEAD advances to ccc: memory does not carry over, waits until timeout.
+  rm -f "$fx/.count"
+  pr_json_ex ccc '[]' "[$cop_old,$cop_new]" '[]' >"$fx/1"
+  out4=$(awaitenv_bin "$1" "$fx" 42 2>/dev/null); rc4=$?
+  [ "$rc1" -eq 0 ] && [ "$rc2" -eq 0 ] && [ "$rc3" -eq 0 ] && [ "$rc4" -eq 0 ] \
+    && printf '%s' "$out1" | jq -e '.timed_out == true and .waited_seconds >= 3 and .missing == ["copilot"] and .expected[0].previously_timed_out == false' >/dev/null \
+    && printf '%s' "$out2" | jq -e '.timed_out == true and .settled == false and .waited_seconds < 2 and .missing == ["copilot"] and .expected[0].previously_timed_out == true' >/dev/null \
+    && printf '%s' "$out3" | jq -e '.settled == true and .timed_out == false and .missing == [] and .expected[0].arrived == true and .last_activity_at == "2020-01-02T00:10:00Z"' >/dev/null \
+    && printf '%s' "$out4" | jq -e '.timed_out == true and .waited_seconds >= 3 and .missing == ["copilot"] and .expected[0].previously_timed_out == false' >/dev/null
+}
+if aw_check_same_head_memory "$bindir"; then
+  echo "ok: gh-await-reviews skips re-waiting a timed-out bot on the same HEAD, detects late arrival, and resets on new HEAD"
+else echo "FAIL: gh-await-reviews same-HEAD timeout memory"; fail=1; fi
+
+# Case S: CI standalone comments (github-actions) do not advance last_activity_at,
+# while PR reviews (even from github-actions, e.g. reviewdog) and human comments
+# still count.
+aw_check_ignore_ci_comment() {  # <bindir> -> 0 iff github-actions standalone comment is ignored while review/human count
+  local fx1="$awaitstub/s1" fx2="$awaitstub/s2" out1 out2 rc1 rc2
+  rm -rf "$fx1" "$fx2"; mkdir -p "$fx1" "$fx2"
+  pr_json_ex bbb '[]' '[]' '[{"author":{"login":"github-actions"},"createdAt":"2020-01-02T00:20:00Z","body":"Plan: 1 to add"}]' >"$fx1/1"
+  out1=$(awaitenv_bin "$1" "$fx1" 42 2>/dev/null); rc1=$?
+  pr_json_ex bbb '[]' '[{"author":{"login":"github-actions"},"submittedAt":"2020-01-02T00:25:00Z","commit":{"oid":"bbb"},"body":"lint finding"}]' \
+    '[{"author":{"login":"github-actions"},"createdAt":"2020-01-02T00:20:00Z","body":"Plan: 1 to add"},{"author":{"login":"alice"},"createdAt":"2020-01-02T00:21:00Z","body":"looks good"}]' >"$fx2/1"
+  out2=$(awaitenv_bin "$1" "$fx2" 42 2>/dev/null); rc2=$?
+  [ "$rc1" -eq 0 ] && [ "$rc2" -eq 0 ] \
+    && printf '%s' "$out1" | jq -e '.settled == true and .observed == [] and .last_activity_at == null' >/dev/null \
+    && printf '%s' "$out2" | jq -e '.settled == true and (.observed | map(.login) | sort) == ["alice","github-actions"] and .last_activity_at == "2020-01-02T00:25:00Z"' >/dev/null
+}
+if aw_check_ignore_ci_comment "$bindir"; then
+  echo "ok: gh-await-reviews ignores github-actions standalone comments while keeping PR reviews and human comments"
+else echo "FAIL: gh-await-reviews ignore CI comments"; fail=1; fi
+
+# Case T: humans and approval bots in reviewRequests / prior reviews are never
+# treated as expected automated review bots.
+fx="$awaitstub/t"; mkdir -p "$fx"
+pr_json_ex bbb '[{"login":"alice"}]' \
+  '[{"author":{"login":"example-approver"},"submittedAt":"2020-01-01T00:10:00Z","commit":{"oid":"aaa"},"body":"Approved"}]' '[]' >"$fx/1"
+out=$(awaitenv "$fx" 42 2>/dev/null); rc=$?
+if [ "$rc" -eq 0 ] \
+  && printf '%s' "$out" | jq -e '.settled == true and .timed_out == false and .expected == [] and .expected_unknown == true and .missing == []' >/dev/null; then
+  echo "ok: gh-await-reviews never adds humans or approval bots to expected"
+else echo "FAIL: gh-await-reviews human/approver expected rc=$rc out=$out"; fail=1; fi
+
+# Discrimination (evidence-over-guesswork §4): mutate each new guard in
+# bin/gh-await-reviews one at a time and verify its test catches it.
+aw_mutant() {  # aw_mutant <name> <sed expression> <check fn>
+  local d="$awaitstub/mutant-$1"
+  rm -rf "$d"; mkdir -p "$d"; cp -a "$bindir/." "$d/"
+  if ! mutate_file "$bindir/gh-await-reviews" "$d/gh-await-reviews" "$2"; then
+    echo "FAIL: gh-await-reviews mutant '$1': $mutate_err"; fail=1
+  elif ! { chmod +x "$d/gh-await-reviews"; "$3" "$d"; }; then
+    echo "ok: gh-await-reviews mutant '$1' is caught by $3"
+  else echo "FAIL: gh-await-reviews mutant '$1' still passes $3"; fail=1; fi
+}
+aw_mutant nocoderabbit 's/coderabbitai|//' aw_check_coderabbit_waits
+aw_mutant walkthrougharrives 's/if \[ "\$act_kind" = "review" \]; then/if true; then/' aw_check_coderabbit_waits
+aw_mutant nocopilotunavail 's/then "quota_exceeded"/then null/; s/then "unable_to_review"/then null/' aw_check_copilot_unavail
+aw_mutant unavailinact 's/select(is_unavail_event(.author.login \/\/ ""; .body \/\/ "") | not)/select(true)/g' aw_check_copilot_unavail
+aw_mutant nocr_unavail 's/then "rate_limited"/then null/' aw_check_coderabbit_unavail
+aw_mutant noprevto 's/^  \[ -r "\$sf" \] || return 0$/  return 0/' aw_check_same_head_memory
+aw_mutant noignoreci 's/select((\$ignored | index(\$cl)) == null)/select(true)/' aw_check_ignore_ci_comment
 
 # gh-await-reviews: missing / non-numeric / extra-flag arg fail (no flag passthrough).
 PATH="$awaitstub:$PATH" "$bindir/gh-await-reviews" >/dev/null 2>&1; [ $? -ne 0 ] \

@@ -3,41 +3,44 @@ set -euo pipefail
 
 # gh-await-reviews <PR#> -- block until the PR's automated reviews have settled,
 # then print a detection report as JSON. Prints the report and exits 0 even on
-# timeout: a missing reviewer is information, not an error.
+# timeout: a missing or unavailable reviewer is information, not an error.
 #
-# Waiting and tracking are different problems. We can only *wait* for a reviewer
-# detectable BEFORE it posts. In this repo Copilot's pending review does NOT
-# surface in reviewRequests (measured: empty across the whole pre-arrival window)
-# nor as a check, so today nothing is predictable and `expected` stays empty --
-# the REQ machinery below is kept as a forward-compatible hook. Everyone --
-# Copilot, CodeRabbit, claude, humans -- is knowable only after the fact, so they
-# are *tracked*: any participant other than the PR author who appears in
-# reviews/comments is recorded and resets the quiet timer. No bot/human
-# classification is attempted; gh does not expose is_bot here, and login
-# heuristics are brittle.
+# Waiting and tracking are different problems:
+# - Known automated review bots (Copilot, CodeRabbit, Codex, Gemini, Greptile,
+#   Sourcery, Qodo, plus GH_AWAIT_REVIEWS_EXTRA_BOTS) are *expected* once they
+#   appear anywhere on the PR (reviewRequests, earlier reviews, or comments).
+#   Humans, approval bots, and CI notification bots are never added to
+#   `expected`, so a human reviewer or CODEOWNERS request never stalls the loop.
+# - Everyone other than the PR author (except ignored CI standalone commenters
+#   and unavailable notices themselves) is *tracked* in `observed` and updates
+#   `last_activity_at`.
 #
 # Quiet is measured from real submittedAt/createdAt timestamps rather than from
 # when this script started, so an already-reviewed PR returns immediately.
 #
-# Only activity aimed at the current HEAD counts. Right after a fix push, the
-# PR still carries the previous commit's review, already old enough to pass the
-# quiet window; counting it would settle instantly, and the new commit's review
-# would land minutes later as a "late" review that costs the caller a whole
-# extra review round. So a review counts only when its commit.oid equals
-# headRefOid, and a standalone comment (which carries no commit) only when it
-# is newer than the HEAD commit's committedDate. headRefOid is re-read every
-# poll so a push made while waiting is followed. Presence is judged separately
-# from arrival: a Copilot review on *any* commit means this PR has Copilot, so
-# `expected` stays non-empty until a HEAD-targeted Copilot review arrives or
-# the timeout fires. A repo whose bot does not re-review new pushes therefore
-# waits out the full timeout on every call after a push; the caller treats
-# `timed_out` as information, not as a merge blocker.
+# Only activity aimed at the current HEAD counts: a review counts when its
+# commit.oid equals headRefOid, and a standalone comment when createdAt is newer
+# than the HEAD commit's committedDate. headRefOid is re-read every poll so a
+# push made while waiting is followed. For expected bots, `arrived` requires a
+# HEAD-targeted review (not merely a standalone walkthrough comment).
 #
-# An empty `expected` is ambiguous: it can mean "no review bot on this repo" or
-# "a bot is present but hasn't posted anything yet (an unpredictable reviewer
-# may still be booting)". Settling on it right after PR creation is therefore
-# unsound (see $expected_floor_s), and the report carries `expected_unknown` so
-# callers do not read `expected: []` as proof that no bot will review.
+# Unavailable bots: if a known review bot has posted a recognized inability
+# notice (e.g., Copilot quota/error notice as its latest event, or CodeRabbit's
+# rate-limited / paused / skip-review / failure comment marker) and has no
+# HEAD-targeted normal review, it is moved from `expected`/`missing` to
+# `unavailable` with a reason and does not block waiting. Unrecognized wording
+# fails safe to waiting.
+#
+# Same-HEAD timeout memory: when an expected bot times out on a HEAD SHA, that
+# (repo, PR, head_sha, bot) tuple is recorded under the state directory so later
+# calls on the same HEAD (late-review check, merge gate, post-specialist refresh)
+# do not pay the full timeout again. A late review arriving later still updates
+# `observed`/`last_activity_at` and settles normally; advancing HEAD resets the
+# memory automatically.
+#
+# An empty `expected` AND empty `unavailable` is ambiguous (`expected_unknown`):
+# it can mean "no review bot on this repo" or "an unpredictable bot hasn't
+# posted anything yet", so settling still respects $grace_s and $expected_floor_s.
 #
 # Wrapped so the reviewer agent needs no `sleep` grant. Allowlist as
 # `Bash(gh-await-reviews *)`. Requires jq (see bin/list-install.sh).
@@ -57,120 +60,273 @@ fi
 # Every gh call goes through gh_mise so the repo's mise-provided env (GH_TOKEN)
 # is loaded even in a non-interactive process; see bin/lib/gh-mise.sh.
 . "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/gh-mise.sh"
-gh_mise_use "$(gh_mise_repo_root)"
+repo_root="$(gh_mise_repo_root)"
+gh_mise_use "$repo_root"
 
 timeout_s=${GH_AWAIT_REVIEWS_TIMEOUT:-600}   # overall ceiling
 quiet_s=${GH_AWAIT_REVIEWS_QUIET:-30}        # silence after the last activity
 grace_s=${GH_AWAIT_REVIEWS_GRACE:-60}        # floor when nothing is expected and nothing posted
 poll_s=${GH_AWAIT_REVIEWS_POLL:-15}
 # Floor, measured from the later of PR creation and the HEAD commit's
-# committedDate, below which an empty `expected` may not be settled on. The HEAD
-# commit time is only a proxy for the push (a commit made well before its push
-# already satisfies the floor on arrival), so the HEAD-targeted activity filter
-# described in the header is what actually closes the post-push gap; the floor
-# just keeps a freshly pushed PR from being declared bot-free instantly. As the header comment says, Copilot's pending review never
-# surfaces in reviewRequests in this repo, so an empty `expected` never means
-# "registration hasn't finished" -- it means nothing has been observed *yet*.
-# The floor exists so the script doesn't conclude "no automated review" before
-# an unpredictable reviewer has had a realistic chance to actually post; it
-# does not guarantee `expected` fills in by the time it elapses (Copilot may
-# still stay silent), and once it elapses an empty `expected` is accepted as
-# the best available signal, not proof the ambiguity was resolved.
-#
-# Measured on a PR in another repo (dotrc's own PR history hasn't yet produced
-# one slow enough to exercise this floor): settled at 63s with an empty
-# expected/observed, yet a Copilot review landed shortly after -- i.e. 63s was
-# too short for Copilot to have posted, not evidence reviewRequests was still
-# registering.
+# committedDate, below which an empty `expected`+`unavailable` may not settle.
 expected_floor_s=${GH_AWAIT_REVIEWS_EXPECTED_FLOOR:-90}
 
+# Comma-separated list of non-review bot logins whose standalone comments (e.g.,
+# CI plan/check summaries) should not count as review activity. PR reviews from
+# these logins still count. Empty string disables exclusion.
+ignore_commenters=${GH_AWAIT_REVIEWS_IGNORE_COMMENTERS-github-actions}
+# Optional comma-separated list of additional review bot logins to treat as
+# expected reviewers when seen on a PR.
+extra_review_bots=${GH_AWAIT_REVIEWS_EXTRA_BOTS:-}
+
+# State directory for per-(repo, PR, head_sha) timeout memory.
+if [ -n "${GH_AWAIT_REVIEWS_STATE_DIR:-}" ]; then
+  state_dir="$GH_AWAIT_REVIEWS_STATE_DIR"
+elif [ -n "${CLAUDE_JOB_DIR:-}" ]; then
+  state_dir="${CLAUDE_JOB_DIR}/await-reviews-state"
+else
+  state_dir="${XDG_CACHE_HOME:-$HOME/.cache}/dotrc/gh-await-reviews"
+fi
+repo_key="$(printf '%s' "$repo_root" | cksum | awk '{print $1 "-" $2}')"
+
+# Normalize a login: lowercase and strip trailing "[bot]".
+norm_login() {
+  local s="${1,,}"
+  printf '%s' "${s%\[bot\]}"
+}
+
+# Map a login to its canonical known review-bot name, or print nothing if the
+# login is not a known automated review bot.
+known_review_bot_name() {
+  local nl
+  nl="$(norm_login "$1")"
+  [ -n "$nl" ] || return 0
+  case "$nl" in
+    *copilot*) printf 'copilot'; return 0 ;;
+    coderabbitai|chatgpt-codex-connector|gemini-code-assist|greptile-apps|sourcery-ai|qodo-merge-pro)
+      printf '%s' "$nl"; return 0 ;;
+  esac
+  if [ -n "$extra_review_bots" ]; then
+    local entry trimmed
+    local -a extra_entries=()
+    IFS=',' read -ra extra_entries <<< "$extra_review_bots"
+    for entry in "${extra_entries[@]}"; do
+      trimmed="$(printf '%s' "$entry" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+      if [ -n "$trimmed" ] && [ "$(norm_login "$trimmed")" = "$nl" ]; then
+        printf '%s' "$nl"
+        return 0
+      fi
+    done
+  fi
+}
+
+state_file_for() {  # $1 = head_sha
+  [ -n "$1" ] || return 1
+  # Sanitize SHA to safe filename characters only.
+  local safe="${1//[^A-Za-z0-9._-]/_}"
+  printf '%s/%s_pr%s_%s.timedout' "$state_dir" "$repo_key" "$pr" "$safe"
+}
+
+load_prev_timed_out() {  # $1 = head_sha; populates associative array prev_timed_out
+  prev_timed_out=()
+  local sf line
+  sf="$(state_file_for "$1")" || return 0
+  [ -r "$sf" ] || return 0
+  while IFS= read -r line; do
+    [ -n "$line" ] && prev_timed_out["$line"]=1
+  done < "$sf"
+}
+
+record_timed_out() {  # $1 = head_sha, $2... = missing bot names
+  local sha="$1"; shift
+  [ -n "$sha" ] && [ $# -gt 0 ] || return 0
+  local sf tmp
+  sf="$(state_file_for "$sha")" || return 0
+  mkdir -p "$state_dir" 2>/dev/null || return 0
+  tmp="${sf}.tmp.$$"
+  if {
+    [ -r "$sf" ] && cat "$sf"
+    printf '%s\n' "$@"
+  } | sort -u > "$tmp" 2>/dev/null; then
+    mv -f "$tmp" "$sf" 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
+  else
+    rm -f "$tmp" 2>/dev/null || true
+  fi
+}
+
 # One gh call per poll. Emits, per line:
-#   CRT<TAB><iso8601>            when the PR was created
-#   HED<TAB><sha>                headRefOid
-#   HDT<TAB><iso8601>            the HEAD commit's committedDate
-#   REQ<TAB><login>              a pending review request (pre-arrival signal)
-#   RVW<TAB><login>              someone other than the author reviewed *some* commit
-#   ACT<TAB><login><TAB><iso8601> a HEAD-targeted review, or a comment newer than
-#                                the HEAD commit, by someone other than the author
+#   CRT<TAB><iso8601>                     when the PR was created
+#   HED<TAB><sha>                         headRefOid
+#   HDT<TAB><iso8601>                     the HEAD commit's committedDate
+#   REQ<TAB><login>                       a pending review request (pre-arrival signal)
+#   RVW<TAB><login>                       someone other than the author reviewed *some* commit
+#   CMT<TAB><login>                       someone other than the author commented on the PR
+#   UNA<TAB><login><TAB><reason>          a known review bot reported inability to review
+#                                         and has no HEAD-targeted normal review
+#   ACT<TAB><login><TAB><iso8601><TAB><review|comment>
+#                                         a HEAD-targeted normal review, or a non-ignored
+#                                         comment newer than HEAD, by someone other than author
 # The HEAD commit is looked up by oid and falls back to the last listed commit.
 # An empty headRefOid / committedDate disables the corresponding filter (fail
 # open to counting everything) rather than dropping every activity.
 snapshot() {
-  gh_mise pr view "$pr" --json author,createdAt,headRefOid,commits,reviewRequests,reviews,comments --jq '
-    .author.login as $a
+  local jq_prog
+  # shellcheck disable=SC2016
+  jq_prog='
+    def norm_login: ascii_downcase | sub("\\[bot\\]$"; "");
+    def copilot_unavail:
+      ascii_downcase as $b
+      | if ($b | contains("unable to review this pull request")) and ($b | contains("insufficient remaining quota"))
+        then "quota_exceeded"
+        elif ($b | test("copilot (was|encountered an error and was) unable to review this pull request"))
+        then "unable_to_review"
+        else null end;
+    def coderabbit_unavail:
+      if contains("<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->") then "rate_limited"
+      elif contains("<!-- This is an auto-generated comment: review paused by coderabbit.ai -->") then "paused"
+      elif contains("<!-- This is an auto-generated comment: skip review by coderabbit.ai -->") then "skipped"
+      elif contains("<!-- This is an auto-generated comment: failure by coderabbit.ai -->") then "failed"
+      else null end;
+    def is_unavail_event($login; $body):
+      ($login | norm_login) as $nl
+      | if ($nl | contains("copilot")) then (($body // "") | copilot_unavail) != null
+        elif $nl == "coderabbitai" then (($body // "") | coderabbit_unavail) != null
+        else false end;
+    ($ignore | split(",") | map(gsub("^\\s+|\\s+$"; "") | norm_login) | map(select(. != ""))) as $ignored
+    | (.author.login // "") as $a
     | (.headRefOid // "") as $h
     | ((.commits // []) | ((map(select(.oid == $h)) | last) // last)) as $hc
     | (($hc // {}).committedDate // "") as $hd
     | "CRT\t" + (.createdAt // ""),
       "HED\t" + $h,
       "HDT\t" + $hd,
-      ([.reviewRequests[]?.login // empty] | .[] | "REQ\t" + .),
-      ([.reviews[]? | .author.login | select(. != $a)] | unique | .[] | "RVW\t" + .),
-      (([.reviews[]?  | select($h == "" or .commit.oid == $h)
-                      | {l: .author.login, t: .submittedAt}]
+      ([.reviewRequests[]?.login // empty] | .[] | select(. != "" and . != $a) | "REQ\t" + .),
+      ([.reviews[]? | (.author.login // "") | select(. != "" and . != $a)] | unique | .[] | "RVW\t" + .),
+      ([.comments[]? | (.author.login // "") | select(. != "" and . != $a)] | unique | .[] | "CMT\t" + .),
+      (
+        [.reviews[]? | select(((.author.login // "") | norm_login) | contains("copilot"))] as $cr
+        | [.comments[]? | select(((.author.login // "") | norm_login) | contains("copilot"))] as $cc
+        | if ($h != "" and ($cr | any((.commit.oid // "") == $h and (((.body // "") | copilot_unavail) == null))))
+          then empty
+          else (
+            [($cr[] | {login: .author.login, at: (.submittedAt // ""), reason: ((.body // "") | copilot_unavail)}),
+             ($cc[] | {login: .author.login, at: (.createdAt // ""), reason: ((.body // "") | copilot_unavail)})]
+            | sort_by([.at, (if .reason == null then 1 else 0 end)])
+            | last // empty
+            | select(.reason != null)
+            | "UNA\t" + .login + "\t" + .reason
+          ) end
+      ),
+      (
+        [.reviews[]? | select(((.author.login // "") | norm_login) == "coderabbitai")] as $rr
+        | [.comments[]? | select(((.author.login // "") | norm_login) == "coderabbitai")] as $rc
+        | if ($h != "" and ($rr | any((.commit.oid // "") == $h)))
+          then empty
+          else (
+            $rc
+            | sort_by(.createdAt // "")
+            | last // empty
+            | {login: .author.login, reason: ((.body // "") | coderabbit_unavail)}
+            | select(.reason != null)
+            | "UNA\t" + .login + "\t" + .reason
+          ) end
+      ),
+      (([.reviews[]?  | select($h == "" or (.commit.oid // "") == $h)
+                      | select((.author.login // "") != "" and (.author.login // "") != $a)
+                      | select(is_unavail_event(.author.login // ""; .body // "") | not)
+                      | {l: .author.login, t: (.submittedAt // ""), k: "review"}]
       + [.comments[]? | select($hd == "" or (.createdAt // "") > $hd)
-                      | {l: .author.login, t: .createdAt}])
-       | .[] | select(.l != $a) | "ACT\t" + .l + "\t" + (.t // ""))
+                      | select((.author.login // "") != "" and (.author.login // "") != $a)
+                      | ((.author.login // "") | norm_login) as $cl
+                      | select(($ignored | index($cl)) == null)
+                      | select(is_unavail_event(.author.login // ""; .body // "") | not)
+                      | {l: .author.login, t: (.createdAt // ""), k: "comment"}])
+       | .[] | "ACT\t" + .l + "\t" + .t + "\t" + .k)
   '
+  # Interpolate $ignore_commenters as a JSON string literal so the jq expression
+  # stays self-contained inside --jq (gh pr view has no --arg flag).
+  local ignored_json
+  ignored_json="$(jq -Rn --arg v "$ignore_commenters" '$v')"
+  gh_mise pr view "$pr" --json author,createdAt,headRefOid,commits,reviewRequests,reviews,comments \
+    --jq "(${ignored_json}) as \$ignore | ${jq_prog}"
 }
 
 started=$(date -u +%s)
-expect_copilot=0
-copilot_at=""
 created_at=""
 head_sha=""
 head_at=""
 last_ts=""
 observed=""   # "<login><TAB><ts>" per line, may repeat a login
+declare -A expected_signal=()   # bot_name -> review_request|pr_history|observed
+declare -A arrived_at=()        # bot_name -> newest HEAD review timestamp
+declare -A unavailable_reason=() # bot_name -> reason
+declare -A prev_timed_out=()    # bot_name -> 1 (from state_file for current head_sha)
 
-# jq builds the report so logins and timestamps get escaped properly and the
-# observed list is deduplicated (latest timestamp wins per login).
+# jq builds the report so logins and timestamps get escaped properly and all
+# arrays are sorted deterministically.
 emit() {  # $1 = settled|timed_out
-  printf '%s' "$observed" | jq -Rsc \
+  local exp_lines="" unavail_lines="" bot sig at_val pto
+  if [ "${#expected_signal[@]}" -gt 0 ]; then
+    for bot in "${!expected_signal[@]}"; do
+      [ -z "${unavailable_reason[$bot]:-}" ] || continue
+      sig="${expected_signal[$bot]}"
+      at_val="${arrived_at[$bot]:-}"
+      pto="false"
+      if [ -z "$at_val" ] && [ -n "${prev_timed_out[$bot]:-}" ]; then
+        pto="true"
+      fi
+      exp_lines+="${bot}"$'\t'"${sig}"$'\t'"${at_val}"$'\t'"${pto}"$'\n'
+    done
+  fi
+  if [ "${#unavailable_reason[@]}" -gt 0 ]; then
+    for bot in "${!unavailable_reason[@]}"; do
+      unavail_lines+="${bot}"$'\t'"${unavailable_reason[$bot]}"$'\n'
+    done
+  fi
+
+  jq -nc \
     --argjson pr "$pr" \
     --arg status "$1" \
     --argjson waited "$(( $(date -u +%s) - started ))" \
-    --argjson expect_copilot "$expect_copilot" \
-    --arg copilot_at "$copilot_at" \
-    --arg head_sha "$head_sha" '
-    (split("\n") | map(select(. != "") | split("\t") | {login: .[0], at: .[1]})
+    --arg head_sha "$head_sha" \
+    --arg obs_raw "$observed" \
+    --arg exp_raw "$exp_lines" \
+    --arg unavail_raw "$unavail_lines" '
+    ($obs_raw | split("\n") | map(select(. != "") | split("\t") | {login: .[0], at: .[1]})
       | group_by(.login) | map(max_by(.at))) as $observed
-    | (if $expect_copilot == 1
-       then [{name: "copilot", signal: "review_request",
-              arrived: ($copilot_at != ""),
-              at: (if $copilot_at == "" then null else $copilot_at end)}]
-       else [] end) as $expected
+    | ($exp_raw | split("\n") | map(select(. != "") | split("\t")
+        | {name: .[0],
+           signal: .[1],
+           arrived: (.[2] != ""),
+           at: (if .[2] == "" then null else .[2] end),
+           previously_timed_out: (.[3] == "true")})
+        | sort_by(.name)) as $expected
+    | ($unavail_raw | split("\n") | map(select(. != "") | split("\t")
+        | {name: .[0], reason: .[1]})
+        | sort_by(.name)) as $unavailable
     | {pr: $pr,
        head_sha: (if $head_sha == "" then null else $head_sha end),
        settled: ($status == "settled"),
        timed_out: ($status == "timed_out"),
        waited_seconds: $waited,
        expected: $expected,
-       expected_unknown: (($expected | length) == 0),
+       expected_unknown: ((($expected | length) == 0) and (($unavailable | length) == 0)),
+       unavailable: $unavailable,
        observed: $observed,
        missing: [$expected[] | select(.arrived | not) | .name],
        last_activity_at: (($observed | map(.at) | max) // null)}
   '
 }
 
-# False while an empty `expected` is still too fresh to be believed. Fails open
-# (settle allowed) when the PR age is unknown, so a parse failure cannot hang
-# the caller.
+# False while an empty `expected`+`unavailable` is still too fresh to be
+# believed. Fails open (settle allowed) when the PR age is unknown, so a parse
+# failure cannot hang the caller.
 #
-# created_epoch is resolved into a plain variable *before* the arithmetic
-# comparison below. Inlining `$(date ... "$created_at" +%s)` directly inside
-# `$(( ))` is a trap: under `set -euo pipefail`, an unparseable created_at
-# makes `date` fail and print nothing, so the arithmetic expression becomes
-# `now - ` -- a bash *expansion* error, which is fatal even in a subshell-free
-# context and kills the whole script before it ever prints the JSON report
-# (violates the "prints and exits 0 even on timeout/error" contract at the
-# top of this file). Resolving to a variable first lets us `return 0` (fail
-# open) on a bad parse instead of crashing.
-#
-# (The same inline-date trap applies to the quiet-window check in the main
-# loop below -- see the comment there instead of duplicating it here.)
+# created_epoch / head_epoch are resolved into plain variables *before* the
+# arithmetic comparison below. Inlining `$(date ...)` inside `$(( ))` is fatal
+# under `set -euo pipefail` when `date` fails and prints nothing.
 expected_settled() {
-  [ "$expect_copilot" -eq 0 ] || return 0
+  [ "$expected_unknown" -eq 1 ] || return 0
   local created_epoch="" head_epoch="" base_epoch
   if [ -n "$created_at" ]; then
     created_epoch=$(date -u -d "$created_at" +%s 2>/dev/null) || created_epoch=""
@@ -187,25 +343,107 @@ expected_settled() {
   [ $(( now - base_epoch )) -ge "$expected_floor_s" ]
 }
 
+quiet_elapsed() {
+  [ -n "$last_ts" ] || return 0
+  local last_epoch=""
+  # Resolve last_ts before arithmetic (see expected_settled() comment). Fails
+  # open so an unparseable timestamp still reaches `emit` instead of crashing.
+  last_epoch=$(date -u -d "$last_ts" +%s 2>/dev/null) || last_epoch=""
+  [ -z "$last_epoch" ] || [ $(( now - last_epoch )) -ge "$quiet_s" ]
+}
+
+register_expected() {  # $1 = login, $2 = review_request|pr_history|observed
+  local bot
+  bot="$(known_review_bot_name "$1")"
+  [ -n "$bot" ] || return 0
+  if [ -z "${expected_signal[$bot]:-}" ] || [ "$2" = "review_request" ]; then
+    expected_signal["$bot"]="$2"
+  fi
+}
+
 while :; do
   observed=""
   head_sha=""
   head_at=""
-  while IFS=$'\t' read -r kind login ts; do
+  arrived_at=()
+  unavailable_reason=()
+  # Preserve bots seen via review_request in earlier polls (a request disappears
+  # from reviewRequests the moment the bot submits or drops it).
+  declare -A poll_signal=()
+  if [ "${#expected_signal[@]}" -gt 0 ]; then
+    for b in "${!expected_signal[@]}"; do
+      if [ "${expected_signal[$b]}" = "review_request" ]; then
+        poll_signal["$b"]="review_request"
+      fi
+    done
+  fi
+  expected_signal=()
+  if [ "${#poll_signal[@]}" -gt 0 ]; then
+    for b in "${!poll_signal[@]}"; do
+      expected_signal["$b"]="${poll_signal[$b]}"
+    done
+  fi
+  unset poll_signal
+
+  while IFS=$'\t' read -r kind col1 col2 col3; do
     case "$kind" in
-      CRT) created_at="$login" ;;
-      HED) head_sha="$login" ;;
-      HDT) head_at="$login" ;;
-      REQ|RVW) case "$login" in *[Cc]opilot*) expect_copilot=1 ;; esac ;;
-      ACT) observed+="$login"$'\t'"$ts"$'\n' ;;
+      CRT) created_at="$col1" ;;
+      HED) head_sha="$col1" ;;
+      HDT) head_at="$col1" ;;
+      REQ) register_expected "$col1" "review_request" ;;
+      RVW|CMT) register_expected "$col1" "pr_history" ;;
+      UNA)
+        bot="$(known_review_bot_name "$col1")"
+        if [ -n "$bot" ] && [ -n "$col2" ]; then
+          unavailable_reason["$bot"]="$col2"
+        fi
+        ;;
+      ACT)
+        observed+="$col1"$'\t'"$col2"$'\n'
+        act_kind="${col3:-review}"
+        if [ "$act_kind" = "review" ]; then
+          bot="$(known_review_bot_name "$col1")"
+          if [ -n "$bot" ]; then
+            register_expected "$col1" "observed"
+            if [ -z "${arrived_at[$bot]:-}" ] || [[ "$col2" > "${arrived_at[$bot]}" ]]; then
+              arrived_at["$bot"]="$col2"
+            fi
+          fi
+        fi
+        ;;
     esac
   done < <(snapshot)
 
-  # A copilot review that already landed proves copilot was expected, even
-  # though the review request has since disappeared from reviewRequests. RVW
-  # above covers reviews on earlier commits; copilot_at below is HEAD-only.
-  copilot_at=$(printf '%s' "$observed" | awk -F'\t' 'tolower($1) ~ /copilot/ {print $2}' | sort | tail -n1)
-  if [ -n "$copilot_at" ]; then expect_copilot=1; fi
+  # A HEAD-targeted normal review overrides any unavailable notice for that bot.
+  if [ "${#arrived_at[@]}" -gt 0 ]; then
+    for b in "${!arrived_at[@]}"; do
+      unset "unavailable_reason[$b]"
+    done
+  fi
+
+  load_prev_timed_out "$head_sha"
+
+  # Classify expected bots (excluding unavailable ones).
+  expected_count=0
+  missing_bots=()
+  pending_wait_count=0
+  if [ "${#expected_signal[@]}" -gt 0 ]; then
+    for b in "${!expected_signal[@]}"; do
+      [ -z "${unavailable_reason[$b]:-}" ] || continue
+      expected_count=$(( expected_count + 1 ))
+      if [ -z "${arrived_at[$b]:-}" ]; then
+        missing_bots+=("$b")
+        if [ -z "${prev_timed_out[$b]:-}" ]; then
+          pending_wait_count=$(( pending_wait_count + 1 ))
+        fi
+      fi
+    done
+  fi
+
+  expected_unknown=0
+  if [ "$expected_count" -eq 0 ] && [ "${#unavailable_reason[@]}" -eq 0 ]; then
+    expected_unknown=1
+  fi
 
   # ISO-8601 UTC sorts lexicographically, so plain sort finds the newest.
   last_ts=$(printf '%s' "$observed" | cut -f2 | grep -v '^$' | sort | tail -n1 || true)
@@ -213,25 +451,34 @@ while :; do
   now=$(date -u +%s)
   waited=$(( now - started ))
 
-  if [ "$expect_copilot" -eq 0 ] && [ -z "$last_ts" ]; then
-    # Nothing predicted and nobody has spoken. Don't conclude "no automated
-    # review" instantly -- an unpredictable reviewer may still be booting.
-    if [ "$waited" -ge "$grace_s" ] && expected_settled; then emit settled; exit 0; fi
-  elif [ "$expect_copilot" -eq 0 ] || [ -n "$copilot_at" ]; then
-    # Everything we can wait for has arrived; wait out the quiet window so a
-    # reviewer that posts a summary first and inline comments second is caught.
-    #
-    # last_ts is resolved to last_epoch first, not inlined in `$(( ))` -- see
-    # the comment above expected_settled() for why inlining `date` here would
-    # be fatal under `set -euo pipefail` on a bad parse. Fails open (quiet
-    # window treated as elapsed) so an unparseable timestamp still reaches
-    # `emit` instead of crashing before any JSON is printed.
-    last_epoch=$(date -u -d "$last_ts" +%s 2>/dev/null) || last_epoch=""
-    if { [ -z "$last_epoch" ] || [ $(( now - last_epoch )) -ge "$quiet_s" ]; } && expected_settled; then
+  if [ "$pending_wait_count" -eq 0 ]; then
+    if [ "${#missing_bots[@]}" -gt 0 ]; then
+      # Every still-missing bot already timed out on this exact HEAD SHA.
+      # Wait out the quiet window only if other activity arrived recently.
+      if quiet_elapsed; then
+        emit timed_out; exit 0
+      fi
+    elif [ "$expected_unknown" -eq 1 ] && [ -z "$last_ts" ]; then
+      # Nothing predicted and nobody has spoken. Don't conclude "no automated
+      # review" instantly -- an unpredictable reviewer may still be booting.
+      if [ "$waited" -ge "$grace_s" ] && expected_settled; then emit settled; exit 0; fi
+    elif [ "$expected_unknown" -eq 0 ] && [ -z "$last_ts" ]; then
+      # All known bots on this PR are unavailable (and nobody else spoke).
       emit settled; exit 0
+    else
+      # Everything we can wait for has arrived; wait out the quiet window so a
+      # reviewer that posts a summary first and inline comments second is caught.
+      if quiet_elapsed && expected_settled; then
+        emit settled; exit 0
+      fi
     fi
   fi
 
-  if [ "$waited" -ge "$timeout_s" ]; then emit timed_out; exit 0; fi
+  if [ "$waited" -ge "$timeout_s" ]; then
+    if [ "${#missing_bots[@]}" -gt 0 ]; then
+      record_timed_out "$head_sha" "${missing_bots[@]}"
+    fi
+    emit timed_out; exit 0
+  fi
   sleep "$poll_s"
 done
