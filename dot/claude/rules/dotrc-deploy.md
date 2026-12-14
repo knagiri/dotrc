@@ -30,27 +30,32 @@ paths:
 | `CustomLocationMap` に載るもの（現状 `git` / `nvim`） | ディレクトリ丸ごとを指定先へ link | `dot/git` → `~/.config/git` |
 | それ以外 | ディレクトリ／ファイル丸ごとを link | `dot/<name>` → `~/.<name>` |
 
-`claude` と `agy-cli` / `gemini-config` が merge 方式なのは、各ディレクトリにツール自身が作る実体（`projects/`, `sessions/`, `brain/`, `conversations/` 等）が同居しており、丸ごと差し替えられないため。また `dot/claude/rules/` の共通 rule は `bin/lib/agy-rules-sync.sh` で frontmatter を変換して `~/.gemini/config/rules/` へ書き出し、`dot/claude/skills/` の共通 skill は `~/.gemini/config/skills/` へ個別に link する（どちらも `bin/deploy.sh` の再実行で反映される）。
+`claude` と `agy-cli` / `gemini-config` が merge 方式なのは、各ディレクトリにツール自身が作る実体（`projects/`, `sessions/`, `brain/`, `conversations/` 等）が同居しており、丸ごと差し替えられないため。また `dot/claude/rules/` の共通 rule は `bin/lib/agy-rules-sync.sh` で frontmatter を変換して `~/.gemini/config/rules/` へ書き出し、`dot/claude/skills/` の共通 skill は `bin/lib/agy-skills-sync.sh` で `~/.gemini/config/skills/` へ実ファイルのコピーとして同期する（`agy` の `read_file` が `~/.gemini/config/skills/` 配下から外へ解決される symlink を拒否するため）。
+
+実例: dotrc/docs/incidents/agy-skills-symlink-read-denied.md
 
 ### 3. 帰結 — 何が自動反映され、何が反映されないか
 
-- **既に linked なディレクトリの中へのファイル追加は自動反映される。** 例: `dot/claude/skills/`
-  に新しい skill を足す場合、`~/.claude/skills` の symlink は既にあるので、その先の実体に
-  ファイルが増えれば見える。`deploy.sh` の再実行は要らない。なお symlink が指すのは
+- **既に linked なディレクトリの中へのファイル追加・編集は自動反映される。** 例: `dot/claude/skills/`
+  や `dot/claude/rules/` にファイルを足す・直す場合、Claude Code 側（`~/.claude/skills` / `~/.claude/rules`）は
+  symlink が既にあるので、その先の実体が変われば見える。`deploy.sh` の再実行は要らない。なお symlink が指すのは
   `deploy.sh` を走らせた checkout なので、linked worktree 側で足したファイルはその checkout
   へ merge / pull されて初めて現れる（これは deploy 方式ではなく worktree の性質による）。
+- **コピー同期する `agy` 側の rule / skill は自動反映されない。** `dot/claude/rules/` と `dot/claude/skills/` は
+  `~/.gemini/config/{rules,skills}/` へ実ファイルとして書き出すため、新規追加だけでなく既存ファイルの編集・削除を
+  `agy` 側へ反映するときも `bin/deploy.sh` の再実行が要る。
 - **新しいトップレベルエントリは反映されない。** 例: `dot/claude/agents/` を新設した場合、
   `~/.claude/agents` という symlink 自体が存在しないので、`deploy.sh` を再実行するまで
   ホーム側から一切見えない。`dot/` 直下に新しいディレクトリを足した場合（→ `~/.<name>`）も同じ。
 
-境目は「そのエントリに対応する symlink が既にあるか」であって、ファイルが repo に
+境目は「そのエントリに対応する symlink が既にあるか」と「symlink かコピー同期か」であって、ファイルが repo に
 commit されたかではない。ただし symlink 経路そのものに乗らない成果物もある（§5）。
 
-### 4. したがって、新規エントリを足す変更では展開を明示する
+### 4. したがって、新規エントリや `agy` 側同期対象を変える変更では展開を明示する
 
-`dot/` 配下に新しいトップレベルエントリ（`dot/<name>/` や `dot/claude/<entry>/`）を足す
-変更では、`bin/deploy.sh` の再実行が要る旨を作業サマリや PR 本文に明記し、可能なら手元で
-展開を確認する。
+`dot/` 配下に新しいトップレベルエントリ（`dot/<name>/` や `dot/claude/<entry>/`）を足す変更、または
+`dot/claude/rules/`・`dot/claude/skills/` を編集して `agy` 側へ反映させたい変更では、
+`bin/deploy.sh` の再実行が要る旨を作業サマリや PR 本文に明記し、可能なら手元で展開を確認する。
 
 ```
 bin/deploy.sh
@@ -66,16 +71,18 @@ symlink の行を列挙してしまい、「張れた」と誤読しうる。エ
 `readlink` ならこの誤読を避けられる。
 
 merge して終わりにすると、repo 上は正しいのにホーム側は未展開という乖離が残り、しかも
-その乖離は「機能が黙って無いだけ」として現れるので気づきにくい。既存ディレクトリ内への
-ファイル追加ではこの手当ては不要（§3 のとおり自動反映される）。
+その乖離は「機能が黙って無いだけ」として現れるので気づきにくい。Claude Code 側の既存 symlink
+ディレクトリ内へのファイル追加・編集だけは、この手当ては不要（§3 のとおり自動反映される）。
 
 再実行には副作用もある点は把握しておく。symlink 張り自体は冪等（`ln -f` で毎回上書き）で、
 `~/.bashrc` への DOTRC ブロック追記もブロック先頭行をマーカーにした冪等ガードを持つ（既に
 入っていれば追記しない）。ガードはマーカー文字列の一致しか見ないので、既存ブロックが
 （checkout パスの変更等で）別の checkout を指していても「入っている」と判定して追記を
 skip する。その場合 `deploy.sh` は stderr に一言出す（`already in ...; skipped (it may
-point at another checkout)`）ので、黙って乖離することは無い。Go が入っている環境では
-agent-queue の `make install` は再実行のたびに走る。
+point at another checkout)`）ので、黙って乖離することは無い。`~/.gemini/config/skills/`
+配下の `.dotrc-agy-generated` 付きディレクトリは再実行のたびに丸ごと削除・再生成されるため
+生成コピーへの手編集は失われ、マーカー無しの手置きエントリや外部 symlink は警告を出して
+skip される。Go が入っている環境では agent-queue の `make install` は再実行のたびに走る。
 
 ガードが入る前に再実行した環境には、DOTRC ブロックが重複したまま残っていることがある。
 ガードは既存の重複を掃除しないので（ホームのファイルを書き換える話なのでスクリプトには
@@ -86,10 +93,9 @@ agent-queue の `make install` は再実行のたびに走る。
 `bin/agent-queue` は symlink ではなく `make -C src/agent-queue install` が `bin/` へ吐く
 バイナリで、`.gitignore` に入っている（実体は checkout ごとのローカルビルド。`bin/claude-queue` は
 同じ `make build` が張る `agent-queue` への相対互換 symlink で、同じく `.gitignore` 対象）。したがって
-`src/agent-queue` を変更した PR を merge / pull しても、**バイナリは更新されない**。symlink
-経由で反映される skill / rule（`dot/` 配下、§2〜§3）とも、`bin/deploy.sh` が `~/.bashrc` へ
-PATH を追加するだけで symlink は張らない `bin/` のスクリプトとも、反映経路がそもそも違う
-（`bin/deploy.sh` 冒頭を参照）。
+`src/agent-queue` を変更した PR を merge / pull しても、**バイナリは更新されない**。`dot/` 配下の
+skill / rule（§2〜§3）とも、`bin/deploy.sh` が `~/.bashrc` へ PATH を追加するだけで
+symlink は張らない `bin/` のスクリプトとも、反映経路がそもそも違う（`bin/deploy.sh` 冒頭を参照）。
 
 `src/agent-queue` を触ったら、merge 後に再ビルドする。通常は `githooks/post-merge` が行う。
 `bin/deploy.sh` がこれを repo 共通の hooks dir（全 worktree で共有。`git rev-parse --git-path hooks`）へ
