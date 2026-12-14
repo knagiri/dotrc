@@ -11,6 +11,8 @@ here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=test/lib/sandbox.sh
 . "$here/lib/sandbox.sh"
 sandbox_assert
+# shellcheck source=test/lib/mutate.sh
+. "$here/lib/mutate.sh"
 bindir="$here/../bin"
 fail=0
 RUN_ENV=()
@@ -35,6 +37,8 @@ HEAD=2222222222222222222222222222222222222222
 cat >"$stub/gh" <<'STUB'
 #!/usr/bin/env bash
 [ -z "${GH_CALL_LOG:-}" ] || echo "$*" >>"$GH_CALL_LOG"
+# GH_REPO_LOG: the GH_REPO each call sees ("unset" when it is not set)
+[ -z "${GH_REPO_LOG:-}" ] || echo "${GH_REPO-unset}" >>"$GH_REPO_LOG"
 DEFAULT_RULES='[{"type":"deletion"},{"type":"pull_request","parameters":{"required_approving_review_count":1,"dismiss_stale_reviews_on_push":true}},{"type":"required_status_checks"}]'
 case "$1 $2" in
   "pr view")
@@ -242,7 +246,16 @@ if [ "$(PATH="$stub:$PATH" command -v gh)" = "$stub/gh" ] && check_unrelated "$b
   echo "ok: control: gh resolves to the stub and the merge call is captured by it"
 else echo "FAIL: control: gh=$(PATH="$stub:$PATH" command -v gh) rc=$rc out=$out"; fail=1; fi
 
-for c in unrelated fallback_pin view_fail view_null view_extra bad_branch \
+# A GH_REPO of another repo in the caller's env reaches none of the gh calls
+# (gh would take it as -R and read, then merge, that repo's PR #42).
+check_ghrepo() {
+  : >"$work/repos"
+  RUN_ENV=(GH_REPO=example-owner/other-repo GH_REPO_LOG="$work/repos"); passed "$1"; local r=$?
+  RUN_ENV=()
+  [ "$r" -eq 0 ] && [ "$(wc -l <"$work/repos")" -ge 3 ] && ! grep -qvx unset "$work/repos"
+}
+
+for c in unrelated ghrepo fallback_pin view_fail view_null view_extra bad_branch \
   rules_default rules_count0 rules_nodismiss rules_norule rules_empty rules_strictest rules_lax_combo rules_split \
   rules_fail rules_shape rules_types rules_100 rules_bypass rules_slash \
   sha_equal sha_diff sha_lax_rules sha_bad disable_extra; do
@@ -251,17 +264,16 @@ for c in unrelated fallback_pin view_fail view_null view_extra bad_branch \
 done
 
 # ---- discrimination (evidence-over-guesswork §4) ----------------------------
-# Each check is broken one at a time and the case covering it must fail. `cmp`
-# catches a sed that matched nothing. The whole bin/ is copied so the mutant
-# sources the real libs.
+# Each check is broken one at a time and the case covering it must fail.
+# mutate_file (test/lib/mutate.sh) refuses a sed that failed, matched nothing or
+# emptied the file. The whole bin/ is copied so the mutant sources the real libs.
 mutant() {  # mutant <name> <check fn> <sed expression>...
   local name="$1" check="$2" d="$work/mutant-$1" target=gh-automerge; shift 2
   local args=() e
   for e in "$@"; do args+=(-e "$e"); done
   rm -rf "$d"; mkdir -p "$d"; cp -a "$bindir/." "$d/"
-  sed "${args[@]}" "$bindir/$target" >"$d/$target"
-  if cmp -s "$bindir/$target" "$d/$target"; then
-    echo "FAIL: mutant '$name' is identical; the check is a no-op"; fail=1
+  if ! mutate_file "$bindir/$target" "$d/$target" "${args[@]}"; then
+    echo "FAIL: mutant '$name': $mutate_err"; fail=1
   elif ! bash -n "$d/$target" 2>/dev/null; then
     echo "FAIL: mutant '$name' does not parse; it would be caught for the wrong reason"; fail=1
   elif ! "$check" "$d"; then echo "ok: mutant '$name' is caught by $check"
@@ -301,5 +313,11 @@ mutant shaexit1 check_sha_diff 's/^  exit 6$/  exit 1/'
 mutant shaignored check_sha_diff 's/^  want_sha="\$2"$/  :/'
 mutant noshacheck check_sha_bad 's/\[\[ ! "\$2" =~ \^\[0-9a-f\]{40}\$ \]\]/false/'
 mutant disableextra check_disable_extra 's/--disable) disable=1; shift; \[ \$# -eq 1 \] || usage 1 ;;/--disable) disable=1; shift ;;/'
+# GH_REPO is dropped in gh_mise (bin/lib/gh-mise.sh), so that is what is mutated.
+d="$work/mutant-keeprepo"; rm -rf "$d"; mkdir -p "$d"; cp -a "$bindir/." "$d/"
+if ! mutate_file "$bindir/lib/gh-mise.sh" "$d/lib/gh-mise.sh" 's/^    unset GH_REPO$/    :/'; then
+  echo "FAIL: mutant 'keeprepo': $mutate_err"; fail=1
+elif ! check_ghrepo "$d"; then echo "ok: mutant 'keeprepo' (gh-mise.sh) is caught by check_ghrepo"
+else echo "FAIL: mutant 'keeprepo' (gh-mise.sh) still passes check_ghrepo"; fail=1; fi
 
 exit "$fail"

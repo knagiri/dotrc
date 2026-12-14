@@ -21,7 +21,11 @@
 #     of some dot/<dir>/ by name, so when a changed path is under dot/, the
 #     entry names of dot/ and of each dot/<dir>/ holding a changed path must be
 #     the same at the base and at <sha>
-# Each changed path is matched on both sides of a rename. That a changed path
+# Each changed path is matched on both sides of a rename, and case-insensitively:
+# on a case-insensitive file system (macOS's default) Bin/lib/x and bin/lib/x name
+# the same file, and Dot/x is an entry of dot/, so such a path is a target as well (a path
+# under Dot/ is a reason of its own, since the link map below is listed on the
+# exact names). Matching more only costs a human approval. That a changed path
 # is itself a symlink is not judged here (grant-gate.sh's gg_scan sees it); the
 # file a tracked symlink bin/<cmd> resolves to is a target, as listed above.
 #
@@ -155,16 +159,22 @@ aap_check_dotrc() {
   # $aap_scratch/paths is the validated list gra_check_paths wrote (filename and
   # previous_filename of every file, NUL-separated)
   while IFS= read -r -d '' p; do
+    # case-insensitively (see the header)
     while read -r kind t; do
       case "$kind" in
-        exact) if [ "$p" = "$t" ]; then aap_add "$p" "$p is protected"; fi ;;
-        prefix) if [[ "$p" == "$t"* ]]; then aap_add "$p" "$p is under $t, which is protected"; fi ;;
+        exact) if [ "${p,,}" = "${t,,}" ]; then aap_add "$p" "$p is protected"; fi ;;
+        prefix) if [[ "${p,,}" == "${t,,}"* ]]; then aap_add "$p" "$p is under $t, which is protected"; fi ;;
       esac
     done <"$aap_scratch/targets"
     case "$p" in
       dot/*/*) d="${p#dot/}"; dirs+=("dot/${d%%/*}") ;;
     esac
-    case "$p" in dot/*) dirs+=(dot) ;; esac
+    case "$p" in
+      dot/*) dirs+=(dot) ;;
+      *) if [[ "${p,,}" == dot/* ]]; then
+           aap_add "$p" "$p is under dot/ but for the case of its first component; on a case-insensitive file system it lands in dot/ and may change deploy's link map"
+         fi ;;
+    esac
   done <"$aap_scratch/paths"
 
   # deploy's link map: entry names of dot/ and of each touched dot/<dir>/

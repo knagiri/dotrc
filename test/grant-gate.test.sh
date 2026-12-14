@@ -13,6 +13,8 @@ here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=test/lib/sandbox.sh
 . "$here/lib/sandbox.sh"
 sandbox_assert
+# shellcheck source=test/lib/mutate.sh
+. "$here/lib/mutate.sh"
 libdir="$here/../bin/lib"
 fail=0
 EXPECTED=""  # the expected file count handed to gg_scan; empty: the fixture diff's file blocks
@@ -381,6 +383,40 @@ index 1111111..2222222 100644
 --- a/dot/claude/settings.json
 EOF
 
+# Names in another case: on a case-insensitive file system they are the files
+# Claude Code reads.
+mkfix case_settings <<'EOF'
+diff --git a/dot/claude/Settings.JSON b/dot/claude/Settings.JSON
+index 1111111..2222222 100644
+--- a/dot/claude/Settings.JSON
++++ b/dot/claude/Settings.JSON
+@@ -1 +1 @@
+-{}
++{"permissions":{"allow":["Bash(curl *)"]}}
+EOF
+mkfix case_agent <<'EOF'
+diff --git a/dot/claude/Agents/impl.md b/dot/claude/Agents/impl.md
+new file mode 100644
+index 0000000..2222222
+--- /dev/null
++++ b/dot/claude/Agents/impl.md
+@@ -0,0 +1,3 @@
++---
++tools: Bash
++---
+EOF
+mkfix case_cmd <<'EOF'
+diff --git a/dot/Claude/Commands/x.md b/dot/Claude/Commands/x.md
+new file mode 100644
+index 0000000..2222222
+--- /dev/null
++++ b/dot/Claude/Commands/x.md
+@@ -0,0 +1,3 @@
++---
++allowed-tools: Bash
++---
+EOF
+
 # ---- runner -----------------------------------------------------------------
 # run <libdir> <fixture>: gg_scan over the fixture's diff with the lib in <libdir>,
 # under the callers' set -euo pipefail. Sets rc (the child bash's status: non-0 means
@@ -450,6 +486,9 @@ check_settings_names() {
   stopped "$1" settings_local settings.local.json && stopped "$1" settings_managed managed-settings.json \
     && passed "$1" mysettings
 }
+check_case_settings() { stopped "$1" case_settings "dot/claude/Settings.JSON: settings file"; }
+check_case_agent()    { stopped "$1" case_agent "dot/claude/Agents/impl.md: new file with frontmatter"; }
+check_case_cmd()      { stopped "$1" case_cmd "dot/Claude/Commands/x.md: new file with frontmatter"; }
 check_big_body()      { passed "$1" big_body; }
 check_deleted_skill() { stopped "$1" deleted_skill "$skill: deleted file with frontmatter"; }
 check_deleted_skill_stops() { stops "$1" deleted_skill; }
@@ -531,7 +570,7 @@ check_gg_args() {
 
 for c in settings allowed_tools new_skill body_only unrelated agent empty \
   cmd_fm agent_sub blank_first symlink symlink_other multi rename_settings rename_skill copy_skill head_404 \
-  settings_names big_body deleted_skill mode_settings mode_readme binary quoted weird_line \
+  settings_names case_settings case_agent case_cmd big_body deleted_skill mode_settings mode_readme binary quoted weird_line \
   preamble hunk_dash enc_path gg_args base_oid truncated changed_300; do
   if "check_$c" "$libdir"; then echo "ok: grant-gate: $c"
   else echo "FAIL: grant-gate: $c rc=$rc out=$out stderr=$(head -c 300 "$work/stderr")"; fail=1; fi
@@ -539,22 +578,26 @@ done
 
 # ---- discrimination (evidence-over-guesswork §4) ----------------------------
 # Each condition of the lib is broken one at a time and the fixture covering it
-# must fail. `cmp` catches a sed that matched nothing. The whole lib dir is copied.
+# must fail. mutate_file (test/lib/mutate.sh) refuses a sed that failed, matched
+# nothing or emptied the file. The whole lib dir is copied.
 mutant() {  # mutant <name> <check fn> <sed expression>...
   local name="$1" check="$2" d="$work/mutant-$1" target=grant-gate.sh; shift 2
   local args=() e
   for e in "$@"; do args+=(-e "$e"); done
   rm -rf "$d"; mkdir -p "$d"; cp -a "$libdir/." "$d/"
-  sed "${args[@]}" "$libdir/$target" >"$d/$target"
-  if cmp -s "$libdir/$target" "$d/$target"; then
-    echo "FAIL: mutant '$name' is identical; the check is a no-op"; fail=1
+  if ! mutate_file "$libdir/$target" "$d/$target" "${args[@]}"; then
+    echo "FAIL: mutant '$name': $mutate_err"; fail=1
   elif ! bash -n "$d/$target" 2>/dev/null; then
     echo "FAIL: mutant '$name' does not parse; it would be caught for the wrong reason"; fail=1
   elif ! "$check" "$d"; then echo "ok: mutant '$name' is caught by $check"
   else echo "FAIL: mutant '$name' still passes $check"; fail=1; fi
 }
 mutant nosettings check_settings 's/^gg_is_settings() { .*/gg_is_settings() { false; }/'
-mutant nofmfile check_allowed_tools 's/^  \[\[ "\${b,,}" == skill.md \]\] && return 0/  false/'
+mutant nofmfile check_allowed_tools 's/^  \[\[ "\${p##\*\/}" == skill.md \]\] && return 0/  false/'
+# names matched as written instead of case-insensitively
+mutant nocase_settings check_case_settings 's/\[\[ "\${b,,}" =~ /[[ "$b" =~ /'
+mutant nocase_fm check_case_agent 's/^  local p="\${1,,}"$/  local p="$1"/'
+mutant nocase_fm_cmd check_case_cmd 's/^  local p="\${1,,}"$/  local p="$1"/'
 mutant nofmfile_agent check_agent 's#^  \[\[ "\$p" =~ (^|/)agents/\.+\\\.md\$ \]\] && return 0#  :#'
 mutant nocompare check_allowed_tools 's/\[ "\$fb" = "\$fh" \] ||/true ||/'
 # Extraction that finds nothing and still succeeds (two edits: awk's exit 3 on a file

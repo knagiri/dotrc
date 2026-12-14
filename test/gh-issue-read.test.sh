@@ -8,6 +8,8 @@ here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=test/lib/sandbox.sh
 . "$here/lib/sandbox.sh"
 sandbox_assert
+# shellcheck source=test/lib/mutate.sh
+. "$here/lib/mutate.sh"
 cd "$here/.." || exit 1
 bindir="$here/../bin"
 fail=0
@@ -186,10 +188,9 @@ else echo "FAIL: refusals"; fail=1; fi
 mutate() {  # mutate <name> <sed expr>; 0 iff refusals no longer hold
   local m="$tmp/mut-$1"
   rm -rf "$m"; mkdir -p "$m"; cp -a "$bindir/." "$m/"
-  sed "$2" "$bindir/gh-issue-read" >"$m/gh-issue-read"
-  if cmp -s "$bindir/gh-issue-read" "$m/gh-issue-read"; then
-    echo "FAIL: mutant $1 is identical; the check is a no-op"; fail=1; return 1
-  fi
+  # mutate_file (test/lib/mutate.sh): a failed, empty or no-op mutant FAILs
+  mutate_file "$bindir/gh-issue-read" "$m/gh-issue-read" "$2" \
+    || { echo "FAIL: mutant $1: $mutate_err"; fail=1; return 1; }
   ! refusals "$m" >/dev/null
 }
 for spec in \

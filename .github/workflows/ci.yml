@@ -125,10 +125,12 @@ jobs:
             test/gh-wrappers.test.sh \
             test/grant-gate.test.sh \
             test/issue-crawl.test.sh \
+            test/mutate.test.sh \
             test/git-reap-gone.test.sh \
             test/git-wt-stash.test.sh \
             test/post-merge-hook.test.sh \
             test/pre-commit-hook.test.sh \
+            test/lib/mutate.sh \
             test/lib/sandbox.sh \
             test/sandbox-usage.test.sh \
             test/skill-permissions.test.sh \

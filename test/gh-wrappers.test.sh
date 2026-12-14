@@ -17,6 +17,8 @@ here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=test/lib/sandbox.sh
 . "$here/lib/sandbox.sh"
 sandbox_assert
+# shellcheck source=test/lib/mutate.sh
+. "$here/lib/mutate.sh"
 bindir="$here/../bin"
 fail=0
 
@@ -228,14 +230,14 @@ da_check_rejects "$bindir" && echo "ok: gh-automerge rejects unknown options and
 
 # Discrimination (evidence-over-guesswork §4). --disable is new code, so it is
 # mutated one guard at a time and each mutant must break the case covering it.
-# `cmp` keeps a sed that matched nothing from turning a mutant into a no-op.
+# mutate_file (test/lib/mutate.sh) keeps a sed that failed, matched nothing or
+# emptied the file from turning a mutant into a no-op or a wrong-reason catch.
 da_mutant() {  # da_mutant <name> <sed expression> <check fn>
   local d="$dadir/mutant-$1"
   rm -rf "$d"; mkdir -p "$d"; cp -a "$bindir/." "$d/"
-  sed "$2" "$bindir/gh-automerge" >"$d/gh-automerge"; chmod +x "$d/gh-automerge"
-  if cmp -s "$bindir/gh-automerge" "$d/gh-automerge"; then
-    echo "FAIL: gh-automerge mutant '$1' is identical; the check is a no-op"; fail=1
-  elif ! "$3" "$d"; then
+  if ! mutate_file "$bindir/gh-automerge" "$d/gh-automerge" "$2"; then
+    echo "FAIL: gh-automerge mutant '$1': $mutate_err"; fail=1
+  elif ! { chmod +x "$d/gh-automerge"; "$3" "$d"; }; then
     echo "ok: gh-automerge mutant '$1' is caught by $3"
   else echo "FAIL: gh-automerge mutant '$1' still passes $3"; fail=1; fi
 }
@@ -385,15 +387,14 @@ rt_rejects "$bindir" \
 
 # Discrimination (evidence-over-guesswork §4). gh-reply-thread is a new file, so
 # the NEW code is mutated one check at a time and each mutant must break the
-# case covering it. `cmp` keeps a sed that matched nothing from making these no-ops.
+# case covering it. mutate_file (test/lib/mutate.sh) keeps a sed that failed,
+# matched nothing or emptied the file from making these no-ops.
 rt_mutant() {  # rt_mutant <name> <sed expression>; the mutant bindir is $stubdir/rtmutant-<name>
   local d="$stubdir/rtmutant-$1"
   rm -rf "$d"; mkdir -p "$d"; cp -a "$bindir/." "$d/"
-  sed "$2" "$bindir/gh-reply-thread" >"$d/gh-reply-thread"
+  mutate_file "$bindir/gh-reply-thread" "$d/gh-reply-thread" "$2" \
+    || { echo "FAIL: gh-reply-thread mutant '$1': $mutate_err"; fail=1; }
   chmod +x "$d/gh-reply-thread"
-  if cmp -s "$bindir/gh-reply-thread" "$d/gh-reply-thread"; then
-    echo "FAIL: gh-reply-thread mutant '$1' is identical; the check is a no-op"; fail=1
-  fi
 }
 rt_mutant nobotcheck 's|if \[ "\${author%% \*}" != "Bot" \]; then|if false; then|'
 rt_mutant nonull 's|(.__typename // "none") + " " + (.login|(.__typename // "Bot") + " " + (.login|'
@@ -561,15 +562,14 @@ pe_rejects "$bindir" \
 # Discrimination (evidence-over-guesswork §4). gh-pr-edit-body is a new file, so
 # the NEW code is mutated: each argument check is neutralised on its own, and
 # the flag handed to gh is changed. Each mutant must break the case that covers
-# it. `cmp` keeps a sed that matched nothing from turning these into no-ops.
+# it. mutate_file (test/lib/mutate.sh) keeps a sed that failed, matched nothing
+# or emptied the file from turning these into no-ops.
 pe_mutant() {  # pe_mutant <name> <sed expression>; the mutant bindir is $stubdir/pemutant-<name>
   local d="$stubdir/pemutant-$1"
   rm -rf "$d"; mkdir -p "$d"; cp -a "$bindir/." "$d/"
-  sed "$2" "$bindir/gh-pr-edit-body" >"$d/gh-pr-edit-body"
+  mutate_file "$bindir/gh-pr-edit-body" "$d/gh-pr-edit-body" "$2" \
+    || { echo "FAIL: gh-pr-edit-body mutant '$1': $mutate_err"; fail=1; }
   chmod +x "$d/gh-pr-edit-body"
-  if cmp -s "$bindir/gh-pr-edit-body" "$d/gh-pr-edit-body"; then
-    echo "FAIL: gh-pr-edit-body mutant '$1' is identical; the check is a no-op"; fail=1
-  fi
 }
 pe_mutant noargc 's|\[ \$# -eq 2 \] |true |'
 pe_mutant nonumeric 's|\[\[ ! "\$pr" =~ ^\[0-9\]+\$ \]\]|false|'
@@ -671,15 +671,14 @@ md_rejects "$bindir" \
 
 # Discrimination (evidence-over-guesswork §4): the wrapper is new, so its own
 # checks are neutralised one at a time and each mutant must let a bad call
-# through. `cmp` keeps a sed that matched nothing from becoming a no-op.
+# through. mutate_file (test/lib/mutate.sh) keeps a sed that failed, matched
+# nothing or emptied the file from becoming a no-op.
 md_mutant() {  # md_mutant <name> <sed expression>; the mutant bindir is $mddir/mutant-<name>
   local d="$mddir/mutant-$1"
   rm -rf "$d"; mkdir -p "$d"; cp -a "$bindir/." "$d/"
-  sed "$2" "$bindir/gh-issue-mark-delegated" >"$d/gh-issue-mark-delegated"
+  mutate_file "$bindir/gh-issue-mark-delegated" "$d/gh-issue-mark-delegated" "$2" \
+    || { echo "FAIL: gh-issue-mark-delegated mutant '$1': $mutate_err"; fail=1; }
   chmod +x "$d/gh-issue-mark-delegated"
-  if cmp -s "$bindir/gh-issue-mark-delegated" "$d/gh-issue-mark-delegated"; then
-    echo "FAIL: gh-issue-mark-delegated mutant '$1' is identical; the check is a no-op"; fail=1
-  fi
 }
 md_mutant nostatus 's|\[ "\$status" != "status/ready" \]|false|'
 md_mutant nonumeric 's|\[\[ ! "\$issue" =~ ^\[0-9\]+\$ \]\]|false|'
@@ -1282,17 +1281,15 @@ done
 # symbol did not exist yet. Instead the NEW code is mutated, one branch at a
 # time, and each mutant must break the case that covers that branch. Mutants A
 # and B rewrite the single `command -v mise` condition and mutant C drops the
-# MISE_ENV=gh assignment, so all stay syntactically valid; `cmp` guards against
-# the sed silently matching nothing and the checks below rotting into no-ops.
+# MISE_ENV=gh assignment, so all stay syntactically valid; mutate_file
+# (test/lib/mutate.sh) guards against the sed failing, silently matching nothing
+# or emptying the file, and the checks below rotting into no-ops.
 mutantdir="$stubdir/mutant"
 mk_mutant() {  # mk_mutant <name> <sed expression applied to gh-mise.sh>
   rm -rf "${mutantdir:?}/${1:?}"; mkdir -p "${mutantdir:?}/${1:?}"
   cp -a "$bindir/." "$mutantdir/$1/"
-  sed "$2" "$bindir/lib/gh-mise.sh" \
-    >"$mutantdir/$1/lib/gh-mise.sh"
-  if cmp -s "$bindir/lib/gh-mise.sh" "$mutantdir/$1/lib/gh-mise.sh"; then
-    echo "FAIL: mutant '$1' is identical to gh-mise.sh; the check is a no-op"; fail=1
-  fi
+  mutate_file "$bindir/lib/gh-mise.sh" "$mutantdir/$1/lib/gh-mise.sh" "$2" \
+    || { echo "FAIL: mutant '$1' of gh-mise.sh: $mutate_err"; fail=1; }
 }
 
 # Mutant A: mise is never used even though it is installed. The sweep above
