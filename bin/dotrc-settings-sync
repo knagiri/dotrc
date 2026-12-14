@@ -1,0 +1,1014 @@
+#!/usr/bin/env bash
+# dotrc-settings-sync -- manage tool-writable JSON settings by combining
+# tracked common settings with an untracked machine-local overlay.
+#
+# Usage:
+#   dotrc-settings-sync sync [--if-migrated] [--repo <dir>] <target|all>...
+#   dotrc-settings-sync migrate [--source <file>] [--repo <dir>] <target>
+#   dotrc-settings-sync -h | --help
+#
+# Targets:
+#   claude  common:  dot/claude/settings.json
+#           overlay: ${XDG_CONFIG_HOME:-$HOME/.config}/dotrc/claude-settings.local.json
+#           live:    $HOME/.claude/settings.json (ignores CLAUDE_CONFIG_DIR)
+#           state:   ${XDG_STATE_HOME:-$HOME/.local/state}/dotrc/claude-settings/
+#   agy     common:  dot/agy-cli/settings.json
+#           overlay: ${XDG_CONFIG_HOME:-$HOME/.config}/dotrc/agy-settings.local.json
+#           live:    $HOME/.gemini/antigravity-cli/settings.json
+#           state:   ${XDG_STATE_HOME:-$HOME/.local/state}/dotrc/agy-settings/
+#
+# Common settings are resolved from the main checkout of the repository holding
+# this script (never from the caller's cwd or a linked worktree) unless --repo
+# is given explicitly.
+#
+# Subcommands:
+#   sync     Capture tool edits from live into overlay, then regenerate live as
+#            merge(common, overlay). Idempotent. Refuses unmigrated existing
+#            live files or symlinks unless migrated first. With --if-migrated,
+#            silently skips targets whose state is not initialized yet.
+#   migrate  One-time migration from symlink or pre-existing real live file
+#            into the overlay-managed layout (backs up the original live file
+#            first). Real live files subtract the union of all git log versions
+#            of the tracked common file plus the current common file; symlinks
+#            and --source subtract the current common file. Prints the resulting
+#            overlay on stdout for review. Re-running without --source on an
+#            already-migrated target delegates to sync.
+#
+# Exit codes:
+#   0  Success (including targets skipped by --if-migrated)
+#   1  Usage error, missing dependency, invalid common/overlay JSON, unmigrated
+#      target on sync, lock timeout, concurrent modification retries exhausted,
+#      or I/O error.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+usage:
+  dotrc-settings-sync sync [--if-migrated] [--repo <dir>] <target|all>...
+  dotrc-settings-sync migrate [--source <file>] [--repo <dir>] <target>
+  dotrc-settings-sync -h | --help
+
+Targets: claude, agy (or 'all' for sync).
+EOF
+}
+
+die() {
+  echo "dotrc-settings-sync: $*" >&2
+  exit 1
+}
+
+warn() {
+  echo "dotrc-settings-sync: warning: $*" >&2
+}
+
+require_deps() {
+  command -v jq >/dev/null 2>&1 || die "jq is required"
+  command -v flock >/dev/null 2>&1 || die "flock is required"
+}
+
+# Resolve the main checkout containing this script, ignoring caller cwd and
+# any git env vars exported by hooks.
+resolve_main_repo() {
+  local self script_repo common_dir parent
+  self="$(readlink -f "${BASH_SOURCE[0]}")"
+  script_repo="$(dirname "$(dirname "$self")")"
+  if common_dir="$(
+    unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_PREFIX
+    git -C "$script_repo" rev-parse --path-format=absolute --git-common-dir 2>/dev/null
+  )"; then
+    if [ "$(basename "$common_dir")" = ".git" ]; then
+      parent="$(dirname "$common_dir")"
+      if [ -d "$parent" ]; then
+        printf '%s\n' "$parent"
+        return 0
+      fi
+    fi
+  fi
+  printf '%s\n' "$script_repo"
+}
+
+# Populate target configuration variables:
+#   t_name, t_common_rel, t_overlay, t_live, t_state_dir, t_lock_file,
+#   t_protected_json
+target_spec() {
+  local target="$1"
+  local cfg_root="${XDG_CONFIG_HOME:-$HOME/.config}/dotrc"
+  local state_root="${XDG_STATE_HOME:-$HOME/.local/state}/dotrc"
+  t_name="$target"
+  case "$target" in
+    claude)
+      t_common_rel="dot/claude/settings.json"
+      t_overlay="${cfg_root}/claude-settings.local.json"
+      # Always $HOME/.claude/settings.json; CLAUDE_CONFIG_DIR is deliberately ignored.
+      t_live="${HOME}/.claude/settings.json"
+      t_state_dir="${state_root}/claude-settings"
+      t_lock_file="${state_root}/claude-settings.lock"
+      t_protected_json='[["disableAllHooks"],["permissions","defaultMode"]]'
+      ;;
+    agy)
+      t_common_rel="dot/agy-cli/settings.json"
+      t_overlay="${cfg_root}/agy-settings.local.json"
+      t_live="${HOME}/.gemini/antigravity-cli/settings.json"
+      t_state_dir="${state_root}/agy-settings"
+      t_lock_file="${state_root}/agy-settings.lock"
+      t_protected_json='[["toolPermission"],["agentMode"],["enableTerminalSandbox"],["allowNonWorkspaceAccess"]]'
+      ;;
+    *)
+      echo "dotrc-settings-sync: unknown target: $target" >&2
+      return 1
+      ;;
+  esac
+}
+
+is_json_object() {
+  local file="$1"
+  [ -f "$file" ] && [ -r "$file" ] || return 1
+  jq -se 'length == 1 and (.[0] | type == "object")' "$file" >/dev/null 2>&1
+}
+
+file_sha256() {
+  local file="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum -- "$file" | awk '{print $1}'
+  else
+    shasum -a 256 -- "$file" | awk '{print $1}'
+  fi
+}
+
+file_mode() {
+  local file="$1" m=""
+  if m="$(stat -c '%a' -- "$file" 2>/dev/null)" && [[ "$m" =~ ^[0-7]{3,4}$ ]]; then
+    printf '%s\n' "$m"
+    return 0
+  fi
+  if m="$(stat -f '%Lp' -- "$file" 2>/dev/null)" && [[ "$m" =~ ^[0-7]{3,4}$ ]]; then
+    printf '%s\n' "$m"
+    return 0
+  fi
+  return 1
+}
+
+# Copy <src> into <state_dir> with a unique timestamped name (mode 600).
+# Prints the backup path on stdout.
+backup_file() {
+  local src="$1" state_dir="$2" tag="$3" ts dst
+  mkdir -p "$state_dir"
+  ts="$(date -u '+%Y%m%dT%H%M%SZ')"
+  dst="$(umask 077 && mktemp "${state_dir}/backup-${tag}-${ts}.XXXXXX.json")"
+  cp -- "$src" "$dst"
+  chmod 600 "$dst"
+  printf '%s\n' "$dst"
+}
+
+# Atomically validate and replace <dst> with <src> at <mode>.
+write_json_atomic() {
+  local src="$1" dst="$2" mode="$3" dir tmp
+  dir="$(dirname "$dst")"
+  mkdir -p "$dir"
+  is_json_object "$src" || {
+    echo "dotrc-settings-sync: refusing to write invalid JSON object to $dst" >&2
+    return 1
+  }
+  tmp="$(umask 077 && mktemp "${dir}/.$(basename "$dst").tmp.XXXXXX")"
+  if cp -- "$src" "$tmp" \
+    && is_json_object "$tmp" \
+    && chmod "$mode" "$tmp" \
+    && mv -f -- "$tmp" "$dst"; then
+    return 0
+  fi
+  rm -f -- "$tmp"
+  return 1
+}
+
+# ---------------------------------------------------------------------------
+# jq filters
+# ---------------------------------------------------------------------------
+
+# merge(common, local):
+#   - object + object: recursive merge
+#   - array  + array : common + local, order-preserving dedup by value equality
+#   - container in common vs non-matching type in local: keep common container
+#     so malformed/mismatched local values cannot drop common deny/hooks
+#   - scalar (or scalar in common): local wins
+read -r -d '' JQ_MERGE <<'EOF' || true
+def dedup:
+  reduce .[] as $x ([]; if any(.[]; . == $x) then . else . + [$x] end);
+
+def deep_merge(c; l):
+  if (c | type) == "object" and (l | type) == "object" then
+    reduce (l | keys_unsorted)[] as $k (
+      c;
+      if has($k) then
+        .[$k] = deep_merge(.[$k]; l[$k])
+      else
+        .[$k] = l[$k]
+      end
+    )
+  elif (c | type) == "array" and (l | type) == "array" then
+    (c + l) | dedup
+  elif (c | type) == "object" or (c | type) == "array" then
+    c
+  else
+    l
+  end;
+
+deep_merge($common[0]; $local[0])
+EOF
+
+# subtract(live, bases):
+#   Remove values present in any baseline object in $bases.
+#   - keys absent from all baselines are preserved verbatim (even {} or [])
+#   - objects: recurse; drop empty result objects
+#   - arrays : keep elements absent from every baseline array, order-preserving;
+#              drop empty result arrays
+#   - scalars: keep only if different from every baseline value at this path
+read -r -d '' JQ_SUBTRACT <<'EOF' || true
+def dedup:
+  reduce .[] as $x ([]; if any(.[]; . == $x) then . else . + [$x] end);
+
+def subtract_val(v; bases):
+  if (bases | length) == 0 then
+    {keep: true, value: v}
+  elif (v | type) == "object" then
+    ([bases[] | select(type == "object")]) as $obases |
+    if ($obases | length) == 0 then
+      {keep: true, value: v}
+    else
+      (reduce (v | keys_unsorted)[] as $k (
+        {};
+        ([$obases[] | select(has($k)) | .[$k]]) as $cbases |
+        subtract_val(v[$k]; $cbases) as $r |
+        if $r.keep then .[$k] = $r.value else . end
+      )) as $out |
+      if ($out | length) > 0 then
+        {keep: true, value: $out}
+      else
+        {keep: false}
+      end
+    end
+  elif (v | type) == "array" then
+    ([bases[] | select(type == "array")]) as $abases |
+    if ($abases | length) == 0 then
+      {keep: true, value: v}
+    else
+      ([$abases[][]] | dedup) as $belems |
+      ([v[] | select(. as $e | (any($belems[]; . == $e) | not))] | dedup) as $out |
+      if ($out | length) > 0 then
+        {keep: true, value: $out}
+      else
+        {keep: false}
+      end
+    end
+  else
+    if any(bases[]; . == v) then
+      {keep: false}
+    else
+      {keep: true, value: v}
+    end
+  end;
+
+subtract_val($live[0]; $bases) | if .keep then .value else {} end
+EOF
+
+# find_missing(last_common, live):
+#   Report keys/array elements/structural types present in last_common that are
+#   missing or structurally replaced in live. Scalar value changes are normal
+#   overlay overrides and are not reported here.
+read -r -d '' JQ_MISSING_COMMON <<'EOF' || true
+def fmt_path:
+  if length == 0 then "<root>" else map(tostring) | join(".") end;
+
+def find_missing(lc; lv; p):
+  if (lc | type) == "object" then
+    if (lv | type) != "object" then
+      "\(p | fmt_path): expected object, found \(lv | type)"
+    else
+      (lc | keys_unsorted)[] as $k |
+      if (lv | has($k) | not) then
+        "\((p + [$k]) | fmt_path): key removed"
+      else
+        find_missing(lc[$k]; lv[$k]; p + [$k])
+      end
+    end
+  elif (lc | type) == "array" then
+    if (lv | type) != "array" then
+      "\(p | fmt_path): expected array, found \(lv | type)"
+    else
+      lc[] as $e |
+      if (any(lv[]; . == $e) | not) then
+        "\(p | fmt_path): missing element \($e | tojson)"
+      else
+        empty
+      end
+    end
+  else
+    if (lv | type) == "object" or (lv | type) == "array" then
+      "\(p | fmt_path): expected scalar, found \(lv | type)"
+    else
+      empty
+    end
+  end;
+
+find_missing($lc[0]; $live[0]; [])
+EOF
+
+# Warnings emitted on every sync (non-blocking):
+#   1. Protected scalar keys present in overlay
+#   2. Common scalar changed (or added) between last_common and new_common while
+#      shadowed by a different value in overlay
+#   3. Overlay type mismatch over a common object/array
+read -r -d '' JQ_WARNINGS <<'EOF' || true
+def is_scalar: (type != "object" and type != "array");
+
+def haspath($p):
+  if ($p | length) == 0 then true
+  elif type == "object" and has($p[0]) then .[$p[0]] | haspath($p[1:])
+  else false
+  end;
+
+def fmt_path: map(tostring) | join(".");
+
+def protected_warnings($ov; $prot):
+  $prot[] as $p |
+  if ($ov | haspath($p)) then
+    ($ov | getpath($p)) as $v |
+    if ($v | is_scalar) then
+      "protected key overridden in overlay: \($p | fmt_path) = \($v | tojson)"
+    else
+      empty
+    end
+  else
+    empty
+  end;
+
+def scalar_leaves($p):
+  if type == "object" then
+    keys_unsorted[] as $k | .[$k] | scalar_leaves($p + [$k])
+  elif is_scalar then
+    {path: $p, value: .}
+  else
+    empty
+  end;
+
+def drift_warnings($ov; $lc; $nc; $has_lc):
+  if $has_lc == "1" then
+    ($ov | scalar_leaves([])) as $leaf |
+    ($leaf.path) as $p |
+    if ($nc | haspath($p)) then
+      ($nc | getpath($p)) as $nv |
+      if ($nv | is_scalar) and ($nv != $leaf.value) then
+        if ($lc | haspath($p) | not) then
+          "common scalar added but shadowed by overlay: \($p | fmt_path) (common=\($nv | tojson), overlay=\($leaf.value | tojson); remove from overlay or reset in tool UI to follow common)"
+        else
+          ($lc | getpath($p)) as $lv |
+          if $lv != $nv then
+            "common scalar changed but shadowed by overlay: \($p | fmt_path) (common: \($lv | tojson) -> \($nv | tojson), overlay=\($leaf.value | tojson); remove from overlay or reset in tool UI to follow common)"
+          else
+            empty
+          end
+        end
+      else
+        empty
+      end
+    else
+      empty
+    end
+  else
+    empty
+  end;
+
+def container_mismatch_warnings($ov; $nc; $p):
+  if ($nc | type) == "object" and ($ov | type) == "object" then
+    ($ov | keys_unsorted)[] as $k |
+    if ($nc | has($k)) then
+      container_mismatch_warnings($ov[$k]; $nc[$k]; $p + [$k])
+    else
+      empty
+    end
+  elif (($nc | type) == "object" or ($nc | type) == "array") and (($ov | type) != ($nc | type)) then
+    "overlay type mismatch ignored for common \($nc | type): \($p | fmt_path) (overlay has \($ov | type))"
+  else
+    empty
+  end;
+
+protected_warnings($overlay[0]; $protected),
+drift_warnings($overlay[0]; $lc[0]; $nc[0]; $has_lc),
+container_mismatch_warnings($overlay[0]; $nc[0]; [])
+EOF
+
+json_merge() {
+  local common_file="$1" local_file="$2" out_file="$3"
+  jq --slurpfile common "$common_file" --slurpfile local "$local_file" -n "$JQ_MERGE" >"$out_file"
+}
+
+json_subtract() {
+  local live_file="$1" bases_file="$2" out_file="$3"
+  jq --slurpfile live "$live_file" --slurpfile bases "$bases_file" -n "$JQ_SUBTRACT" >"$out_file"
+}
+
+emit_warnings() {
+  local target="$1" overlay_file="$2" lc_file="$3" nc_file="$4" has_lc="$5" protected_json="$6"
+  local line
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    warn "[$target] $line"
+  done < <(
+    jq -r \
+      --argjson protected "$protected_json" \
+      --arg has_lc "$has_lc" \
+      --slurpfile overlay "$overlay_file" \
+      --slurpfile lc "$lc_file" \
+      --slurpfile nc "$nc_file" \
+      -n "$JQ_WARNINGS"
+  )
+}
+
+# Collect all valid JSON object revisions of <common_rel> from git log plus
+# the current file into <out_ndjson> (one compact JSON object per line).
+collect_common_history() {
+  local repo_dir="$1" common_rel="$2" common_file="$3" out_ndjson="$4" tmp_blob="$5"
+  local log_out sha line status rest path new_path key
+  local -A seen_revs=()
+  : >"$out_ndjson"
+
+  if log_out="$(
+    unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_PREFIX
+    git -c core.quotepath=false -C "$repo_dir" log --follow -m --name-status --format='COMMIT %H' -- "$common_rel" 2>/dev/null
+  )"; then
+    sha=""
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      case "$line" in
+        COMMIT\ *)
+          sha="${line#COMMIT }"
+          ;;
+        *)
+          [ -n "$sha" ] || continue
+          status="${line%%$'\t'*}"
+          rest="${line#*$'\t'}"
+          case "$status" in
+            D*) continue ;;
+            R*|C*)
+              new_path="${rest#*$'\t'}"
+              path="$new_path"
+              ;;
+            *)
+              path="$rest"
+              ;;
+          esac
+          [ -n "$path" ] || continue
+          key="${sha}:${path}"
+          if [ -n "${seen_revs[$key]+x}" ]; then
+            continue
+          fi
+          seen_revs["$key"]=1
+          if (
+            unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_PREFIX
+            git -C "$repo_dir" show "$key" >"$tmp_blob" 2>/dev/null
+          ); then
+            if is_json_object "$tmp_blob"; then
+              jq -c . "$tmp_blob" >>"$out_ndjson"
+            else
+              warn "[$t_name] skipping non-object historical revision ${sha:0:12}:${path}"
+            fi
+          fi
+          ;;
+      esac
+    done <<<"$log_out"
+  fi
+
+  jq -c . "$common_file" >>"$out_ndjson"
+}
+
+# ---------------------------------------------------------------------------
+# sync
+# ---------------------------------------------------------------------------
+
+sync_target() {
+  local target="$1" repo_dir="$2" if_migrated="$3"
+  target_spec "$target" || return 1
+
+  local common_file="${repo_dir}/${t_common_rel}"
+  local last_common="${t_state_dir}/last_common.json"
+  local last_generated="${t_state_dir}/last_generated.json"
+
+  # Check migration state before creating state root or lock file.
+  if [ "$if_migrated" -eq 1 ]; then
+    if [ ! -d "$t_state_dir" ] || [ ! -f "$last_common" ]; then
+      return 0
+    fi
+  fi
+
+  mkdir -p "$(dirname "$t_lock_file")"
+
+  (
+    exec 9>"$t_lock_file"
+    if ! flock -w 30 9; then
+      echo "dotrc-settings-sync: [$target] could not acquire lock $t_lock_file within 30s" >&2
+      exit 1
+    fi
+
+    # Re-check under lock.
+    if [ "$if_migrated" -eq 1 ]; then
+      if [ ! -d "$t_state_dir" ] || [ ! -f "$last_common" ]; then
+        exit 0
+      fi
+    fi
+
+    if [ ! -f "$common_file" ]; then
+      echo "dotrc-settings-sync: [$target] common settings not found: $common_file" >&2
+      exit 1
+    fi
+    if ! is_json_object "$common_file"; then
+      echo "dotrc-settings-sync: [$target] common settings is not a valid JSON object: $common_file" >&2
+      exit 1
+    fi
+
+    if [ -L "$t_live" ]; then
+      echo "dotrc-settings-sync: [$target] live file is a symlink ($t_live); run migrate first" >&2
+      exit 1
+    fi
+
+    local has_lc=0
+    if [ -f "$last_common" ]; then
+      if ! is_json_object "$last_common"; then
+        echo "dotrc-settings-sync: [$target] state file is corrupted: $last_common" >&2
+        exit 1
+      fi
+      has_lc=1
+    elif [ -e "$t_live" ]; then
+      echo "dotrc-settings-sync: [$target] live file exists without initialized state ($t_state_dir); run migrate first" >&2
+      exit 1
+    fi
+
+    local work_tmp
+    work_tmp="$(umask 077 && mktemp -d)"
+    local live_stage=""
+    trap 'rm -rf "$work_tmp"; if [ -n "$live_stage" ]; then rm -f -- "$live_stage"; fi' EXIT
+
+    local empty_json="${work_tmp}/empty.json"
+    printf '{}\n' >"$empty_json"
+
+    local existing_overlay="$empty_json"
+    if [ -e "$t_overlay" ] || [ -L "$t_overlay" ]; then
+      if ! is_json_object "$t_overlay"; then
+        echo "dotrc-settings-sync: [$target] overlay is not a valid JSON object: $t_overlay" >&2
+        exit 1
+      fi
+      existing_overlay="$t_overlay"
+    fi
+
+    local max_race_attempts=5 attempt=0
+    local max_corrupt_attempts=3
+    while [ "$attempt" -lt "$max_race_attempts" ]; do
+      attempt=$((attempt + 1))
+      local live_present=0 live_corrupt=0 live_mode="600" hash_before=""
+      local snap_live="${work_tmp}/snap_live.json"
+      local effective_overlay="$existing_overlay"
+      local captured_overlay=0
+      local new_overlay_file="${work_tmp}/new_overlay.json"
+      local merged_file="${work_tmp}/merged.json"
+      local missing_out="" backup_path=""
+
+      if [ -L "$t_live" ]; then
+        echo "dotrc-settings-sync: [$target] live file became a symlink ($t_live); aborting" >&2
+        exit 1
+      elif [ -e "$t_live" ]; then
+        if [ ! -f "$t_live" ]; then
+          echo "dotrc-settings-sync: [$target] live path is not a regular file: $t_live" >&2
+          exit 1
+        fi
+        live_present=1
+        live_mode="$(file_mode "$t_live" || printf '600')"
+        local c_try=0
+        live_corrupt=1
+        while [ "$c_try" -lt "$max_corrupt_attempts" ]; do
+          c_try=$((c_try + 1))
+          cp -- "$t_live" "$snap_live"
+          hash_before="$(file_sha256 "$snap_live")"
+          if is_json_object "$snap_live"; then
+            live_corrupt=0
+            break
+          fi
+          if [ "$c_try" -lt "$max_corrupt_attempts" ]; then
+            sleep 0.1
+          fi
+        done
+
+        if [ "$live_corrupt" -eq 1 ]; then
+          backup_path="$(backup_file "$snap_live" "$t_state_dir" "corrupt")"
+          warn "[$target] live settings is not valid JSON after ${max_corrupt_attempts} attempts; backed up to ${backup_path}, skipping capture and regenerating from common + existing overlay"
+          effective_overlay="$existing_overlay"
+        elif [ -f "$last_generated" ] && cmp -s "$snap_live" "$last_generated"; then
+          # Fast path: no tool writes since last sync; keep overlay (including hand edits).
+          effective_overlay="$existing_overlay"
+        else
+          # Capture path: live changed since last_generated (or last_generated missing).
+          if [ "$has_lc" -eq 1 ]; then
+            missing_out="$(
+              jq -r --slurpfile lc "$last_common" --slurpfile live "$snap_live" -n "$JQ_MISSING_COMMON"
+            )"
+            if [ -n "$missing_out" ]; then
+              backup_path="$(backup_file "$snap_live" "$t_state_dir" "modified-common")"
+              warn "[$target] common settings entries were missing or modified in live; backed up live to ${backup_path} and restoring from common:"
+              while IFS= read -r mline; do
+                [ -n "$mline" ] || continue
+                warn "[$target]   $mline"
+              done <<<"$missing_out"
+            fi
+          fi
+
+          local bases_file="${work_tmp}/bases.ndjson"
+          : >"$bases_file"
+          if [ "$has_lc" -eq 1 ]; then
+            jq -c . "$last_common" >>"$bases_file"
+          fi
+          jq -c . "$common_file" >>"$bases_file"
+
+          json_subtract "$snap_live" "$bases_file" "$new_overlay_file"
+          effective_overlay="$new_overlay_file"
+          captured_overlay=1
+        fi
+      fi
+
+      json_merge "$common_file" "$effective_overlay" "$merged_file"
+      if ! is_json_object "$merged_file"; then
+        echo "dotrc-settings-sync: [$target] generated JSON validation failed" >&2
+        exit 1
+      fi
+
+      # Stage generated live file in the target directory before final hash check.
+      local live_dir
+      live_dir="$(dirname "$t_live")"
+      mkdir -p "$live_dir"
+      live_stage="$(umask 077 && mktemp "${live_dir}/.$(basename "$t_live").tmp.XXXXXX")"
+      cp -- "$merged_file" "$live_stage"
+      if ! is_json_object "$live_stage"; then
+        echo "dotrc-settings-sync: [$target] staged JSON validation failed" >&2
+        exit 1
+      fi
+      chmod "$live_mode" "$live_stage"
+
+      # Re-check live hash right before mv to minimize the concurrent-write window.
+      local race_detected=0
+      if [ "$live_present" -eq 1 ]; then
+        if [ -L "$t_live" ] || [ ! -f "$t_live" ]; then
+          race_detected=1
+        else
+          local hash_now
+          hash_now="$(file_sha256 "$t_live")"
+          if [ "$hash_now" != "$hash_before" ]; then
+            race_detected=1
+          fi
+        fi
+      else
+        if [ -e "$t_live" ] || [ -L "$t_live" ]; then
+          race_detected=1
+        fi
+      fi
+
+      if [ "$race_detected" -eq 1 ]; then
+        rm -f -- "$live_stage"
+        live_stage=""
+        continue
+      fi
+
+      # Replace live atomically (skip mv when bytes already match to avoid
+      # unnecessary hot-reload churn on no-op syncs).
+      if [ "$live_present" -eq 1 ] && cmp -s "$live_stage" "$snap_live"; then
+        rm -f -- "$live_stage"
+        live_stage=""
+      else
+        mv -f -- "$live_stage" "$t_live"
+        live_stage=""
+      fi
+
+      # Persist captured overlay after live is in place.
+      if [ "$captured_overlay" -eq 1 ]; then
+        write_json_atomic "$effective_overlay" "$t_overlay" 600
+      fi
+
+      # Emit warnings using pre-update last_common and new_common.
+      local lc_for_warn="$empty_json"
+      [ "$has_lc" -eq 1 ] && lc_for_warn="$last_common"
+      emit_warnings "$target" "$effective_overlay" "$lc_for_warn" "$common_file" "$has_lc" "$t_protected_json"
+
+      # Update state files strictly after live mv.
+      mkdir -p "$t_state_dir"
+      write_json_atomic "$merged_file" "$last_generated" 600
+      write_json_atomic "$common_file" "$last_common" 600
+      exit 0
+    done
+
+    echo "dotrc-settings-sync: [$target] live file changed concurrently ${max_race_attempts} times; aborting without overwriting" >&2
+    exit 1
+  )
+}
+
+# ---------------------------------------------------------------------------
+# migrate
+# ---------------------------------------------------------------------------
+
+migrate_target() {
+  local target="$1" repo_dir="$2" source_file="$3"
+  target_spec "$target" || return 1
+
+  local common_file="${repo_dir}/${t_common_rel}"
+  local last_common="${t_state_dir}/last_common.json"
+  local last_generated="${t_state_dir}/last_generated.json"
+
+  mkdir -p "$(dirname "$t_lock_file")"
+
+  # Check if already migrated (delegate to sync if no --source).
+  local delegate_sync=0 rc=0
+  (
+    exec 9>"$t_lock_file"
+    if ! flock -w 30 9; then
+      echo "dotrc-settings-sync: [$target] could not acquire lock $t_lock_file within 30s" >&2
+      exit 1
+    fi
+
+    if [ -f "$last_common" ] && [ ! -L "$t_live" ]; then
+      if [ -n "$source_file" ]; then
+        echo "dotrc-settings-sync: [$target] already migrated; refusing --source to avoid overwriting existing overlay" >&2
+        exit 1
+      fi
+      # Signal outer scope to run normal sync cleanly without nested lock.
+      exit 20
+    fi
+
+    if [ ! -f "$common_file" ]; then
+      echo "dotrc-settings-sync: [$target] common settings not found: $common_file" >&2
+      exit 1
+    fi
+    if ! is_json_object "$common_file"; then
+      echo "dotrc-settings-sync: [$target] common settings is not a valid JSON object: $common_file" >&2
+      exit 1
+    fi
+
+    local work_tmp
+    work_tmp="$(umask 077 && mktemp -d)"
+    local live_stage=""
+    trap 'rm -rf "$work_tmp"; if [ -n "$live_stage" ]; then rm -f -- "$live_stage"; fi' EXIT
+
+    local empty_json="${work_tmp}/empty.json"
+    printf '{}\n' >"$empty_json"
+
+    local existing_overlay="$empty_json"
+    if [ -e "$t_overlay" ] || [ -L "$t_overlay" ]; then
+      if ! is_json_object "$t_overlay"; then
+        echo "dotrc-settings-sync: [$target] overlay is not a valid JSON object: $t_overlay" >&2
+        exit 1
+      fi
+      existing_overlay="$t_overlay"
+    fi
+
+    local captured_file="${work_tmp}/captured.json"
+    local effective_overlay="${work_tmp}/effective_overlay.json"
+    local merged_file="${work_tmp}/merged.json"
+    local bases_file="${work_tmp}/bases.ndjson"
+    local tmp_blob="${work_tmp}/blob.json"
+    local live_mode="600"
+    local show_overlay=0
+    local check_live_hash=0
+    local hash_before=""
+
+    if [ -n "$source_file" ]; then
+      if [ ! -f "$source_file" ] || [ ! -r "$source_file" ]; then
+        echo "dotrc-settings-sync: [$target] --source file not readable: $source_file" >&2
+        exit 1
+      fi
+      if ! is_json_object "$source_file"; then
+        echo "dotrc-settings-sync: [$target] --source is not a valid JSON object: $source_file" >&2
+        exit 1
+      fi
+      backup_file "$source_file" "$t_state_dir" "pre-migrate-source" >/dev/null
+      if [ -f "$t_live" ] && [ ! -L "$t_live" ]; then
+        live_mode="$(file_mode "$t_live" || printf '600')"
+        backup_file "$t_live" "$t_state_dir" "pre-migrate-live" >/dev/null
+      fi
+      jq -c . "$common_file" >"$bases_file"
+      json_subtract "$source_file" "$bases_file" "$captured_file"
+      show_overlay=1
+    elif [ -L "$t_live" ]; then
+      if [ -e "$t_live" ]; then
+        local snap="${work_tmp}/symlink_target.json"
+        cp -- "$t_live" "$snap"
+        if ! is_json_object "$snap"; then
+          local bp
+          bp="$(backup_file "$snap" "$t_state_dir" "pre-migrate-corrupt")"
+          echo "dotrc-settings-sync: [$target] symlink target is not valid JSON (backed up to $bp); fix before migrating" >&2
+          exit 1
+        fi
+        backup_file "$snap" "$t_state_dir" "pre-migrate" >/dev/null
+        jq -c . "$common_file" >"$bases_file"
+        json_subtract "$snap" "$bases_file" "$captured_file"
+        show_overlay=1
+      else
+        warn "[$target] live path $t_live is a broken symlink; replacing with merged file"
+        cp -- "$empty_json" "$captured_file"
+      fi
+    elif [ -e "$t_live" ]; then
+      if [ ! -f "$t_live" ]; then
+        echo "dotrc-settings-sync: [$target] live path is not a regular file: $t_live" >&2
+        exit 1
+      fi
+      local snap="${work_tmp}/real_live.json"
+      live_mode="$(file_mode "$t_live" || printf '600')"
+      cp -- "$t_live" "$snap"
+      hash_before="$(file_sha256 "$snap")"
+      check_live_hash=1
+      if ! is_json_object "$snap"; then
+        local bp
+        bp="$(backup_file "$snap" "$t_state_dir" "pre-migrate-corrupt")"
+        echo "dotrc-settings-sync: [$target] existing live file is not valid JSON (backed up to $bp); fix before migrating" >&2
+        exit 1
+      fi
+      backup_file "$snap" "$t_state_dir" "pre-migrate" >/dev/null
+      collect_common_history "$repo_dir" "$t_common_rel" "$common_file" "$bases_file" "$tmp_blob"
+      json_subtract "$snap" "$bases_file" "$captured_file"
+      show_overlay=1
+    else
+      # Fresh machine: no live file yet.
+      cp -- "$empty_json" "$captured_file"
+    fi
+
+    json_merge "$existing_overlay" "$captured_file" "$effective_overlay"
+    json_merge "$common_file" "$effective_overlay" "$merged_file"
+    if ! is_json_object "$merged_file"; then
+      echo "dotrc-settings-sync: [$target] generated JSON validation failed" >&2
+      exit 1
+    fi
+
+    local live_dir
+    live_dir="$(dirname "$t_live")"
+    mkdir -p "$live_dir"
+    live_stage="$(umask 077 && mktemp "${live_dir}/.$(basename "$t_live").tmp.XXXXXX")"
+    cp -- "$merged_file" "$live_stage"
+    if ! is_json_object "$live_stage"; then
+      echo "dotrc-settings-sync: [$target] staged JSON validation failed" >&2
+      exit 1
+    fi
+    chmod "$live_mode" "$live_stage"
+
+    if [ "$check_live_hash" -eq 1 ]; then
+      if [ -L "$t_live" ] || [ ! -f "$t_live" ] || [ "$(file_sha256 "$t_live")" != "$hash_before" ]; then
+        echo "dotrc-settings-sync: [$target] live file changed during migration; retry migrate" >&2
+        exit 1
+      fi
+    fi
+
+    # Atomic rename replaces a symlink itself (POSIX rename does not follow it)
+    # as well as an existing regular file, avoiding any absent-file window.
+    mv -f -- "$live_stage" "$t_live"
+    live_stage=""
+
+    write_json_atomic "$effective_overlay" "$t_overlay" 600
+
+    emit_warnings "$target" "$effective_overlay" "$empty_json" "$common_file" "0" "$t_protected_json"
+
+    mkdir -p "$t_state_dir"
+    write_json_atomic "$merged_file" "$last_generated" 600
+    write_json_atomic "$common_file" "$last_common" 600
+
+    if [ "$show_overlay" -eq 1 ]; then
+      echo "dotrc-settings-sync: [$target] migrated; overlay written to $t_overlay:" >&2
+      cat -- "$t_overlay"
+    fi
+    exit 0
+  ) || {
+    rc=$?
+    if [ "$rc" -eq 20 ]; then
+      delegate_sync=1
+    else
+      return "$rc"
+    fi
+  }
+
+  if [ "$delegate_sync" -eq 1 ]; then
+    sync_target "$target" "$repo_dir" 0
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# CLI dispatch
+# ---------------------------------------------------------------------------
+
+main() {
+  if [ $# -eq 0 ]; then
+    usage >&2
+    exit 1
+  fi
+
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+  esac
+
+  require_deps
+
+  local cmd="$1"
+  shift
+
+  local repo_dir=""
+  case "$cmd" in
+    sync)
+      local if_migrated=0
+      local targets=()
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --if-migrated)
+            if_migrated=1
+            shift
+            ;;
+          --repo)
+            [ $# -ge 2 ] || die "--repo requires a directory argument"
+            repo_dir="$2"
+            shift 2
+            ;;
+          -h|--help)
+            usage
+            exit 0
+            ;;
+          --)
+            shift
+            while [ $# -gt 0 ]; do
+              targets+=("$1")
+              shift
+            done
+            ;;
+          -*)
+            die "unknown option for sync: $1"
+            ;;
+          *)
+            targets+=("$1")
+            shift
+            ;;
+        esac
+      done
+      [ "${#targets[@]}" -gt 0 ] || die "sync requires at least one target (claude, agy, or all)"
+      [ -n "$repo_dir" ] || repo_dir="$(resolve_main_repo)"
+
+      local expanded=() t
+      for t in "${targets[@]}"; do
+        if [ "$t" = "all" ]; then
+          expanded+=(claude agy)
+        else
+          expanded+=("$t")
+        fi
+      done
+
+      local failed=0
+      for t in "${expanded[@]}"; do
+        sync_target "$t" "$repo_dir" "$if_migrated" || failed=1
+      done
+      exit "$failed"
+      ;;
+    migrate)
+      local source_file=""
+      local targets=()
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --source)
+            [ $# -ge 2 ] || die "--source requires a file argument"
+            source_file="$2"
+            shift 2
+            ;;
+          --repo)
+            [ $# -ge 2 ] || die "--repo requires a directory argument"
+            repo_dir="$2"
+            shift 2
+            ;;
+          -h|--help)
+            usage
+            exit 0
+            ;;
+          --)
+            shift
+            while [ $# -gt 0 ]; do
+              targets+=("$1")
+              shift
+            done
+            ;;
+          -*)
+            die "unknown option for migrate: $1"
+            ;;
+          *)
+            targets+=("$1")
+            shift
+            ;;
+        esac
+      done
+      [ "${#targets[@]}" -eq 1 ] || die "migrate requires exactly one target (claude or agy)"
+      [ -n "$repo_dir" ] || repo_dir="$(resolve_main_repo)"
+      migrate_target "${targets[0]}" "$repo_dir" "$source_file"
+      ;;
+    *)
+      die "unknown subcommand: $cmd (expected 'sync' or 'migrate')"
+      ;;
+  esac
+}
+
+main "$@"
