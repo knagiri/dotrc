@@ -1771,26 +1771,47 @@ fi
 # Both unattended (`--mode auto`) and `--tmux` (`--mode accept-edits`, inside
 # and outside tmux, with and without `--model`) must pass `--settings` before
 # `-i`, carrying a valid JSON object built with jq for the exact `-c <wt_path>`.
-agy_trust_unattended="$tmp/agy-trust-unattended.log"
-want_wt="${cwdrepo}/.worktrees/agytrustauto"
-want_json="$(jq -cn --arg p "$want_wt" '{trustedWorkspaces: [$p]}')"
-out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
-  export PATH="$stubbin:$PATH" TMUX_STUB_LOG="$agy_trust_unattended" CLAUDE_STUB_ROSTER="$emptyroster"
-  "$wt" --agent agy agytrustauto -- "work"; } 2>&1)"; rc=$?
-settings_line="$(grep -n -Fx -- '--settings' "$agy_trust_unattended" | head -n1 | cut -d: -f1)"
-prompt_flag_line="$(grep -n -Fx -- '-i' "$agy_trust_unattended" | head -n1 | cut -d: -f1)"
-got_json="$(sed -n "$(( ${settings_line:-0} + 1 ))p" "$agy_trust_unattended" 2>/dev/null)"
-got_c_path="$(grep -A1 -Fx -- '-c' "$agy_trust_unattended" | tail -n1)"
-if [ "$rc" -eq 0 ] \
-   && [ -n "$settings_line" ] && [ -n "$prompt_flag_line" ] && [ "$settings_line" -lt "$prompt_flag_line" ] \
-   && [ "$got_c_path" = "$want_wt" ] \
-   && [ "$got_json" = "$want_json" ] \
-   && jq -e --arg p "$want_wt" '. == {trustedWorkspaces: [$p]}' >/dev/null <<<"$got_json"; then
-  echo "ok: unattended agy passes --settings trustedWorkspaces JSON matching -c before -i"
-else
-  echo "FAIL: unattended agy --settings rc=$rc settings_line=$settings_line i_line=$prompt_flag_line got_json=$got_json want=$want_json"
-  sed 's/^/  argv| /' "$agy_trust_unattended" 2>/dev/null; fail=1
-fi
+for auto_case in "nomodel|" "withmodel|gemini-pro"; do
+  alabel="${auto_case%%|*}"
+  amodel="${auto_case#*|}"
+  aname="agytrustauto${alabel}"
+  alog="$tmp/agy-trust-unattended-${alabel}.log"
+  want_wt="${cwdrepo}/.worktrees/${aname}"
+  want_json="$(jq -cn --arg p "$want_wt" '{trustedWorkspaces: [$p]}')"
+  model_args=()
+  [ -z "$amodel" ] || model_args=(--model "$amodel")
+  out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
+    export PATH="$stubbin:$PATH" TMUX_STUB_LOG="$alog" CLAUDE_STUB_ROSTER="$emptyroster"
+    "$wt" --agent agy "${model_args[@]}" "$aname" -- "work"; } 2>&1)"; rc=$?
+  mode_line="$(grep -n -Fx -- '--mode' "$alog" | head -n1 | cut -d: -f1)"
+  model_line="$(grep -n -Fx -- '--model' "$alog" | head -n1 | cut -d: -f1)"
+  settings_line="$(grep -n -Fx -- '--settings' "$alog" | head -n1 | cut -d: -f1)"
+  prompt_flag_line="$(grep -n -Fx -- '-i' "$alog" | head -n1 | cut -d: -f1)"
+  got_mode="$(sed -n "$(( ${mode_line:-0} + 1 ))p" "$alog" 2>/dev/null)"
+  got_model="$(sed -n "$(( ${model_line:-0} + 1 ))p" "$alog" 2>/dev/null)"
+  got_json="$(sed -n "$(( ${settings_line:-0} + 1 ))p" "$alog" 2>/dev/null)"
+  got_c_path="$(grep -A1 -Fx -- '-c' "$alog" | tail -n1)"
+  order_ok=1
+  if [ -n "$amodel" ]; then
+    [ -n "$model_line" ] && [ "$got_model" = "$amodel" ] \
+      && [ "${mode_line:-0}" -lt "$model_line" ] && [ "$model_line" -lt "${settings_line:-0}" ] \
+      || order_ok=0
+  else
+    [ -z "$model_line" ] || order_ok=0
+  fi
+  if [ "$rc" -eq 0 ] && [ "$order_ok" -eq 1 ] \
+     && [ -n "$mode_line" ] && [ "$got_mode" = "auto" ] \
+     && [ -n "$settings_line" ] && [ -n "$prompt_flag_line" ] \
+     && [ "$mode_line" -lt "$settings_line" ] && [ "$settings_line" -lt "$prompt_flag_line" ] \
+     && [ "$got_c_path" = "$want_wt" ] \
+     && [ "$got_json" = "$want_json" ] \
+     && jq -e --arg p "$want_wt" '. == {trustedWorkspaces: [$p]}' >/dev/null <<<"$got_json"; then
+    echo "ok: unattended agy ($alabel) passes --settings trustedWorkspaces JSON matching -c before -i"
+  else
+    echo "FAIL: unattended agy ($alabel) --settings rc=$rc mode=$mode_line($got_mode) model=$model_line($got_model) settings=$settings_line i=$prompt_flag_line got_json=$got_json want=$want_json"
+    sed 's/^/  argv| /' "$alog" 2>/dev/null; fail=1
+  fi
+done
 
 # --agent agy --tmux outside tmux (direct agy_cmd branch, --mode accept-edits):
 agy_trust_tmux_out="$tmp/agy-trust-tmux-out.log"

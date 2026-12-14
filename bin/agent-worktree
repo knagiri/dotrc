@@ -387,7 +387,7 @@ fi
 session=""
 if [ -n "$prompt" ] && { [ "$target_agent" = agy ] || [ "$use_tmux" = 1 ]; }; then
   if [ "$target_agent" = agy ] && ! command -v jq >/dev/null 2>&1; then
-    echo "$prog: jq is required to launch agy" >&2
+    echo "$prog: jq is required to launch agy (to build --settings JSON)" >&2
     exit 1
   fi
   session="$(agent_sanitize_tmux_session "$(basename "$main_top")_${name}")"
@@ -779,8 +779,8 @@ fi
 
 # Detached tmux session launch:
 #   - claude --tmux: interactive claude with acceptEdits
-#   - agy (default): unattended agy with `--mode auto -i <prompt>`
-#   - agy --tmux:    interactive agy with `--mode accept-edits -i <prompt>`
+#   - agy (default): unattended agy with `--mode auto --settings <json> -i <prompt>`
+#   - agy --tmux:    interactive agy with `--mode accept-edits --settings <json> -i <prompt>`
 #
 # Strip caller session markers on BOTH the outer tmux call (so starting a new
 # tmux server never poisons its global environment) and the pane command.
