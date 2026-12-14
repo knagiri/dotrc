@@ -231,6 +231,8 @@ worktree 作成（`<main-top>/.worktrees/<name>`）・`git fetch`・base 解決�
 
 `agy` の `-p` と `-i` はプロンプト文字列をフラグ値として取るため、常に `-i "<prompt>"` / `-p "<prompt>"` の形で渡す。
 
+`agent-worktree` が `agy` を起動する両経路（無人・`--tmux`）では、`--settings '{"trustedWorkspaces":["<wt_path>"]}'` を渡して worktree をその起動に限って信頼済み workspace とする。親リポジトリが `~/.gemini/antigravity-cli/settings.json` の `trustedWorkspaces` に入っていても配下の `.worktrees/<name>` は未信頼扱いになり、未信頼ディレクトリで `agy -i` を起動すると確認画面が出て、初回ターンの全 hook payload で `cwd` が `""`（`workspacePaths` が `[]`）になる（実測: 確認画面が出る起動では初回ターンの `cwd` が空、同じ起動に `--settings` で当該 worktree を渡すと確認画面が出ず初回ターンの `SessionStart` から `cwd` が worktree パスになる）。委譲は初回ターンで作業を完結するため `agent-queue` の DB で `cwd` が NULL のまま残り、`--repo-scope` picker（`C-q q`）から委譲先が消える。`--settings` は 1 回の起動だけに効いて `~/.gemini/antigravity-cli/settings.json` へ保存しないため、毎回新しく作られる worktree を永続設定ファイルを書き換えずに信頼できる。
+
 完了報告は Claude 同士の委譲では引き続き `SendMessage` も併用しつつ、`agy` 委譲および異種エージェント委譲（Claude ↔ `agy`）の無人委譲（既定、`--tmux` 無し）では `.delegate/report.md`（構造化報告）＋ `agent-queue memo`（要約・PR URL）を共通プロトコルとし、親への完了・質問・中断の通知と親の自動起床は統一受信トレイ（`agent-queue send` / `inbox` / `wait` と `agent-queue watch` の自動配送）が担う（[agent-queue-inbox.md](agent-queue-inbox.md)）。`--tmux` の人間同席セッションでは、誤って無人完了・自動停止（`agent-stop-bg`）の対象にならないよう `## 委譲元` の報告先メタデータのみを残し、`.delegate/report.md`・`agent-queue memo`・`agent-queue send` 指示は注入しない。
 
 ### クロスレビュー・セカンドオピニオン（`bin/agent-review-once`）
