@@ -469,6 +469,7 @@ printf '{"agent-queue":{}}\n' >"$arepo/dot/gemini-config/hooks.json"
 printf '{"permissions":{}}\n' >"$arepo/dot/agy-cli/settings.json"
 cp "$src" "$arepo/bin/deploy.sh"
 cp "$here/../bin/lib/agy-rules-sync.sh" "$arepo/bin/lib/agy-rules-sync.sh"
+cp "$here/../bin/lib/agy-skills-sync.sh" "$arepo/bin/lib/agy-skills-sync.sh"
 chmod +x "$arepo/bin/deploy.sh"
 arepo="$(cd "$arepo" && pwd -P)"
 
@@ -492,8 +493,12 @@ check "shared rules are synced to ~/.gemini/config/rules with trigger frontmatte
        && grep -qxF 'trigger: always_on' "$home_k/.gemini/config/rules/shared.md" \
        && [ ! -e "$home_k/.gemini/config/rules/claude-settings.md" ]
      then echo 0; else echo 1; fi)"
-check "shared skills are linked into ~/.gemini/config/skills while schedule-session is skipped" \
-  "$(if links_to "$home_k/.gemini/config/skills/shared-skill" "$arepo/dot/claude/skills/shared-skill" \
+check "shared skills are copied into ~/.gemini/config/skills with marker while schedule-session is skipped" \
+  "$(if [ -d "$home_k/.gemini/config/skills/shared-skill" ] \
+       && [ ! -L "$home_k/.gemini/config/skills/shared-skill" ] \
+       && [ -f "$home_k/.gemini/config/skills/shared-skill/.dotrc-agy-generated" ] \
+       && [ -f "$home_k/.gemini/config/skills/shared-skill/SKILL.md" ] \
+       && [ ! -L "$home_k/.gemini/config/skills/shared-skill/SKILL.md" ] \
        && [ ! -e "$home_k/.gemini/config/skills/schedule-session" ]
      then echo 0; else echo 1; fi)"
 

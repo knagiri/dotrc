@@ -117,21 +117,10 @@ if [ -f "${REPO_DIR}/bin/lib/agy-rules-sync.sh" ] && [ -d "${__dotfiles_path}/cl
     . "${REPO_DIR}/bin/lib/agy-rules-sync.sh"
     agy_sync_rules "${__dotfiles_path}/claude/rules" "${HOME}/.gemini/config/rules"
 fi
-if [ -d "${__dotfiles_path}/claude/skills" ]; then
-    mkdir -p "${HOME}/.gemini/config/skills"
-    for __skill_dir in "${__dotfiles_path}/claude/skills"/*; do
-        [ -f "${__skill_dir}/SKILL.md" ] || continue
-        __skill_name="$(basename "${__skill_dir}")"
-        case "${__skill_name}" in
-            schedule-session) continue ;;  # Claude-only scheduling wrapper
-        esac
-        __skill_dst="${HOME}/.gemini/config/skills/${__skill_name}"
-        if [ -d "${__skill_dst}" ] && [ ! -L "${__skill_dst}" ]; then
-            echo "deploy.sh: ${__skill_dst} exists as a real directory; skipped linking ${__skill_dir}" >&2
-            continue
-        fi
-        dotlink "${__skill_dir}" "${__skill_dst}"
-    done
+if [ -f "${REPO_DIR}/bin/lib/agy-skills-sync.sh" ] && [ -d "${__dotfiles_path}/claude/skills" ]; then
+    # shellcheck source=bin/lib/agy-skills-sync.sh
+    . "${REPO_DIR}/bin/lib/agy-skills-sync.sh"
+    agy_sync_skills "${__dotfiles_path}/claude/skills" "${HOME}/.gemini/config/skills"
 fi
 
 # mise: trust this checkout's configs, including those of every worktree under
