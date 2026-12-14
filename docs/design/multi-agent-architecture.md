@@ -169,6 +169,7 @@ flowchart TB
 ### Agent 固有の差異への対処
 
 - Rules の frontmatter 差: `agy 1.5.25` の実測では、`AGENTS.md` は frontmatter 無しで常に読まれる一方、`rules/*.md` は frontmatter 無しや Claude の `paths:` 形式を黙って無視する（`trigger: always_on` と `trigger: model_decision` + `description:` がロードされ、`trigger: glob` は `read_file` では発火しなかった）。したがって `dot/agent/rules/` は Claude 形式のまま単一管理し、`bin/deploy.sh` が `~/.gemini/config/rules/` へ展開する際に frontmatter を変換して書き出す（無指定 → `trigger: always_on`、`paths:` 付き → `trigger: model_decision` + `description:`）。
+- Skills の配置形式差: `agy` は起動時の skill 一覧注入は symlink 越しでも成功する一方、遅延読み込みで `read_file` が `~/.gemini/config/skills/` 配下から外へ解決される symlink（ディレクトリ・ファイル双方）をハードコードされた保護境界で拒否する。そのため `bin/deploy.sh` は `bin/lib/agy-skills-sync.sh` で `dot/claude/skills/<name>/` を実ファイルのコピーとして再帰同期（内部 symlink も実体化し `.dotrc-agy-generated` マーカーを付与）する。`agents/`・`AGENTS.md`・`hooks.json` の symlink は影響を受けないため symlink のまま維持する。
 - Subagent 定義: Antigravity の `agents/*.md` は `subagent: true`, `mainAgent: false`, `tools: [...]` を要求し、`model` フィールドを持たない（`invoke_subagent` の `Model` 引数 `pro` / `flash` / `flash_lite` で指定）。共通スキル本文では上位 tier / 標準 tier / 軽量 tier の役割名で記述し、各 agent 固有の対応表を 1 箇所に集約する。
 - Permissions（`dot/agy-cli/settings.json`）: `dot/claude/settings.json` と同じ最小権限ポリシー（`gh-*` / `agent-*` / `git-reap-gone` / `git-wt-stash` / 検証コマンドを allow、`.env` 読み取りや `git stash` / `git push -f` 等を deny）を Antigravity の `command(...)` / `read_file(...)` / `write_file(...)` 形式で定義する。`agy 1.5.25` の実測で `write_file(**)` はパスにマッチせず素通りし、`write_file(*)`（単一 `*`）がハードブロックしたため、パスワイルドカードには単一 `*` を使う。
 
