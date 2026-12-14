@@ -259,22 +259,24 @@ check "backup failure preserves existing skill, cleans up tmp/bak dirs, and retu
      then echo 0; else echo 1; fi)"
 
 # Prune failure (read-only subdirectory) sets rc=1 and reports context on stderr.
-prune_src="$tmp/prune-src"
-prune_dst="$tmp/prune-dst"
-mkdir -p "$prune_src/keep" "$prune_dst/stale-ro/sub"
-printf 'keep skill\n' >"$prune_src/keep/SKILL.md"
-printf 'generated-by: dotrc-agy-skills-sync\n' >"$prune_dst/stale-ro/$AGY_SKILLS_GENERATED_MARKER"
-printf 'stale skill\n' >"$prune_dst/stale-ro/SKILL.md"
-printf 'locked\n' >"$prune_dst/stale-ro/sub/locked.txt"
-chmod 555 "$prune_dst/stale-ro/sub"
-agy_sync_skills "$prune_src" "$prune_dst" 2>"$tmp/prune.err"; rc_prune=$?
-chmod 755 "$prune_dst/stale-ro/sub"
-check "prune failure leaves stale dir intact, logs error with path, and returns non-zero" \
-  "$(if [ "$rc_prune" -ne 0 ] \
-       && [ -d "$prune_dst/stale-ro/sub" ] \
-       && [ -f "$prune_dst/keep/SKILL.md" ] \
-       && grep -qF "agy-skills-sync: failed to prune $prune_dst/stale-ro" "$tmp/prune.err"
-     then echo 0; else echo 1; fi)"
+if [ "$(id -u)" -ne 0 ]; then
+  prune_src="$tmp/prune-src"
+  prune_dst="$tmp/prune-dst"
+  mkdir -p "$prune_src/keep" "$prune_dst/stale-ro/sub"
+  printf 'keep skill\n' >"$prune_src/keep/SKILL.md"
+  printf 'generated-by: dotrc-agy-skills-sync\n' >"$prune_dst/stale-ro/$AGY_SKILLS_GENERATED_MARKER"
+  printf 'stale skill\n' >"$prune_dst/stale-ro/SKILL.md"
+  printf 'locked\n' >"$prune_dst/stale-ro/sub/locked.txt"
+  chmod 555 "$prune_dst/stale-ro/sub"
+  agy_sync_skills "$prune_src" "$prune_dst" 2>"$tmp/prune.err"; rc_prune=$?
+  chmod 755 "$prune_dst/stale-ro/sub"
+  check "prune failure leaves stale dir intact, logs error with path, and returns non-zero" \
+    "$(if [ "$rc_prune" -ne 0 ] \
+         && [ -d "$prune_dst/stale-ro/sub" ] \
+         && [ -f "$prune_dst/keep/SKILL.md" ] \
+         && grep -qF "agy-skills-sync: failed to prune $prune_dst/stale-ro" "$tmp/prune.err"
+       then echo 0; else echo 1; fi)"
+fi
 
 # mkdir -p failure and source-dir resolution failure exit 1 with contextual stderr.
 printf 'not a dir\n' >"$tmp/file-blocker"

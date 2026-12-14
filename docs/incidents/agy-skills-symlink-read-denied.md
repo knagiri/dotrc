@@ -17,7 +17,7 @@ scratch ディレクトリを cwd にし、許可ルール無し・auto mode で
   ```
 - `~/.gemini/config/skills/<probe>/SKILL.md`（`<probe>` は実ディレクトリだが `SKILL.md` が外部へのファイル symlink）: `ERROR`
 - `~/.gemini/config/skills/<probe>/SKILL.md`（実ディレクトリ・実ファイルのコピー）: `DONE`
-- `~/.gemini/config/rules/*.md`（実ファイル）、`~/.gemini/config/agents/*.md`（ディレクトリ symlink）、`~/.gemini/config/AGENTS.md`・`hooks.json`（ファイル symlink）: いずれも `DONE`
+- `~/.gemini/config/rules/*.md`（実ファイル）、`~/.gemini/config/agents/*.md`（`agents` がディレクトリ symlink）、`~/.gemini/config/AGENTS.md`・`hooks.json`（ファイル symlink）: いずれも `DONE`
 
 拒否条件は「`~/.gemini/config/skills/` 配下のパスが、その外へ解決される symlink であること」だった。
 
