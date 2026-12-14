@@ -97,6 +97,7 @@ cat >"$stubdir/claude" <<'STUB'
 . "$(dirname "$0")/agent-stub-lib"
 agent_record claude "$@"
 cat >"$AGENT_STDIN"
+[ -z "${AGENT_ERR:-}" ] || printf '%s\n' "$AGENT_ERR" >&2
 # AGENT_RAW replaces the answer (exit AGENT_RC, default 0).
 [ -z "${AGENT_RAW:-}" ] || { printf '%s\n' "$AGENT_RAW"; exit "${AGENT_RC:-0}"; }
 [ -z "${AGENT_RC:-}" ] || exit "$AGENT_RC"
@@ -107,6 +108,7 @@ cat >"$stubdir/agy" <<'STUB'
 . "$(dirname "$0")/agent-stub-lib"
 agent_record agy "$@"
 jq -r '.message.content' >"$AGENT_STDIN"
+[ -z "${AGENT_ERR:-}" ] || printf '%s\n' "$AGENT_ERR" >&2
 [ -z "${AGENT_RAW:-}" ] || { printf '%s\n' "$AGENT_RAW"; exit "${AGENT_RC:-0}"; }
 [ -z "${AGENT_RC:-}" ] || exit "$AGENT_RC"
 echo '{"event":"init"}'
@@ -137,19 +139,35 @@ cat >"$stubdir/git" <<STUB
 if [ "\${3:-}" = for-each-ref ] || [ "\${1:-}" = for-each-ref ]; then cat "\$FIX/branches.txt"; exit 0; fi
 exec "$real_git" "\$@"
 STUB
-# Only the read of a rejected group's newer observations (the one jq call with
-# `--arg t`) can be made to fail; every other jq call is the real jq.
+# Specific jq calls can be made to fail via env vars:
+#   JQ_FAIL_OP (`--argjson i`), JQ_FAIL_S (`--argjson s`), JQ_FAIL_T (`--arg t`),
+#   JQ_FAIL_SUBCHECK (candidate sub-issue completeness check),
+#   JQ_FAIL_UNP (cluster unparented-observation count),
+#   JQ_FAIL_PROMPT (prompt JSON assembly with `--slurpfile o` / `--slurpfile g`).
+# Every other jq call runs the real jq.
 real_jq="$(command -v jq)"
 cat >"$stubdir/jq" <<STUB
 #!/usr/bin/env bash
 if [ -n "\${JQ_FAIL_OP:-}" ] && [[ " \$* " == *" --argjson i "* ]]; then echo "jq stub: forced failure" >&2; exit 5; fi
 if [ -n "\${JQ_FAIL_S:-}" ] && [[ " \$* " == *" --argjson s "* ]]; then echo "jq stub: forced failure" >&2; exit 5; fi
 if [ -n "\${JQ_FAIL_T:-}" ] && [[ " \$* " == *" --arg t "* ]]; then echo "jq stub: forced failure" >&2; exit 5; fi
+if [ -n "\${JQ_FAIL_SUBCHECK:-}" ] && [[ "\$*" == *"sub_issues | length"* ]]; then echo "jq stub: forced failure" >&2; exit 5; fi
+if [ -n "\${JQ_FAIL_UNP:-}" ] && [[ "\$*" == *"/obs.json"* ]] && [[ "\$*" == *"select(.parent == null)] | length"* ]]; then echo "jq stub: forced failure" >&2; exit 5; fi
+if [ -n "\${JQ_FAIL_PROMPT:-}" ] && [[ " \$* " == *" --slurpfile o "* ]] && [[ " \$* " == *" --slurpfile g "* ]]; then echo "jq stub: forced failure" >&2; exit 5; fi
 exec "$real_jq" "\$@"
 STUB
 cat >"$stubdir/gh-issue-group" <<'STUB'
 #!/usr/bin/env bash
 printf 'gh-issue-group %s\n' "$*" >>"$CALLS"
+if [ -n "${BODY_LOG:-}" ]; then
+  if [ "$1" = create ]; then
+    bf=""; prev=""
+    for a in "$@"; do [ "$prev" = --body-file ] && bf="$a"; prev="$a"; done
+    [ -z "$bf" ] || jq -nc --arg k create --rawfile b "$bf" '{k:$k, b:$b}' >>"$BODY_LOG"
+  elif [ "$1" = set-body ] && [ -n "${3:-}" ]; then
+    jq -nc --arg k "set-body $2" --rawfile b "$3" '{k:$k, b:$b}' >>"$BODY_LOG"
+  fi
+fi
 # GIG_FAIL=<args> fails exactly that call.
 [ "${GIG_FAIL:-}" != "$*" ] || exit 1
 # GIG_FAIL_OP=<subcommand> fails every call of that subcommand.
@@ -174,8 +192,8 @@ leak_env=(TMUX_PANE=%99 MISE_ENV=gh GH_TOKEN=leaked-token GITHUB_TOKEN=leaked-gi
 noop_plan='{"input_end":"@TOKEN@","operations":[]}'
 printf '%s\n' "$noop_plan" >"$fix/plan.json"
 run() {  # run issue-crawl against the fixtures; sets $rc
-  : >"$calls"; : >"$tmp/stdin"; rm -f "$fix/claude_ran"
-  env "${leak_env[@]}" CALLS="$calls" FIX="$fix" AGENT_STDIN="$tmp/stdin" PATH="$stubdir:$PATH" \
+  : >"$calls"; : >"$tmp/stdin"; : >"$tmp/bodies"; rm -f "$fix/claude_ran"
+  env "${leak_env[@]}" CALLS="$calls" BODY_LOG="$tmp/bodies" FIX="$fix" AGENT_STDIN="$tmp/stdin" PATH="$stubdir:$PATH" \
     ISSUE_REPO=example-owner/example-issues \
     "$crawl" --now "$now" "$@" >"$tmp/out" 2>"$tmp/err"
   rc=$?
@@ -402,8 +420,8 @@ mk_mroot() {
 }
 # run_script <script> [args...] -- run another copy of issue-crawl on the fixtures.
 run_script() {
-  : >"$calls"; : >"$tmp/stdin"; rm -f "$fix/claude_ran"
-  env "${leak_env[@]}" CALLS="$calls" FIX="$fix" AGENT_STDIN="$tmp/stdin" PATH="$stubdir:$PATH" \
+  : >"$calls"; : >"$tmp/stdin"; : >"$tmp/bodies"; rm -f "$fix/claude_ran"
+  env "${leak_env[@]}" CALLS="$calls" BODY_LOG="$tmp/bodies" FIX="$fix" AGENT_STDIN="$tmp/stdin" PATH="$stubdir:$PATH" \
     ISSUE_REPO=example-owner/example-issues \
     "$1" --now "$now" "${@:2}" >"$tmp/out" 2>"$tmp/err"
   rc=$?
@@ -421,11 +439,12 @@ else echo "FAIL: leftover-threshold mutant calls=$(cat "$calls")"; fail=1; fi
 
 # --- the clustering agent's boundary ----------------------------------------------
 # The agent only judges, so it is given nothing to act with: no tool (claude:
-# --tools ""; agy: read_file / write_file / mcp / command denied, search_web
-# only forbidden by the prompt), an empty dir, no gh token or
-# repo env, no tmux pane, and AGENT_QUEUE_IGNORE=1 (kept out of the agent-queue
-# ledger). The write path stays in the crawler: see the plan tests below.
-agy_deny='{"permissions":{"deny":["read_file(*)","write_file(*)","mcp(*)","command(*)"]}}'
+# --tools ""; agy: read_file / write_file / mcp / command / read_url /
+# execute_url / download_url denied, search_web only forbidden by the prompt),
+# an empty dir, no gh token or repo env, no tmux pane, and AGENT_QUEUE_IGNORE=1
+# (kept out of the agent-queue ledger). The write path stays in the crawler: see
+# the plan tests below.
+agy_deny='{"permissions":{"deny":["read_file(*)","write_file(*)","mcp(*)","command(*)","read_url(*)","execute_url(*)","download_url(*)"]}}'
 iso_env='TMUX_PANE=unset AGENT_QUEUE_IGNORE=1 MISE_ENV=unset GH_TOKEN=unset GITHUB_TOKEN=unset GH_REPO=unset CLAUDE_CODE_SESSION_ID=unset'
 boundary_ok() {  # boundary_ok <claude|agy>: 0 iff the last run started that agent inside the boundary
   local line
@@ -444,7 +463,7 @@ boundary_ok() {  # boundary_ok <claude|agy>: 0 iff the last run started that age
 }
 run
 if boundary_ok agy; then
-  echo "ok: agy clusters with read_file / write_file / mcp / command denied, in an empty dir, without the token, pane or session env"
+  echo "ok: agy clusters with read_file / write_file / mcp / command / read_url / execute_url / download_url denied, in an empty dir, without the token, pane or session env"
 else echo "FAIL: agy boundary"; fail=1; fi
 AGENT_ROLE_CRAWL=claude run
 if boundary_ok claude && ! grep -q '^agy \[' "$calls"; then
@@ -463,9 +482,12 @@ boundary_mutant() {
     echo "ok: without $1 the $2 boundary check fails (the case above is discriminating)"
   else echo "FAIL: $1 mutant still passed the $2 boundary check"; fail=1; fi
 }
-boundary_mutant 'claude --tools ""' claude 's/^\(        \)--tools "" /\1/'
+boundary_mutant 'claude --tools ""' claude 's/^\(          \)--tools "" /\1/'
 boundary_mutant 'the read_file deny' agy 's/"read_file(\*)",//'
 boundary_mutant 'the command deny' agy 's/,"command(\*)"//'
+boundary_mutant 'the read_url deny' agy 's/,"read_url(\*)"//'
+boundary_mutant 'the execute_url deny' agy 's/,"execute_url(\*)"//'
+boundary_mutant 'the download_url deny' agy 's/,"download_url(\*)"//'
 boundary_mutant 'unsetting TMUX_PANE' agy 's/ -u TMUX_PANE -u MISE_ENV/ -u MISE_ENV/'
 boundary_mutant 'unsetting MISE_ENV' claude 's/ -u MISE_ENV -u GH_TOKEN/ -u GH_TOKEN/'
 boundary_mutant 'unsetting GH_TOKEN' agy 's/ -u GH_TOKEN -u GITHUB_TOKEN/ -u GITHUB_TOKEN/'
@@ -951,15 +973,19 @@ cobs=(
 echo '[]' >"$fix/obs_open.json"
 : >"$fix/branches.txt"
 prs
-body=$'## 共通する根本原因\n\nx\n\n## 束ねた理由\n\ny'
+body_create=$'## 共通する根本原因\n\ncreate-root\n\n## 束ねた理由\n\ncreate-why'
+body_merge=$'## 共通する根本原因\n\nmerge-root\n\n## 束ねた理由\n\nmerge-why'
+body_set=$'## 共通する根本原因\n\nset-root\n\n## 束ねた理由\n\nset-why'
 # op <op> <group> <source> <target> <observations-json> <title> <body>
 op() {
   jq -nc --arg op "$1" --argjson g "$2" --argjson s "$3" --argjson t "$4" --argjson o "$5" --arg ti "$6" --arg b "$7" \
     '{op:$op, group:$g, source_group:$s, target_group:$t, observations:$o, title:$ti, body:$b}'
 }
-base_plan="$(jq -nc --argjson a "$(op create 0 0 0 '[91,92]' 'a root cause' "$body")" \
-  --argjson b "$(op attach 1 0 0 '[90]' '' '')" --argjson c "$(op merge 0 3 1 '[]' '' "$body")" \
-  --argjson d "$(op set_body 1 0 0 '[]' '' "$body")" '{input_end:"@TOKEN@", operations:[$a,$b,$c,$d]}')"
+base_plan="$(jq -nc --argjson a "$(op create 0 0 0 '[91,92]' 'a root cause' "$body_create")" \
+  --argjson b "$(op attach 1 0 0 '[90]' '' '')" --argjson c "$(op merge 0 3 1 '[]' '' "$body_merge")" \
+  --argjson d "$(op set_body 1 0 0 '[]' '' "$body_set")" '{input_end:"@TOKEN@", operations:[$a,$b,$c,$d]}')"
+expected_bodies="$(jq -nc --arg bc "$body_create"$'\n' --arg bm "$body_merge"$'\n' --arg bs "$body_set"$'\n' \
+  '{k:"create", b:$bc}, {k:"set-body 1", b:$bm}, {k:"set-body 1", b:$bs}')"
 gig_calls() { grep '^gh-issue-group ' "$calls" | sed -E 's#[^ ]*/body-[0-9]+\.md#BODY#'; }
 expected_writes='gh-issue-group create --title a root cause --body-file BODY
 gh-issue-group attach 500 91 92
@@ -973,10 +999,19 @@ gh-issue-group set-body 1 BODY'
 printf '%s\n' "$base_plan" >"$fix/plan.json"
 for a in agy claude; do
   AGENT_ROLE_CRAWL="$a" run
-  if [ "$rc" -eq 0 ] && [ "$(gig_calls)" = "$expected_writes" ]; then
-    echo "ok: a valid plan from $a is written in order: create then attach to its URL, attach, merge (detach, attach, set body, close as not planned), set body"
-  else echo "FAIL: valid plan ($a) rc=$rc writes=$(gig_calls) err=$(cat "$tmp/err")"; fail=1; fi
+  if [ "$rc" -eq 0 ] && [ "$(gig_calls)" = "$expected_writes" ] && [ "$(cat "$tmp/bodies")" = "$expected_bodies" ]; then
+    echo "ok: a valid plan from $a is written in order with each operation's body: create then attach to its URL, attach, merge (detach, attach, set body, close as not planned), set body"
+  else echo "FAIL: valid plan ($a) rc=$rc writes=$(gig_calls) bodies=$(cat "$tmp/bodies") err=$(cat "$tmp/err")"; fail=1; fi
 done
+mk_mroot body-content
+sed 's|jq -r '\''.body'\'' <<<"\$opj" >"\$cdir/body-\$i.md"|printf "" >"$cdir/body-$i.md"|' "$crawl" >"$mroot/bin/issue-crawl"; chmod +x "$mroot/bin/issue-crawl"
+if cmp -s "$crawl" "$mroot/bin/issue-crawl"; then
+  echo "FAIL: the body-content mutant is identical; the check below is a no-op"; fail=1
+fi
+run_script "$mroot/bin/issue-crawl"
+if [ "$(cat "$tmp/bodies")" != "$expected_bodies" ]; then
+  echo "ok: writing empty body files fails the body-content check (the case above is discriminating)"
+else echo "FAIL: body-content mutant still matched expected bodies"; fail=1; fi
 
 # A plan in the reverse of the execution order is written in that order.
 jq -c '.operations |= reverse' <<<"$base_plan" >"$fix/plan.json"
@@ -1016,10 +1051,21 @@ declare -A reject_jq=(
   [title-newline]='.operations[0].title = "a\nb"'
   [title-control]='.operations[0].title = "a\u0007b"'
   [title-tab]='.operations[0].title = "a\tb"'
+  [title-cr]='.operations[0].title = "a\rb"'
+  [title-empty]='.operations[0].title = ""'
+  [title-blank]='.operations[0].title = "   "'
   [title-long]='.operations[0].title = ("x" * 121)'
   [body-heading]='.operations[0].body = "## 共通する根本原因\n\nx"'
+  [body-heading-first]='.operations[0].body = "## 束ねた理由\n\ny"'
+  [body-control]='.operations[0].body = "## 共通する根本原因\n\nx\u0007\n\n## 束ねた理由\n\ny"'
+  [body-long]='.operations[0].body = ("## 共通する根本原因\n\n" + ("x" * 10000) + "\n\n## 束ねた理由\n\ny")'
+  [body-merge-heading]='.operations[2].body = "## 共通する根本原因\n\nx"'
+  [body-set-heading]='.operations[3].body = "## 共通する根本原因\n\nx"'
   [merge-source-delegated]='.operations[2].source_group = 2'
-  [merge-target-delegated]='.operations[2].target_group = 2 | .operations[3].group = 2'
+  [merge-target-delegated]='.operations[2].target_group = 2'
+  [merge-source-not-candidate]='.operations[2].source_group = 5'
+  [merge-target-not-candidate]='.operations[2].target_group = 5'
+  [set-body-not-candidate]='.operations[3].group = 5'
   [set-body-delegated]='.operations[1].group = 2 | .operations[3].group = 2 | .operations[2].target_group = 3 | .operations[2].source_group = 1'
   [merge-source-closed]='.operations[2].source_group = 4'
   [merge-source-elsewhere]='.operations[1].group = 3'
@@ -1027,6 +1073,10 @@ declare -A reject_jq=(
   [set-body-unchanged]='.operations[3].group = 4'
   [unknown-op]='.operations += [{op:"close", group:1, source_group:0, target_group:0, observations:[], title:"", body:""}]'
   [unused-field]='.operations[1].title = "x"'
+  [shape-not-object]='.operations = [1]'
+  [shape-bad-int]='.operations[1].group = -1'
+  [shape-bad-obs]='.operations[1].observations = [0]'
+  [plan-ops-not-array]='.operations = {}'
   [merge-self]='.operations[2].source_group = 3 | .operations[2].target_group = 3'
   [merge-chain]='.operations = [.operations[0], .operations[2], (.operations[2] | .source_group = 1 | .target_group = 4)]'
   [attach-empty]='.operations[1].observations = []'
@@ -1076,7 +1126,14 @@ plan_mutant merge-chain merge-chain -e 's/if (\$targets | index(\$o.source_group
 plan_mutant set-body-twice set-body-twice 's/| "plan: group #\\(.\[0\]) has more than one set_body" \]/| empty ]/'
 plan_mutant attach-empty attach-empty 's/if (\$o.observations | length) == 0 then "op/if false then "op/'
 plan_mutant body-heading body-heading 's/^  and test(.*束ねた理由.*);$/  ;/'
+plan_mutant body-long body-long 's/length <= 10000/true/'
+plan_mutant body-control body-control 's/length <= 10000 and (_ctrl | not)/length <= 10000/'
+plan_mutant title-blank title-blank 's/ and (test("\^\\\\s\*\$") | not);$/;/'
 plan_mutant merge-delegated merge-source-delegated 's/elif $s.delegated then/elif false then/'
+plan_mutant merge-target-delegated merge-target-delegated 's/elif $t.delegated then/elif false then/'
+plan_mutant merge-source-candidate merge-source-not-candidate -e 's/if $s == null then "op/if false then "op/' -e 's/elif $s.state != "OPEN" then/elif false then/'
+plan_mutant merge-target-candidate merge-target-not-candidate 's/if $t == null then "op/if false then "op/'
+plan_mutant merge-twice merge-twice 's/| "plan: group #\\(.\[0\]) is merged more than once" \]/| empty ]/'
 plan_mutant set-body-delegated set-body-delegated 's/if $o.op == "set_body" and ($g\[$o.group | tostring\].delegated \/\/ false)/if false/'
 plan_mutant merge-open merge-source-closed 's/elif $s.state != "OPEN" then/elif false then/'
 plan_mutant set-body-changed set-body-unchanged 's/if $o.op == "set_body" and ($attached | index($o.group)) == null/if false/'
@@ -1091,10 +1148,11 @@ for f in "detach 32" "attach 1 31 32"; do
     echo "ok: a merge whose '$f' fails leaves the source group open, and the pass exits 2"
   else echo "FAIL: merge failure ($f) rc=$rc writes=$(gig_calls) err=$(cat "$tmp/err")"; fail=1; fi
 done
-# A failed detach after one detached: that one goes back, the body is not replaced.
+# A failed detach after one detached: what was already detached is attached to
+# the target (#1) so it is not stranded, and the merge's set-body is skipped.
 GIG_FAIL="detach 32" run
 if called "gh-issue-group attach 1 31" && [ "$(grep -c '^gh-issue-group set-body 1 ' "$calls")" -eq 1 ]; then
-  echo "ok: a merge that fails midway re-attaches what it detached and skips its set-body"
+  echo "ok: a merge that fails midway attaches what it detached to the target (#1) and skips its set-body"
 else echo "FAIL: merge midway failure writes=$(gig_calls)"; fail=1; fi
 # A create that fails attaches nothing to it; the rest of the plan goes on.
 GIG_FAIL_OP=create run
@@ -1154,6 +1212,129 @@ no_plan_case claude 'no structured_output' '{"type":"result","is_error":false}'
 no_plan_case claude 'a non-object structured_output' '{"type":"result","is_error":false,"structured_output":[1]}'
 no_plan_case agy 'a non-SUCCESS status' '{"event":"result","result":{"status":"ERROR","structured_output":{"input_end":"x","operations":[]}}}'
 no_plan_case agy 'no result event' '{"event":"init"}'
+
+# When an agent exits 0 with no plan, its stderr is included in the error log.
+for a in claude agy; do
+  AGENT_ROLE_CRAWL="$a" AGENT_RAW='{}' AGENT_ERR='agent-stderr-diagnostic' run
+  if [ "$rc" -eq 2 ] && ! grep -q '^gh-issue-group ' "$calls" \
+    && grep -q "cluster: $a returned no plan" "$tmp/err" && grep -q 'agent-stderr-diagnostic' "$tmp/err"; then
+    echo "ok: $a returning no plan includes its stderr in the error log"
+  else echo "FAIL: $a no-plan stderr rc=$rc err=$(cat "$tmp/err")"; fail=1; fi
+done
+mk_mroot noplan-stderr
+sed 's/err_msg="\$(tail -n 3 "\$err" | tr '\''\\n'\'' '\'' '\'')"/err_msg=""/' "$crawl" >"$mroot/bin/issue-crawl"; chmod +x "$mroot/bin/issue-crawl"
+if cmp -s "$crawl" "$mroot/bin/issue-crawl"; then
+  echo "FAIL: the noplan-stderr mutant is identical; the check below is a no-op"; fail=1
+fi
+AGENT_ROLE_CRAWL=agy AGENT_RAW='{}' AGENT_ERR='agent-stderr-diagnostic' run_script "$mroot/bin/issue-crawl"
+if ! grep -q 'agent-stderr-diagnostic' "$tmp/err"; then
+  echo "ok: without stderr logging the diagnostic disappears (the case above is discriminating)"
+else echo "FAIL: noplan-stderr mutant still logged stderr"; fail=1; fi
+
+# Cluster pre-flight failures (sub-issue check jq, unparented count jq, random
+# marker generation, prompt assembly cat/jq) all fail closed before running the agent.
+JQ_FAIL_SUBCHECK=1 run
+if [ "$rc" -eq 2 ] && ! grep -qE '^(claude|agy|gh-issue-group) ' "$calls" \
+  && grep -q 'cannot check candidate sub-issues' "$tmp/err"; then
+  echo "ok: a failing sub-issue completeness jq fails closed before the agent runs"
+else echo "FAIL: subcheck jq failure rc=$rc calls=$(cat "$calls") err=$(cat "$tmp/err")"; fail=1; fi
+mk_mroot subcheck-jq
+sed 's/^    || { echo "error: cluster: cannot check candidate sub-issues" >&2; return 1; }$/    || true/' "$crawl" >"$mroot/bin/issue-crawl"; chmod +x "$mroot/bin/issue-crawl"
+if cmp -s "$crawl" "$mroot/bin/issue-crawl"; then
+  echo "FAIL: the subcheck-jq mutant is identical; the check below is a no-op"; fail=1
+fi
+JQ_FAIL_SUBCHECK=1 run_script "$mroot/bin/issue-crawl"
+if grep -qE '^(claude|agy) ' "$calls"; then
+  echo "ok: without the sub-issue jq check a failed jq lets the agent run (the case above is discriminating)"
+else echo "FAIL: subcheck-jq mutant did not start agent rc=$rc err=$(cat "$tmp/err")"; fail=1; fi
+
+JQ_FAIL_UNP=1 run
+if [ "$rc" -eq 2 ] && ! grep -qE '^(claude|agy|gh-issue-group) ' "$calls" \
+  && grep -q 'cannot count unparented observations' "$tmp/err"; then
+  echo "ok: a failing unparented-count jq fails closed before the agent runs"
+else echo "FAIL: unparented jq failure rc=$rc calls=$(cat "$calls") err=$(cat "$tmp/err")"; fail=1; fi
+
+JQ_FAIL_PROMPT=1 run
+if [ "$rc" -eq 2 ] && ! grep -qE '^(claude|agy|gh-issue-group) ' "$calls" \
+  && grep -q 'cannot build the prompt' "$tmp/err"; then
+  echo "ok: a failing jq inside prompt assembly fails closed before the agent runs"
+else echo "FAIL: prompt jq failure rc=$rc calls=$(cat "$calls") err=$(cat "$tmp/err")"; fail=1; fi
+mk_mroot prompt-chain
+sed -e 's/^    cat -- "\$prompt_md" \\$/    cat -- "$prompt_md"/' \
+    -e 's/^      && printf/      printf/' \
+    -e 's/^      && jq -nc/      jq -nc/' "$crawl" >"$mroot/bin/issue-crawl"; chmod +x "$mroot/bin/issue-crawl"
+if cmp -s "$crawl" "$mroot/bin/issue-crawl"; then
+  echo "FAIL: the prompt-chain mutant is identical; the check below is a no-op"; fail=1
+fi
+JQ_FAIL_PROMPT=1 run_script "$mroot/bin/issue-crawl"
+if grep -qE '^(claude|agy) ' "$calls"; then
+  echo "ok: without && chaining a failed jq in prompt assembly still runs the agent (the case above is discriminating)"
+else echo "FAIL: prompt-chain mutant did not start agent rc=$rc err=$(cat "$tmp/err")"; fail=1; fi
+
+failbin="$tmp/failbin"; mkdir -p "$failbin"
+real_cat="$(command -v cat)"
+cat >"$failbin/cat" <<STUB
+#!/usr/bin/env bash
+for a in "\$@"; do case "\$a" in *cluster-prompt.md) echo "cat stub: forced failure" >&2; exit 1 ;; esac; done
+exec "$real_cat" "\$@"
+STUB
+chmod +x "$failbin/cat"
+: >"$calls"; : >"$tmp/stdin"; rm -f "$fix/claude_ran"
+env "${leak_env[@]}" CALLS="$calls" BODY_LOG="$tmp/bodies" FIX="$fix" AGENT_STDIN="$tmp/stdin" PATH="$failbin:$stubdir:$PATH" \
+  ISSUE_REPO=example-owner/example-issues "$crawl" --now "$now" >"$tmp/out" 2>"$tmp/err"; rc=$?
+if [ "$rc" -eq 2 ] && ! grep -qE '^(claude|agy|gh-issue-group) ' "$calls" \
+  && grep -q 'cannot build the prompt' "$tmp/err"; then
+  echo "ok: a failing cat inside prompt assembly fails closed before the agent runs"
+else echo "FAIL: prompt cat failure rc=$rc calls=$(cat "$calls") err=$(cat "$tmp/err")"; fail=1; fi
+rm -f "$failbin/cat"
+
+for od_mode in fail empty; do
+  if [ "$od_mode" = fail ]; then
+    printf '#!/usr/bin/env bash\nexit 1\n' >"$failbin/od"
+  else
+    printf '#!/usr/bin/env bash\nexit 0\n' >"$failbin/od"
+  fi
+  chmod +x "$failbin/od"
+  : >"$calls"; : >"$tmp/stdin"; rm -f "$fix/claude_ran"
+  env "${leak_env[@]}" CALLS="$calls" BODY_LOG="$tmp/bodies" FIX="$fix" AGENT_STDIN="$tmp/stdin" PATH="$failbin:$stubdir:$PATH" \
+    ISSUE_REPO=example-owner/example-issues "$crawl" --now "$now" >"$tmp/out" 2>"$tmp/err"; rc=$?
+  if [ "$rc" -eq 2 ] && ! grep -qE '^(claude|agy|gh-issue-group) ' "$calls" \
+    && grep -q 'cannot generate random markers' "$tmp/err"; then
+    echo "ok: od ($od_mode) fails closed instead of falling back to static markers"
+  else echo "FAIL: od ($od_mode) rc=$rc calls=$(cat "$calls") err=$(cat "$tmp/err")"; fail=1; fi
+done
+mk_mroot od-guard
+sed -e 's/^  r1="\$(od -An -N8 -tx1 \/dev\/urandom | tr -d '\'' \\n'\'')" \\$/  r1="$(od -An -N8 -tx1 \/dev\/urandom | tr -d '\'' \\n'\'')"/' \
+    -e '/^    && \[\[ "\$r1" =~ \^\[0-9a-f\]{16}\$ \]\] \\$/d' \
+    -e 's/^    && r2="\$(od -An -N8 -tx1 \/dev\/urandom | tr -d '\'' \\n'\'')" \\$/  r2="$(od -An -N8 -tx1 \/dev\/urandom | tr -d '\'' \\n'\'')"/' \
+    -e '/^    && \[\[ "\$r2" =~ \^\[0-9a-f\]{16}\$ \]\] \\$/d' \
+    -e '/^    || { echo "error: cluster: cannot generate random markers" >&2; return 1; }$/d' \
+    "$crawl" >"$mroot/bin/issue-crawl"; chmod +x "$mroot/bin/issue-crawl"
+if cmp -s "$crawl" "$mroot/bin/issue-crawl"; then
+  echo "FAIL: the od-guard mutant is identical; the check below is a no-op"; fail=1
+fi
+: >"$calls"; : >"$tmp/stdin"; rm -f "$fix/claude_ran"
+env "${leak_env[@]}" CALLS="$calls" BODY_LOG="$tmp/bodies" FIX="$fix" AGENT_STDIN="$tmp/stdin" PATH="$failbin:$stubdir:$PATH" \
+  ISSUE_REPO=example-owner/example-issues "$mroot/bin/issue-crawl" --now "$now" >"$tmp/out" 2>"$tmp/err"; rc=$?
+if grep -qE '^(claude|agy) ' "$calls"; then
+  echo "ok: without the od guard empty random output still starts the agent (the case above is discriminating)"
+else echo "FAIL: od-guard mutant did not start agent rc=$rc err=$(cat "$tmp/err")"; fail=1; fi
+rm -rf "$failbin"
+
+# An unknown agent value from agent_resolve_role is rejected explicitly rather
+# than silently falling through to agy (in both cluster_agent_run and delegate_gate).
+mk_mroot bogus-agent
+cat >"$mroot/bin/lib/agent-role.sh" <<'STUB'
+agent_resolve_role() { echo bogus; }
+agent_resolve_model() { echo bogus-model; }
+STUB
+printf '#!/usr/bin/env bash\nexit 0\n' >"$stubdir/bogus"; chmod +x "$stubdir/bogus"
+run_script "$mroot/bin/issue-crawl"
+if [ "$rc" -eq 2 ] && ! grep -qE '^(claude|agy|gh-issue-group) ' "$calls" \
+  && grep -q 'unsupported agent: bogus' "$tmp/err"; then
+  echo "ok: cluster_agent_run rejects an unsupported agent explicitly instead of falling back to agy"
+else echo "FAIL: cluster bogus agent rc=$rc calls=$(cat "$calls") err=$(cat "$tmp/err")"; fail=1; fi
+rm -f "$stubdir/bogus"
 
 # A failing agent's stdout envelope and a timeout are reported even when stderr is empty.
 AGENT_ROLE_CRAWL=claude AGENT_RC=1 AGENT_RAW='{"type":"result","is_error":true,"result":"api-down-marker"}' run
@@ -1254,7 +1435,7 @@ if gate_errors "$crawl"; then
   echo "ok: a tmux check that cannot tell is an error, not a quiet skip"
 else echo "FAIL: tmux error rc=$rc calls=$(cat "$calls") err=$(cat "$tmp/err")"; fail=1; fi
 mk_mroot gate-loose
-sed 's/^  if \[\[ "\$out" =~ /  if true || [[ "$out" =~ /' "$crawl" >"$mroot/bin/issue-crawl"; chmod +x "$mroot/bin/issue-crawl"
+sed 's/^      if \[\[ "\$out" =~ /      if true || [[ "$out" =~ /' "$crawl" >"$mroot/bin/issue-crawl"; chmod +x "$mroot/bin/issue-crawl"
 if cmp -s "$crawl" "$mroot/bin/issue-crawl"; then
   echo "FAIL: the gate-loose mutant is identical; the check below is a no-op"; fail=1
 fi
@@ -1277,5 +1458,15 @@ fi
 if ! gate_skips "$mroot/bin/issue-crawl"; then
   echo "ok: without the gate an agy delegate starts with no tmux server (the case above is discriminating)"
 else echo "FAIL: gate-none mutant still skipped"; fail=1; fi
+mk_mroot gate-bogus
+cat >"$mroot/bin/lib/agent-role.sh" <<'STUB'
+agent_resolve_role() { echo bogus; }
+agent_resolve_model() { echo bogus-model; }
+STUB
+run_script "$mroot/bin/issue-crawl"
+if [ "$rc" -eq 2 ] && ! grep -qE '^(tmux|agent-queue|agent-worktree) ' "$calls" \
+  && grep -q 'unsupported delegate agent: bogus' "$tmp/err"; then
+  echo "ok: delegate_gate rejects an unsupported agent explicitly instead of falling back to agy"
+else echo "FAIL: delegate bogus agent rc=$rc calls=$(cat "$calls") err=$(cat "$tmp/err")"; fail=1; fi
 
 exit "$fail"
