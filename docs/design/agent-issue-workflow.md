@@ -154,6 +154,7 @@ crawler が見ないので、人が close する。close の成立条件の限�
   失敗したら元グループを閉じない（閉じるときは not planned。completed で閉じると次の pass が配下の
   観測を「完了したグループの残り」として閉じる）。単独の `detach`・`close` と、`close-task`・`reopen`・`mark` は
   計画に出せない。`agy` の `search_web` は deny で止められないので、プロンプトで禁じるだけである
+  （private issue repo の観測データが検索クエリとして外部へ出うる残存リスクがある）
 - **crawler は委譲先の居場所を自分で起こさない。** claude の daemon や tmux server を timer から起こすと、
   systemd service の env が以後の委譲先に配られる（`claude-tmux-worktree.md`「委譲先の env と token」）。
   委譲は `AGENT_ROLE_DELEGATE` の解決結果ごとに、既に居るときだけ行い、居なければ次回へ回す。

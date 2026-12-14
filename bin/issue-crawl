@@ -356,7 +356,8 @@ cluster_agent_run() {
     agy)
       # Deny local I/O, commands, MCP and URL tools (read_url / execute_url /
       # download_url as defense in depth). search_web cannot be denied: only
-      # the prompt forbids it. The prompt goes in on stdin (stream-json): an
+      # the prompt forbids it, so a residual risk remains that private issue
+      # data leaves as a search query. The prompt goes in on stdin (stream-json): an
       # argv prompt stops at the kernel's 128 KiB per-argument limit, and agy
       # would have to be allowed read_file to page through a file instead.
       local deny='{"permissions":{"deny":["read_file(*)","write_file(*)","mcp(*)","command(*)","read_url(*)","execute_url(*)","download_url(*)"]}}'

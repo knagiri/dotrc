@@ -1009,7 +1009,7 @@ if cmp -s "$crawl" "$mroot/bin/issue-crawl"; then
   echo "FAIL: the body-content mutant is identical; the check below is a no-op"; fail=1
 fi
 run_script "$mroot/bin/issue-crawl"
-if [ "$(cat "$tmp/bodies")" != "$expected_bodies" ]; then
+if [ "$rc" -eq 0 ] && [ "$(gig_calls)" = "$expected_writes" ] && [ "$(cat "$tmp/bodies")" != "$expected_bodies" ]; then
   echo "ok: writing empty body files fails the body-content check (the case above is discriminating)"
 else echo "FAIL: body-content mutant still matched expected bodies"; fail=1; fi
 
@@ -1116,6 +1116,7 @@ plan_mutant recent not-recent 's/if $ob\[tostring\] == null then "op/if false th
 plan_mutant parent already-parented 's/elif $ob\[tostring\].parent != null then/elif false then/'
 plan_mutant duplicate assigned-twice 's/| "plan: observation #\\(.\[0\]) is assigned more than once" ]/| empty ]/'
 plan_mutant create-two create-one 's/(\$o.observations | length) < 2/false/'
+plan_mutant title-long title-long 's/length <= 120/true/'
 plan_mutant title-newline title-newline 's/and (test("\[\\n\\r\\t\]") | not) //'
 plan_mutant title-tab title-tab 's/\[\\n\\r\\t\]/[\\n\\r]/'
 plan_mutant merge-self merge-self -e 's/if $o.source_group == $o.target_group then/if false then/' \
@@ -1125,6 +1126,7 @@ plan_mutant merge-chain merge-chain -e 's/if (\$targets | index(\$o.source_group
   -e 's/if (\$sources | index(\$o.target_group)) != null then "op/if false then "op/'
 plan_mutant set-body-twice set-body-twice 's/| "plan: group #\\(.\[0\]) has more than one set_body" \]/| empty ]/'
 plan_mutant attach-empty attach-empty 's/if (\$o.observations | length) == 0 then "op/if false then "op/'
+plan_mutant body-heading-first body-heading-first '/^  and test(.*共通する根本原因.*)$/d'
 plan_mutant body-heading body-heading 's/^  and test(.*束ねた理由.*);$/  ;/'
 plan_mutant body-long body-long 's/length <= 10000/true/'
 plan_mutant body-control body-control 's/length <= 10000 and (_ctrl | not)/length <= 10000/'
@@ -1134,10 +1136,48 @@ plan_mutant merge-target-delegated merge-target-delegated 's/elif $t.delegated t
 plan_mutant merge-source-candidate merge-source-not-candidate -e 's/if $s == null then "op/if false then "op/' -e 's/elif $s.state != "OPEN" then/elif false then/'
 plan_mutant merge-target-candidate merge-target-not-candidate 's/if $t == null then "op/if false then "op/'
 plan_mutant merge-twice merge-twice 's/| "plan: group #\\(.\[0\]) is merged more than once" \]/| empty ]/'
+plan_mutant set-body-candidate set-body-not-candidate \
+  -e 's/if $g\[$o.group | tostring\] == null then "op/if false then "op/' \
+  -e 's/if $o.op == "set_body" and ($attached | index($o.group)) == null/if false/'
 plan_mutant set-body-delegated set-body-delegated 's/if $o.op == "set_body" and ($g\[$o.group | tostring\].delegated \/\/ false)/if false/'
 plan_mutant merge-open merge-source-closed 's/elif $s.state != "OPEN" then/elif false then/'
 plan_mutant set-body-changed set-body-unchanged 's/if $o.op == "set_body" and ($attached | index($o.group)) == null/if false/'
 plan_mutant unknown-op unknown-op 's/if $used == null then \["op \\($i): unknown op \\($o.op | tojson)"\]/if $used == null then []/'
+plan_mutant unused-field unused-field 's/select($o\[$k\] != 0 and $o\[$k\] != \[\] and $o\[$k\] != "")/select(false)/'
+
+# Shape rules that emit an early _shape_errors diagnostic before later guards,
+# or whose removal turns an invalid operations value into a no-op plan.
+shape_mutant() {
+  local name="$1" rcase="$2" want_err="$3" expr="$4"
+  jq -c "${reject_jq[$rcase]}" <<<"$base_plan" >"$fix/plan.json"
+  run
+  if ! plan_rejected || ! grep -q -- "$want_err" "$tmp/err"; then
+    echo "FAIL: $rcase baseline did not emit '$want_err' rc=$rc err=$(cat "$tmp/err")"; fail=1; return
+  fi
+  mk_mroot "plan-$name"
+  sed "$expr" "$here/../bin/lib/issue-crawl-plan.jq" >"$mroot/bin/lib/issue-crawl-plan.jq"
+  if cmp -s "$here/../bin/lib/issue-crawl-plan.jq" "$mroot/bin/lib/issue-crawl-plan.jq"; then
+    echo "FAIL: the $name validator mutant is identical; the check below is a no-op"; fail=1; return
+  fi
+  run_script "$mroot/bin/issue-crawl"
+  if [ "$rc" -eq 2 ] && ! grep -q '^gh-issue-group ' "$calls" && ! grep -q -- "$want_err" "$tmp/err"; then
+    echo "ok: without the $name rule '$want_err' disappears (the case above is discriminating)"
+  else echo "FAIL: $name mutant rc=$rc err=$(cat "$tmp/err")"; fail=1; fi
+}
+shape_mutant shape-not-object shape-not-object 'op 0: not an object' 's/if ($o | type) != "object" then/if false then/'
+shape_mutant shape-bad-int shape-bad-int 'op 1: malformed fields' 's/ and \. >= 0//'
+shape_mutant shape-bad-obs shape-bad-obs 'op 1: malformed fields' 's/ and all(\.\[\]; _int)//'
+
+mk_mroot plan-ops-array
+sed 's/ or ($plan\.operations | type) != "array"//' "$here/../bin/lib/issue-crawl-plan.jq" >"$mroot/bin/lib/issue-crawl-plan.jq"
+if cmp -s "$here/../bin/lib/issue-crawl-plan.jq" "$mroot/bin/lib/issue-crawl-plan.jq"; then
+  echo "FAIL: the plan-ops-array validator mutant is identical; the check below is a no-op"; fail=1
+fi
+jq -c "${reject_jq[plan-ops-not-array]}" <<<"$base_plan" >"$fix/plan.json"
+run_script "$mroot/bin/issue-crawl"
+if [ "$rc" -eq 0 ] && ! grep -q '^gh-issue-group ' "$calls" && ! grep -q 'not {operations:' "$tmp/err"; then
+  echo "ok: without the operations-array check a non-array operations object passes with exit 0 (the case above is discriminating)"
+else echo "FAIL: plan-ops-array mutant rc=$rc calls=$(cat "$calls") err=$(cat "$tmp/err")"; fail=1; fi
 printf '%s\n' "$base_plan" >"$fix/plan.json"
 
 # A merge whose detach or attach fails does not close the source group.
@@ -1227,7 +1267,8 @@ if cmp -s "$crawl" "$mroot/bin/issue-crawl"; then
   echo "FAIL: the noplan-stderr mutant is identical; the check below is a no-op"; fail=1
 fi
 AGENT_ROLE_CRAWL=agy AGENT_RAW='{}' AGENT_ERR='agent-stderr-diagnostic' run_script "$mroot/bin/issue-crawl"
-if ! grep -q 'agent-stderr-diagnostic' "$tmp/err"; then
+if [ "$rc" -eq 2 ] && ! grep -q '^gh-issue-group ' "$calls" && grep -q 'cluster: agy returned no plan' "$tmp/err" \
+  && ! grep -q 'agent-stderr-diagnostic' "$tmp/err"; then
   echo "ok: without stderr logging the diagnostic disappears (the case above is discriminating)"
 else echo "FAIL: noplan-stderr mutant still logged stderr"; fail=1; fi
 
@@ -1260,14 +1301,13 @@ if [ "$rc" -eq 2 ] && ! grep -qE '^(claude|agy|gh-issue-group) ' "$calls" \
   echo "ok: a failing jq inside prompt assembly fails closed before the agent runs"
 else echo "FAIL: prompt jq failure rc=$rc calls=$(cat "$calls") err=$(cat "$tmp/err")"; fail=1; fi
 mk_mroot prompt-chain
-sed -e 's/^    cat -- "\$prompt_md" \\$/    cat -- "$prompt_md"/' \
-    -e 's/^      && printf/      printf/' \
-    -e 's/^      && jq -nc/      jq -nc/' "$crawl" >"$mroot/bin/issue-crawl"; chmod +x "$mroot/bin/issue-crawl"
+sed -e 's/^      && printf/      ; printf/' \
+    -e 's/^      && jq -nc/      ; jq -nc/' "$crawl" >"$mroot/bin/issue-crawl"; chmod +x "$mroot/bin/issue-crawl"
 if cmp -s "$crawl" "$mroot/bin/issue-crawl"; then
   echo "FAIL: the prompt-chain mutant is identical; the check below is a no-op"; fail=1
 fi
 JQ_FAIL_PROMPT=1 run_script "$mroot/bin/issue-crawl"
-if grep -qE '^(claude|agy) ' "$calls"; then
+if grep -qE '^(claude|agy) ' "$calls" && grep -q 'jq stub: forced failure' "$tmp/err"; then
   echo "ok: without && chaining a failed jq in prompt assembly still runs the agent (the case above is discriminating)"
 else echo "FAIL: prompt-chain mutant did not start agent rc=$rc err=$(cat "$tmp/err")"; fail=1; fi
 
