@@ -1571,7 +1571,7 @@ out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
     ANTIGRAVITY_CONVERSATION_ID="aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001"
   "$wt" --agent agy --tmux agyinteractive -- "design together"; } 2>&1)"; rc=$?
 if [ "$rc" -eq 0 ] \
-   && grep -Fq 'agy --mode accept-edits -i "$1"' "$agy_tmux_in" \
+   && grep -Fq 'agy --mode accept-edits --settings "$4" -i "$1"' "$agy_tmux_in" \
    && grep -Fq 'tmux switch-client -c "$c" -t "$2"' "$agy_tmux_in" \
    && grep -Fxq '%7' "$agy_tmux_in" \
    && grep -Fq 'delegator session: aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001' "$agy_tmux_in" \
@@ -1765,6 +1765,183 @@ if [ "$rc" -eq 0 ] && grep -A1 -Fx -- '--model' "$tier_agy_log" | grep -Fxq 'gem
   echo "ok: --agent agy --model heavy resolves to gemini-4-neon-high"
 else
   echo "FAIL: agy tier resolution rc=$rc out=$out"; sed 's/^/  argv| /' "$tier_agy_log" 2>/dev/null; fail=1
+fi
+
+# --- agy workspace trust (--settings '{"trustedWorkspaces":["<wt_path>"]}') ---
+# Both unattended (`--mode auto`) and `--tmux` (`--mode accept-edits`, inside
+# and outside tmux, with and without `--model`) must pass `--settings` before
+# `-i`, carrying a valid JSON object built with jq for the exact `-c <wt_path>`.
+agy_trust_unattended="$tmp/agy-trust-unattended.log"
+want_wt="${cwdrepo}/.worktrees/agytrustauto"
+want_json="$(jq -cn --arg p "$want_wt" '{trustedWorkspaces: [$p]}')"
+out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
+  export PATH="$stubbin:$PATH" TMUX_STUB_LOG="$agy_trust_unattended" CLAUDE_STUB_ROSTER="$emptyroster"
+  "$wt" --agent agy agytrustauto -- "work"; } 2>&1)"; rc=$?
+settings_line="$(grep -n -Fx -- '--settings' "$agy_trust_unattended" | head -n1 | cut -d: -f1)"
+prompt_flag_line="$(grep -n -Fx -- '-i' "$agy_trust_unattended" | head -n1 | cut -d: -f1)"
+got_json="$(sed -n "$(( ${settings_line:-0} + 1 ))p" "$agy_trust_unattended" 2>/dev/null)"
+got_c_path="$(grep -A1 -Fx -- '-c' "$agy_trust_unattended" | tail -n1)"
+if [ "$rc" -eq 0 ] \
+   && [ -n "$settings_line" ] && [ -n "$prompt_flag_line" ] && [ "$settings_line" -lt "$prompt_flag_line" ] \
+   && [ "$got_c_path" = "$want_wt" ] \
+   && [ "$got_json" = "$want_json" ] \
+   && jq -e --arg p "$want_wt" '. == {trustedWorkspaces: [$p]}' >/dev/null <<<"$got_json"; then
+  echo "ok: unattended agy passes --settings trustedWorkspaces JSON matching -c before -i"
+else
+  echo "FAIL: unattended agy --settings rc=$rc settings_line=$settings_line i_line=$prompt_flag_line got_json=$got_json want=$want_json"
+  sed 's/^/  argv| /' "$agy_trust_unattended" 2>/dev/null; fail=1
+fi
+
+# --agent agy --tmux outside tmux (direct agy_cmd branch, --mode accept-edits):
+agy_trust_tmux_out="$tmp/agy-trust-tmux-out.log"
+want_wt="${cwdrepo}/.worktrees/agytrusttmuxout"
+want_json="$(jq -cn --arg p "$want_wt" '{trustedWorkspaces: [$p]}')"
+out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
+  export PATH="$stubbin:$PATH" TMUX_STUB_LOG="$agy_trust_tmux_out" CLAUDE_STUB_ROSTER="$emptyroster"
+  "$wt" --agent agy --tmux agytrusttmuxout -- "work"; } 2>&1)"; rc=$?
+settings_line="$(grep -n -Fx -- '--settings' "$agy_trust_tmux_out" | head -n1 | cut -d: -f1)"
+prompt_flag_line="$(grep -n -Fx -- '-i' "$agy_trust_tmux_out" | head -n1 | cut -d: -f1)"
+got_json="$(sed -n "$(( ${settings_line:-0} + 1 ))p" "$agy_trust_tmux_out" 2>/dev/null)"
+if [ "$rc" -eq 0 ] \
+   && grep -A1 -Fx -- '--mode' "$agy_trust_tmux_out" | grep -Fxq 'accept-edits' \
+   && [ -n "$settings_line" ] && [ -n "$prompt_flag_line" ] && [ "$settings_line" -lt "$prompt_flag_line" ] \
+   && [ "$got_json" = "$want_json" ]; then
+  echo "ok: --agent agy --tmux outside tmux passes --settings trustedWorkspaces JSON before -i"
+else
+  echo "FAIL: --agent agy --tmux outside tmux --settings rc=$rc got_json=$got_json want=$want_json"
+  sed 's/^/  argv| /' "$agy_trust_tmux_out" 2>/dev/null; fail=1
+fi
+
+# --agent agy --tmux inside tmux (bash -c wrapper): execute the captured wrapper
+# against a stub `agy` for both model-omitted and model-given launches so the
+# positional-argument plumbing ($4 -> --settings) is verified end-to-end.
+agy_wrap_bin="$tmp/agy-wrap-bin"
+mkdir -p "$agy_wrap_bin"
+cat >"$agy_wrap_bin/agy" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$@" >"$AGY_STUB_LOG"
+EOF
+chmod +x "$agy_wrap_bin/agy"
+cat >"$agy_wrap_bin/tmux" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod +x "$agy_wrap_bin/tmux"
+
+for wrap_case in "nomodel|" "withmodel|gemini-pro"; do
+  wlabel="${wrap_case%%|*}"
+  wmodel="${wrap_case#*|}"
+  wname="agytrustin${wlabel}"
+  wlog="$tmp/agy-trust-in-${wlabel}.log"
+  agy_argv_log="$tmp/agy-trust-in-${wlabel}.agy"
+  want_wt="${cwdrepo}/.worktrees/${wname}"
+  want_json="$(jq -cn --arg p "$want_wt" '{trustedWorkspaces: [$p]}')"
+  model_args=()
+  [ -z "$wmodel" ] || model_args=(--model "$wmodel")
+  out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
+    export PATH="$stubbin:$PATH" TMUX_STUB_LOG="$wlog" TMUX=fake TMUX_PANE=%7 CLAUDE_STUB_ROSTER="$emptyroster"
+    "$wt" --agent agy --tmux "${model_args[@]}" "$wname" -- "$prompt"; } 2>&1)"; rc=$?
+  # Extract the bash -c script and its 4 positional args ($1..$4) from tmux's argv.
+  bash_c_line="$(grep -n -Fx -- '-c' "$wlog" | tail -n1 | cut -d: -f1)"
+  wrapper_src="$(sed -n "$(( ${bash_c_line:-0} + 1 ))p" "$wlog" 2>/dev/null)"
+  arg0="$(sed -n "$(( ${bash_c_line:-0} + 2 ))p" "$wlog" 2>/dev/null)"
+  arg1="$(sed -n "$(( ${bash_c_line:-0} + 3 ))p" "$wlog" 2>/dev/null)"
+  arg2="$(sed -n "$(( ${bash_c_line:-0} + 4 ))p" "$wlog" 2>/dev/null)"
+  arg3="$(sed -n "$(( ${bash_c_line:-0} + 5 ))p" "$wlog" 2>/dev/null)"
+  arg4="$(sed -n "$(( ${bash_c_line:-0} + 6 ))p" "$wlog" 2>/dev/null)"
+  : >"$agy_argv_log"
+  if [ "$rc" -eq 0 ] && [ "$arg0" = "bash" ]; then
+    PATH="$agy_wrap_bin:$PATH" AGY_STUB_LOG="$agy_argv_log" TMUX_PANE=%7 \
+      bash -c "$wrapper_src" "$arg0" "$arg1" "$arg2" "$arg3" "$arg4" >/dev/null 2>&1
+  fi
+  settings_line="$(grep -n -Fx -- '--settings' "$agy_argv_log" | head -n1 | cut -d: -f1)"
+  prompt_flag_line="$(grep -n -Fx -- '-i' "$agy_argv_log" | head -n1 | cut -d: -f1)"
+  got_json="$(sed -n "$(( ${settings_line:-0} + 1 ))p" "$agy_argv_log" 2>/dev/null)"
+  model_ok=1
+  if [ -n "$wmodel" ]; then
+    grep -A1 -Fx -- '--model' "$agy_argv_log" | grep -Fxq "$wmodel" || model_ok=0
+  else
+    ! grep -Fxq -- '--model' "$agy_argv_log" || model_ok=0
+  fi
+  if [ "$rc" -eq 0 ] && [ "$model_ok" -eq 1 ] \
+     && grep -A1 -Fx -- '--mode' "$agy_argv_log" | grep -Fxq 'accept-edits' \
+     && [ -n "$settings_line" ] && [ -n "$prompt_flag_line" ] && [ "$settings_line" -lt "$prompt_flag_line" ] \
+     && [ "$got_json" = "$want_json" ] \
+     && grep -Fxq "$prompt" "$agy_argv_log"; then
+    echo "ok: --agent agy --tmux inside tmux ($wlabel) delivers --settings JSON to agy before -i"
+  else
+    echo "FAIL: --agent agy --tmux inside tmux ($wlabel) rc=$rc got_json=$got_json want=$want_json"
+    sed 's/^/  tmux| /' "$wlog" 2>/dev/null
+    sed 's/^/  agy | /' "$agy_argv_log" 2>/dev/null
+    fail=1
+  fi
+done
+
+# Path containing quotes, backslashes, and spaces: jq must JSON-escape it
+# rather than string-concatenating (which would break JSON parsing or quoting).
+specialrepo="$tmp/repo \"q\" \\bs\\ sp"
+mkdir -p "$specialrepo"
+git -C "$specialrepo" init -q
+git -C "$specialrepo" -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
+want_special_wt="${specialrepo}/.worktrees/spwt"
+
+sp_auto_log="$tmp/agy-special-auto.log"
+out="$(cd "$specialrepo" && { unset TMUX TMUX_PANE
+  export PATH="$stubbin:$PATH" TMUX_STUB_LOG="$sp_auto_log" CLAUDE_STUB_ROSTER="$emptyroster"
+  "$wt" --agent agy spwt -- "work"; } 2>&1)"; rc=$?
+sp_json="$(grep -A1 -Fx -- '--settings' "$sp_auto_log" | tail -n1)"
+if [ "$rc" -eq 0 ] \
+   && jq -e --arg p "$want_special_wt" '. == {trustedWorkspaces: [$p]}' >/dev/null 2>&1 <<<"$sp_json"; then
+  echo "ok: unattended agy JSON-escapes worktree paths containing quotes, backslashes, and spaces"
+else
+  echo "FAIL: unattended agy special-path JSON rc=$rc sp_json=$sp_json want=$want_special_wt"; fail=1
+fi
+
+sp_tmux_log="$tmp/agy-special-tmux.log"
+sp_agy_log="$tmp/agy-special-tmux.agy"
+want_special_wt2="${specialrepo}/.worktrees/spwt2"
+out="$(cd "$specialrepo" && { unset TMUX TMUX_PANE
+  export PATH="$stubbin:$PATH" TMUX_STUB_LOG="$sp_tmux_log" TMUX=fake TMUX_PANE=%7 CLAUDE_STUB_ROSTER="$emptyroster"
+  "$wt" --agent agy --tmux spwt2 -- "work"; } 2>&1)"; rc=$?
+bash_c_line="$(grep -n -Fx -- '-c' "$sp_tmux_log" | tail -n1 | cut -d: -f1)"
+wrapper_src="$(sed -n "$(( ${bash_c_line:-0} + 1 ))p" "$sp_tmux_log" 2>/dev/null)"
+arg0="$(sed -n "$(( ${bash_c_line:-0} + 2 ))p" "$sp_tmux_log" 2>/dev/null)"
+arg1="$(sed -n "$(( ${bash_c_line:-0} + 3 ))p" "$sp_tmux_log" 2>/dev/null)"
+arg2="$(sed -n "$(( ${bash_c_line:-0} + 4 ))p" "$sp_tmux_log" 2>/dev/null)"
+arg3="$(sed -n "$(( ${bash_c_line:-0} + 5 ))p" "$sp_tmux_log" 2>/dev/null)"
+arg4="$(sed -n "$(( ${bash_c_line:-0} + 6 ))p" "$sp_tmux_log" 2>/dev/null)"
+: >"$sp_agy_log"
+if [ "$rc" -eq 0 ] && [ "$arg0" = "bash" ]; then
+  PATH="$agy_wrap_bin:$PATH" AGY_STUB_LOG="$sp_agy_log" TMUX_PANE=%7 \
+    bash -c "$wrapper_src" "$arg0" "$arg1" "$arg2" "$arg3" "$arg4" >/dev/null 2>&1
+fi
+sp_json2="$(grep -A1 -Fx -- '--settings' "$sp_agy_log" | tail -n1)"
+if [ "$rc" -eq 0 ] \
+   && jq -e --arg p "$want_special_wt2" '. == {trustedWorkspaces: [$p]}' >/dev/null 2>&1 <<<"$sp_json2"; then
+  echo "ok: --agent agy --tmux preserves JSON-escaped special-char paths through bash -c"
+else
+  echo "FAIL: --agent agy --tmux special-path JSON rc=$rc sp_json=$sp_json2 want=$want_special_wt2"; fail=1
+fi
+
+# Missing jq must fail before creating the worktree when launching agy.
+nojqbin="$tmp/nojqbin"
+mkdir -p "$nojqbin"
+cp "$stubbin/tmux" "$nojqbin/"
+for c in git env bash awk dirname basename realpath mkdir cat sed grep tr head wc date sort uname id sleep rm cp ln readlink mktemp tee printf; do
+  p="$(command -v "$c" 2>/dev/null)" && [ -x "$p" ] && ln -sf "$p" "$nojqbin/$c"
+done
+if PATH="$nojqbin" command -v jq >/dev/null 2>&1; then
+  echo "FAIL: could not build a PATH without jq"; fail=1
+fi
+err="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
+  export PATH="$nojqbin"
+  "$wt" --agent agy nojqwt -- "work"; } 2>&1 >/dev/null)"; rc=$?
+if [ "$rc" -ne 0 ] && grep -q 'jq is required' <<<"$err" \
+   && [ ! -d "$cwdrepo/.worktrees/nojqwt" ] \
+   && ! git -C "$cwdrepo" show-ref --verify --quiet refs/heads/nojqwt; then
+  echo "ok: missing jq fails before creating worktree or branch when launching agy"
+else
+  echo "FAIL: missing jq agy rc=$rc err=$err"; fail=1
 fi
 
 exit "$fail"

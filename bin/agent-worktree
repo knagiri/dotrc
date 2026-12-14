@@ -87,6 +87,12 @@ set -euo pipefail
 #                  detached tmux session and auto-links via SessionStart hook env
 #                  vars; `--tmux` (`--mode accept-edits`, human-attended) does not
 #                  auto-link so `agent-stop-bg` cannot stop it, matching `claude --tmux`.
+#                  Both `agy` launch paths pass `--settings '{"trustedWorkspaces":["<wt_path>"]}'`:
+#                  each new `.worktrees/<name>` dir is untrusted by `agy` even when the
+#                  parent repo is trusted, and without trust `agy -i` shows a trust prompt
+#                  whose first turn emits empty `cwd`/`workspacePaths` in hook payloads
+#                  (leaving `agent-queue` with NULL cwd so `--repo-scope` hides the session).
+#                  `--settings` applies to this launch only without touching settings.json.
 #
 #   --global, --self
 #                  removed; rejected with exit 1 before anything is created.
@@ -380,6 +386,10 @@ fi
 # worktree or branch behind.
 session=""
 if [ -n "$prompt" ] && { [ "$target_agent" = agy ] || [ "$use_tmux" = 1 ]; }; then
+  if [ "$target_agent" = agy ] && ! command -v jq >/dev/null 2>&1; then
+    echo "$prog: jq is required to launch agy" >&2
+    exit 1
+  fi
   session="$(agent_sanitize_tmux_session "$(basename "$main_top")_${name}")"
   agent_populate_strip_env
   if "${AGENT_STRIP_ENV[@]}" tmux has-session -t "=$session" 2>/dev/null; then
@@ -791,14 +801,20 @@ fi
 if [ "$target_agent" = agy ]; then
   agy_mode="auto"
   [ "$use_tmux" = 0 ] || agy_mode="accept-edits"
+  # Trust this worktree for this launch only: `.worktrees/<name>` is treated as
+  # untrusted even when the parent repo is in settings.json's trustedWorkspaces,
+  # and an untrusted `agy -i` launch emits empty cwd/workspacePaths on every hook
+  # of the initial turn (leaving `agent-queue` with NULL cwd). Passing via
+  # `--settings` avoids mutating `~/.gemini/antigravity-cli/settings.json`.
+  agy_settings="$(jq -cn --arg p "$wt_path" '{trustedWorkspaces: [$p]}')"
   if [ "$use_tmux" = 1 ] && [ -n "${TMUX:-}" ]; then
     "${AGENT_STRIP_ENV[@]}" tmux new-session -d -s "$session" -c "$wt_path" \
-      "${pane_env[@]}" bash -c 'if [ -n "$3" ]; then agy --mode accept-edits --model "$3" -i "$1"; else agy --mode accept-edits -i "$1"; fi; w=$(tmux display-message -p -t "$TMUX_PANE" "#{window_id}" 2>/dev/null) && tmux list-clients -F "#{client_name} #{window_id}" 2>/dev/null | while read -r c cw; do if [ "$cw" = "$w" ]; then tmux switch-client -c "$c" -t "$2" 2>/dev/null; fi; done' \
-      bash "$prompt" "${TMUX_PANE:-}" "$model"
+      "${pane_env[@]}" bash -c 'if [ -n "$3" ]; then agy --mode accept-edits --model "$3" --settings "$4" -i "$1"; else agy --mode accept-edits --settings "$4" -i "$1"; fi; w=$(tmux display-message -p -t "$TMUX_PANE" "#{window_id}" 2>/dev/null) && tmux list-clients -F "#{client_name} #{window_id}" 2>/dev/null | while read -r c cw; do if [ "$cw" = "$w" ]; then tmux switch-client -c "$c" -t "$2" 2>/dev/null; fi; done' \
+      bash "$prompt" "${TMUX_PANE:-}" "$model" "$agy_settings"
   else
     agy_cmd=(agy --mode "$agy_mode")
     [ -z "$model" ] || agy_cmd+=(--model "$model")
-    agy_cmd+=(-i "$prompt")
+    agy_cmd+=(--settings "$agy_settings" -i "$prompt")
     "${AGENT_STRIP_ENV[@]}" tmux new-session -d -s "$session" -c "$wt_path" \
       "${pane_env[@]}" "${agy_cmd[@]}"
   fi
