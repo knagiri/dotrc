@@ -72,12 +72,13 @@ Claude Code の `~/.claude/settings.local.json` はホームディレクトリ�
 
 ### 同期の契機と初回移行
 
-同期の契機は `deploy.sh`（初回移行と手動同期）と `githooks/post-merge`（main working tree の既定ブランチでの merge 時）の 2 経路を想定する。`dot/git/config` は `pull.rebase = false` のため通常の pull と fast-forward で `post-merge` が発火する。Claude の SessionStart hook では起動ごとの負荷と複数 session の競合を避けるため同期しない。
+同期の契機としては `deploy.sh`（初回移行と手動同期）と `githooks/post-merge`（main working tree の既定ブランチでの merge 時）の 2 経路からの呼び出しを想定している（現行の `bin/deploy.sh` と `githooks/post-merge` にはまだ組み込まれておらず、現在は `bin/dotrc-settings-sync` を直接実行して使う）。`dot/git/config` は `pull.rebase = false` のため通常の pull と fast-forward で `post-merge` が発火する。Claude の SessionStart hook では起動ごとの負荷と複数 session の競合を避けるため同期しない。
 
-初回移行は `deploy.sh` だけが `migrate` サブコマンドで実行し、`post-merge` は `--if-migrated` で状態初期化済みの対象だけを同期する。未移行の対象を無人で動かさないためである。
+想定設計では、初回移行を `deploy.sh` 側のみが `migrate` サブコマンドで担い、`post-merge` 側は `--if-migrated` を付けて状態初期化済みの対象だけを同期する（未移行の対象を無人で動かさないため）。
 
 - 移行前に既存の live 原本を状態ディレクトリへ退避する。
 - live が symlink（または退避済みファイル `--source` 指定）のときは `source − common` を overlay として計算し、symlink を実ファイルへ置き換える。
-- live が既に実ファイルのときは、symlink が切れた時点の古い共通設定が残っている可能性がある。今の共通だけを引くと過去に共通から削除された項目が overlay へ吸い込まれるため、`git log --follow` で辿れる共通ファイルの全版と現行版の和を引く。結果の overlay は人が確認できるよう標準出力へ出す。
+- live が既に実ファイルのときは、symlink が切れた時点の古い共通設定が残っている可能性がある。今の共通だけを引くと過去に共通から削除された項目が overlay へ吸い込まれるため、`git log --follow` で辿れる共通ファイルの全版と現行版の和を引く。
+- `--source`・有効な symlink・既存の実ファイルから移行して overlay を抽出した場合は、結果の overlay を人が確認できるよう標準出力へ出す（未存在・壊れた symlink・既移行の再実行時は出力しない）。
 
 CLI の引数・終了コード・状態ファイルの配置の詳細は `bin/dotrc-settings-sync` のヘッダを正典とする。

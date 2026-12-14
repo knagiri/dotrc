@@ -14,7 +14,7 @@ script="$here/../bin/dotrc-settings-sync"
 fail=0
 
 tmp="$(mktemp -d)"
-trap 'sandbox_cleanup; rm -rf "$tmp"' EXIT
+trap 'chmod -R u+w "$tmp" 2>/dev/null || true; sandbox_cleanup; rm -rf "$tmp"' EXIT
 
 check() {  # check <description> <0-or-1>
   if [ "$2" = 0 ]; then
@@ -270,11 +270,9 @@ cat >"$env_repo/dot/agy-cli/settings.json" <<'EOF'
 EOF
 run_sync sync --repo "$env_repo" all 2>"$tmp/warn0.err"
 
-# Claude: override protected keys + theme + nested boolean false
-jq '.disableAllHooks = true | .permissions.defaultMode = "bypassPermissions" | .theme = "solarized" | .enabledPlugins.examplePlugin = false' \
+# Claude: override protected keys + theme (enabledPlugins.examplePlugin is pinned in overlay below to test common drift false->true)
+jq '.disableAllHooks = true | .permissions.defaultMode = "bypassPermissions" | .theme = "solarized"' \
   "$env_home/.claude/settings.json" >"$tmp/c.tmp" && mv "$tmp/c.tmp" "$env_home/.claude/settings.json"
-# Wait: enabledPlugins.examplePlugin was already false in common, so override it via overlay after setting to true first,
-# or test common changing false->true while overlay explicitly holds false.
 run_sync sync --repo "$env_repo" claude 2>"$tmp/warn_c1.err"
 check "warnings (claude): warns on protected keys disableAllHooks and permissions.defaultMode" \
   "$(grep -q 'protected key overridden in overlay: disableAllHooks = true' "$tmp/warn_c1.err" \
@@ -336,12 +334,16 @@ agy_ov="$env_cfg/dotrc/agy-settings.local.json"
 agy_state="$env_state/dotrc/agy-settings"
 chmod 600 "$agy_live"
 
-# Add a local entry via overlay and verify mode 600 stays 600, plus 644 stays 644.
+# Capture path writes overlay with mode 600 (even if previously 644), while preserving live mode (600 / 644) and keeping state at 600.
 mkdir -p "$env_cfg/dotrc"
-printf '{"trustedWorkspaces": ["/example/proj"]}\n' >"$agy_ov"
+printf '{"trustedWorkspaces": ["/example/pre"]}\n' >"$agy_ov"
+chmod 644 "$agy_ov"
+jq '.trustedWorkspaces = ["/example/proj"]' "$agy_live" >"$tmp/agy_cap.tmp" && mv "$tmp/agy_cap.tmp" "$agy_live"
+chmod 600 "$agy_live"
 run_sync sync --repo "$env_repo" agy 2>/dev/null
 check "mode preservation: 600 live stays 600 and overlay/state stay 600" \
   "$([ "$(file_perm "$agy_live")" = "600" ] \
+     && [ "$(file_perm "$agy_ov")" = "600" ] \
      && [ "$(file_perm "$agy_state/last_common.json")" = "600" ] \
      && [ "$(file_perm "$agy_state/last_generated.json")" = "600" ] && echo 0 || echo 1)"
 
@@ -371,13 +373,34 @@ for bad_kind in empty concat array trunc; do
        && echo 0 || echo 1)"
 done
 
-# Non-object common JSON fails loudly without clobbering live.
+# Non-object common JSON fails loudly without clobbering live, reporting type detail.
 cp "$agy_live" "$tmp/agy_live_good"
 printf '[]\n' >"$env_repo/dot/agy-cli/settings.json"
 run_sync sync --repo "$env_repo" agy 2>"$tmp/bad_common.err"
 rc=$?
 check "corrupt common (non-object array): fails loudly without modifying live" \
-  "$([ "$rc" -ne 0 ] && cmp -s "$agy_live" "$tmp/agy_live_good" && grep -q 'common settings is not a valid JSON object' "$tmp/bad_common.err" && echo 0 || echo 1)"
+  "$([ "$rc" -ne 0 ] && cmp -s "$agy_live" "$tmp/agy_live_good" \
+     && grep -q 'common settings is not a valid JSON object' "$tmp/bad_common.err" \
+     && grep -q 'expected JSON object, found array' "$tmp/bad_common.err" && echo 0 || echo 1)"
+printf '{"permissions": {"allow": ["command(base)"]}}\n' >"$env_repo/dot/agy-cli/settings.json"
+
+# JSON validation error details: syntax error, multiple top-level values, and empty file.
+cp "$agy_live" "$tmp/agy_live_good2"
+printf '{\n  "broken": \n}\n' >"$env_repo/dot/agy-cli/settings.json"
+run_sync sync --repo "$env_repo" agy 2>"$tmp/bad_common_syn.err"
+rc_syn=$?
+printf '{}{}\n' >"$env_repo/dot/agy-cli/settings.json"
+run_sync sync --repo "$env_repo" agy 2>"$tmp/bad_common_multi.err"
+rc_multi=$?
+: >"$env_repo/dot/agy-cli/settings.json"
+run_sync sync --repo "$env_repo" agy 2>"$tmp/bad_common_empty.err"
+rc_empty=$?
+check "corrupt common details: distinguishes syntax error, multiple values, and empty file" \
+  "$([ "$rc_syn" -ne 0 ] && [ "$rc_multi" -ne 0 ] && [ "$rc_empty" -ne 0 ] \
+     && cmp -s "$agy_live" "$tmp/agy_live_good2" \
+     && grep -qE 'parse error|line ' "$tmp/bad_common_syn.err" \
+     && grep -q 'found 2 top-level values' "$tmp/bad_common_multi.err" \
+     && grep -q 'file is empty' "$tmp/bad_common_empty.err" && echo 0 || echo 1)"
 printf '{"permissions": {"allow": ["command(base)"]}}\n' >"$env_repo/dot/agy-cli/settings.json"
 
 # Corrupt live JSON (transient: recovers during retry sleep -> captures instead of falling back).
@@ -425,21 +448,30 @@ check "concurrent write: pre-mv hash re-check retries and preserves concurrent t
 
 # flock exclusion: holding target lock blocks sync until released, then completes cleanly.
 lock_file="$env_state/dotrc/agy-settings.lock"
+lock_acquired="$tmp/lock_acquired"
 lock_marker="$tmp/lock_released"
+rm -f "$lock_acquired" "$lock_marker"
 (
   exec 8>"$lock_file"
   flock 8
-  sleep 0.4
+  : >"$lock_acquired"
+  sleep 0.6
   : >"$lock_marker"
 ) &
 holder_pid=$!
-sleep 0.1
+tries=0
+while [ ! -e "$lock_acquired" ] && [ "$tries" -lt 40 ]; do
+  sleep 0.05
+  tries=$((tries + 1))
+done
 printf '{"trustedWorkspaces": ["/example/after-lock"]}\n' >"$agy_ov"
 run_sync sync --repo "$env_repo" agy 2>/dev/null
 rc=$?
+marker_before_wait=1
+[ -e "$lock_marker" ] && marker_before_wait=0
 wait "$holder_pid"
 check "flock: sync waits for per-target lock release and completes cleanly" \
-  "$([ "$rc" -eq 0 ] && [ -e "$lock_marker" ] && jq -e '.trustedWorkspaces == ["/example/after-lock"]' "$agy_live" >/dev/null 2>&1 && echo 0 || echo 1)"
+  "$([ "$rc" -eq 0 ] && [ "$marker_before_wait" -eq 0 ] && jq -e '.trustedWorkspaces == ["/example/after-lock"]' "$agy_live" >/dev/null 2>&1 && echo 0 || echo 1)"
 
 # CLAUDE_CONFIG_DIR is deliberately ignored.
 alt_claude="$tmp/alt-claude"
@@ -488,6 +520,49 @@ printf '{"source": "from-cwd"}\n' >"$other_cwd/dot/claude/settings.json"
 )
 check "main checkout resolution: worktree copy + unrelated cwd + exported GIT_DIR still reads main checkout" \
   "$(jq -e '.source == "from-main"' "$env_home/.claude/settings.json" >/dev/null 2>&1 && echo 0 || echo 1)"
+
+# Broken .git gitfile in script repo must fail instead of falling back to unreviewed script dir.
+new_env "main_resolve_broken"
+broken_repo="$tmp/main_resolve_broken/broken-repo"
+mkdir -p "$broken_repo/bin" "$broken_repo/dot/claude"
+cp "$script" "$broken_repo/bin/dotrc-settings-sync"
+chmod +x "$broken_repo/bin/dotrc-settings-sync"
+printf 'gitdir: /nonexistent/worktree\n' >"$broken_repo/.git"
+printf '{"source": "broken-wt"}\n' >"$broken_repo/dot/claude/settings.json"
+HOME="$env_home" XDG_CONFIG_HOME="$env_cfg" XDG_STATE_HOME="$env_state" \
+  "$broken_repo/bin/dotrc-settings-sync" sync claude 2>"$tmp/broken_resolve.err"
+rc_brk=$?
+check "main checkout resolution: fails loudly when .git exists but cannot resolve main tree" \
+  "$([ "$rc_brk" -ne 0 ] && grep -q 'could not resolve main working tree' "$tmp/broken_resolve.err" \
+     && [ ! -e "$env_home/.claude/settings.json" ] && echo 0 || echo 1)"
+
+# Non-git deployment without .git warns on fallback and succeeds.
+new_env "main_resolve_nongit"
+nongit_repo="$tmp/main_resolve_nongit/plain-dir"
+mkdir -p "$nongit_repo/bin" "$nongit_repo/dot/claude"
+cp "$script" "$nongit_repo/bin/dotrc-settings-sync"
+chmod +x "$nongit_repo/bin/dotrc-settings-sync"
+printf '{"source": "plain"}\n' >"$nongit_repo/dot/claude/settings.json"
+HOME="$env_home" XDG_CONFIG_HOME="$env_cfg" XDG_STATE_HOME="$env_state" \
+  "$nongit_repo/bin/dotrc-settings-sync" sync claude 2>"$tmp/nongit_resolve.err"
+rc_ng=$?
+check "main checkout resolution: non-git deployment without .git warns on fallback" \
+  "$([ "$rc_ng" -eq 0 ] && grep -q 'warning: no \.git in ' "$tmp/nongit_resolve.err" \
+     && jq -e '.source == "plain"' "$env_home/.claude/settings.json" >/dev/null 2>&1 && echo 0 || echo 1)"
+
+# Empty --repo / --source arguments are rejected loudly instead of falling back.
+new_env "empty_args"
+run_sync sync --repo "" claude 2>"$tmp/empty_repo_sync.err"
+rc_er_s=$?
+run_sync migrate --repo "" claude 2>"$tmp/empty_repo_mig.err"
+rc_er_m=$?
+run_sync migrate --repo "$env_repo" --source "" claude 2>"$tmp/empty_src_mig.err"
+rc_es_m=$?
+check "CLI validation: rejects empty --repo and --source arguments" \
+  "$([ "$rc_er_s" -ne 0 ] && [ "$rc_er_m" -ne 0 ] && [ "$rc_es_m" -ne 0 ] \
+     && grep -q 'non-empty' "$tmp/empty_repo_sync.err" \
+     && grep -q 'non-empty' "$tmp/empty_repo_mig.err" \
+     && grep -q 'non-empty' "$tmp/empty_src_mig.err" && echo 0 || echo 1)"
 
 # ---------------------------------------------------------------------------
 # 7. --if-migrated and unmigrated safety
@@ -720,6 +795,206 @@ check "migrate fresh machine (absent live): creates real live, empty overlay, an
      && echo 0 || echo 1)"
 
 # ---------------------------------------------------------------------------
+# 8e. Failure guards: I/O failures, concurrent retries exhausted, migrate race,
+#     lock timeout, and git history errors/warnings
+# ---------------------------------------------------------------------------
+
+# I/O failures (require non-root chmod enforcement).
+if [ "$(id -u)" -eq 0 ]; then
+  echo "skip: I/O chmod failure checks (running as root)"
+else
+  # (1) sync: unwritable overlay dir fails non-zero and leaves last_generated.json untouched.
+  new_env "io_fail_sync"
+  printf '{"theme": "dark"}\n' >"$env_repo/dot/claude/settings.json"
+  run_sync sync --repo "$env_repo" claude 2>/dev/null
+  cp "$env_state/dotrc/claude-settings/last_generated.json" "$tmp/io_lg_before"
+  printf '{"theme": "dark", "localKey": "new"}\n' >"$env_home/.claude/settings.json"
+  mkdir -p "$env_cfg/dotrc"
+  chmod 500 "$env_cfg/dotrc"
+  run_sync sync --repo "$env_repo" claude 2>"$tmp/io_sync.err"
+  rc_ios=$?
+  chmod 700 "$env_cfg/dotrc"
+  check "I/O failure (sync): unwritable overlay dir aborts non-zero without updating last_generated.json" \
+    "$([ "$rc_ios" -ne 0 ] \
+       && [ ! -e "$env_cfg/dotrc/claude-settings.local.json" ] \
+       && cmp -s "$env_state/dotrc/claude-settings/last_generated.json" "$tmp/io_lg_before" && echo 0 || echo 1)"
+
+  # (2) migrate: unwritable state dir (backup_file fails) aborts non-zero without replacing live.
+  new_env "io_fail_mig"
+  printf '{"theme": "dark"}\n' >"$env_repo/dot/claude/settings.json"
+  mkdir -p "$env_home/.claude" "$env_state/dotrc/claude-settings"
+  printf '{"theme": "dark", "localKeep": true}\n' >"$env_home/.claude/settings.json"
+  cp "$env_home/.claude/settings.json" "$tmp/io_mig_live_before"
+  chmod 500 "$env_state/dotrc/claude-settings"
+  run_sync migrate --repo "$env_repo" claude 2>"$tmp/io_mig.err"
+  rc_iom=$?
+  chmod 700 "$env_state/dotrc/claude-settings"
+  check "I/O failure (migrate): unwritable state dir aborts non-zero without replacing live" \
+    "$([ "$rc_iom" -ne 0 ] \
+       && cmp -s "$env_home/.claude/settings.json" "$tmp/io_mig_live_before" \
+       && [ ! -e "$env_state/dotrc/claude-settings/last_common.json" ] && echo 0 || echo 1)"
+fi
+
+# 5 consecutive concurrent writes during sync -> aborts exit 1 without overwriting live or updating state.
+new_env "race_exhaust"
+printf '{"permissions":{"allow":["command(base)"]}}\n' >"$env_repo/dot/agy-cli/settings.json"
+run_sync sync --repo "$env_repo" agy 2>/dev/null
+ex_live="$env_home/.gemini/antigravity-cli/settings.json"
+cp "$env_state/dotrc/agy-settings/last_generated.json" "$tmp/ex_lg_before"
+stub_ex="$tmp/stub-race-exhaust"
+mkdir -p "$stub_ex"
+ex_cnt_file="$tmp/race_exhaust_cnt"
+printf '0\n' >"$ex_cnt_file"
+cat >"$stub_ex/sha256sum" <<EOF
+#!/usr/bin/env bash
+out="\$("$real_sha" "\$@")"
+cnt="\$(cat "$ex_cnt_file")"
+cnt=\$((cnt + 1))
+printf '%s\n' "\$cnt" >"$ex_cnt_file"
+printf '{"permissions":{"allow":["command(base)"]},"raceIter":%d}\n' "\$cnt" >"$ex_live"
+printf '%s\n' "\$out"
+EOF
+chmod +x "$stub_ex/sha256sum"
+printf '{"permissions":{"allow":["command(base)"]},"raceIter":0}\n' >"$ex_live"
+PATH="$stub_ex:$PATH" run_sync sync --repo "$env_repo" agy 2>"$tmp/race_ex.err"
+rc_ex=$?
+check "concurrent write (5 retries exhausted): aborts exit 1 without overwriting live or updating state" \
+  "$([ "$rc_ex" -eq 1 ] \
+     && grep -q 'live file changed concurrently 5 times' "$tmp/race_ex.err" \
+     && jq -e '.raceIter == 10' "$ex_live" >/dev/null 2>&1 \
+     && cmp -s "$env_state/dotrc/agy-settings/last_generated.json" "$tmp/ex_lg_before" && echo 0 || echo 1)"
+
+# Real-file migrate aborts with exit 1 if live changes during migration.
+new_env "mig_race"
+(
+  cd "$env_repo" || exit 1
+  git init -q -b main
+  git config user.email "test@example.com"
+  git config user.name "Test"
+  git config commit.gpgsign false
+  printf '{"k": "common"}\n' >dot/claude/settings.json
+  git add dot/claude/settings.json
+  git commit -q -m "init"
+)
+mkdir -p "$env_home/.claude"
+mr_live="$env_home/.claude/settings.json"
+printf '{"k": "common", "local": 1}\n' >"$mr_live"
+stub_mr="$tmp/stub-mig-race"
+mkdir -p "$stub_mr"
+mr_flag="$tmp/mig_race_fired"
+cat >"$stub_mr/sha256sum" <<EOF
+#!/usr/bin/env bash
+out="\$("$real_sha" "\$@")"
+if [ ! -e "$mr_flag" ]; then
+  : >"$mr_flag"
+  printf '{"k": "common", "local": 2}\n' >"$mr_live"
+fi
+printf '%s\n' "\$out"
+EOF
+chmod +x "$stub_mr/sha256sum"
+PATH="$stub_mr:$PATH" run_sync migrate --repo "$env_repo" claude 2>"$tmp/mig_race.err"
+rc_mr=$?
+check "migrate race: aborts exit 1 when live changes mid-migration without overwriting live" \
+  "$([ "$rc_mr" -eq 1 ] \
+     && grep -q 'live file changed during migration' "$tmp/mig_race.err" \
+     && jq -e '.local == 2' "$mr_live" >/dev/null 2>&1 \
+     && [ ! -e "$env_state/dotrc/claude-settings/last_common.json" ] && echo 0 || echo 1)"
+
+# Lock timeout (30s) via flock stub fails with exit 1 and timeout error message.
+new_env "lock_timeout"
+printf '{"theme": "dark"}\n' >"$env_repo/dot/claude/settings.json"
+stub_flock="$tmp/stub-flock-fail"
+mkdir -p "$stub_flock"
+cat >"$stub_flock/flock" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+chmod +x "$stub_flock/flock"
+PATH="$stub_flock:$PATH" run_sync sync --repo "$env_repo" claude 2>"$tmp/lock_to_sync.err"
+rc_lts=$?
+PATH="$stub_flock:$PATH" run_sync migrate --repo "$env_repo" claude 2>"$tmp/lock_to_mig.err"
+rc_ltm=$?
+check "lock timeout: sync and migrate abort exit 1 with timeout message when flock fails" \
+  "$([ "$rc_lts" -eq 1 ] && [ "$rc_ltm" -eq 1 ] \
+     && grep -q 'could not acquire lock .* within 30s' "$tmp/lock_to_sync.err" \
+     && grep -q 'could not acquire lock .* within 30s' "$tmp/lock_to_mig.err" && echo 0 || echo 1)"
+
+# Real-file migrate with non-git --repo warns and subtracts current common only.
+new_env "mig_nongit"
+printf '{"commonKey": "v1"}\n' >"$env_repo/dot/claude/settings.json"
+mkdir -p "$env_home/.claude"
+printf '{"commonKey": "v1", "localKey": "keep"}\n' >"$env_home/.claude/settings.json"
+run_sync migrate --repo "$env_repo" claude >"$tmp/mig_ng.out" 2>"$tmp/mig_ng.err"
+rc_mng=$?
+check "migrate non-git --repo: warns and subtracts current common only" \
+  "$([ "$rc_mng" -eq 0 ] \
+     && grep -q 'not a git repository' "$tmp/mig_ng.err" \
+     && json_eq "$env_cfg/dotrc/claude-settings.local.json" '{"localKey":"keep"}' && echo 0 || echo 1)"
+
+# Real-file migrate with broken .git (git log fails) aborts loudly without modifying live.
+new_env "mig_git_fail"
+printf '{"commonKey": "v1"}\n' >"$env_repo/dot/claude/settings.json"
+printf 'gitdir: /nonexistent/bad-git\n' >"$env_repo/.git"
+mkdir -p "$env_home/.claude"
+printf '{"commonKey": "v1", "localKey": "keep"}\n' >"$env_home/.claude/settings.json"
+cp "$env_home/.claude/settings.json" "$tmp/mig_gf_live_before"
+run_sync migrate --repo "$env_repo" claude >"$tmp/mig_gf.out" 2>"$tmp/mig_gf.err"
+rc_mgf=$?
+check "migrate git log failure: aborts exit 1 with stderr reason and leaves live intact" \
+  "$([ "$rc_mgf" -ne 0 ] \
+     && grep -q 'git log failed' "$tmp/mig_gf.err" \
+     && cmp -s "$env_home/.claude/settings.json" "$tmp/mig_gf_live_before" \
+     && [ ! -e "$env_state/dotrc/claude-settings/last_common.json" ] && echo 0 || echo 1)"
+
+# Real-file migrate when git repo has commits but common file is untracked (0 commits) warns and succeeds.
+new_env "mig_git_untracked"
+(
+  cd "$env_repo" || exit 1
+  git init -q -b main
+  git config user.email "test@example.com"
+  git config user.name "Test"
+  git config commit.gpgsign false
+  printf 'readme\n' >README.md
+  git add README.md
+  git commit -q -m "other file"
+)
+printf '{"commonKey": "v1"}\n' >"$env_repo/dot/claude/settings.json"
+mkdir -p "$env_home/.claude"
+printf '{"commonKey": "v1", "localKey": "keep"}\n' >"$env_home/.claude/settings.json"
+run_sync migrate --repo "$env_repo" claude >"$tmp/mig_gut.out" 2>"$tmp/mig_gut.err"
+rc_mgut=$?
+check "migrate untracked common in git repo: warns no git history found and uses current common" \
+  "$([ "$rc_mgut" -eq 0 ] \
+     && grep -q 'no git history found' "$tmp/mig_gut.err" \
+     && json_eq "$env_cfg/dotrc/claude-settings.local.json" '{"localKey":"keep"}' && echo 0 || echo 1)"
+
+# Real-file migrate when git show fails for a historical revision warns with revision and error.
+new_env "mig_git_show_fail"
+(
+  cd "$env_repo" || exit 1
+  git init -q -b main
+  git config user.email "test@example.com"
+  git config user.name "Test"
+  git config commit.gpgsign false
+  printf '{"commonKey": "v1"}\n' >dot/claude/settings.json
+  git add dot/claude/settings.json
+  git commit -q -m "v1"
+  printf '{"commonKey": "v2"}\n' >dot/claude/settings.json
+  git add dot/claude/settings.json
+  git commit -q -m "v2"
+  v1_blob="$(git rev-parse HEAD~1:dot/claude/settings.json)"
+  rm -f ".git/objects/${v1_blob:0:2}/${v1_blob:2}"
+)
+mkdir -p "$env_home/.claude"
+printf '{"commonKey": "v2", "localKey": "keep"}\n' >"$env_home/.claude/settings.json"
+run_sync migrate --repo "$env_repo" claude >"$tmp/mig_gsf.out" 2>"$tmp/mig_gsf.err"
+rc_mgsf=$?
+check "migrate git show failure: warns with revision and error and continues with available history" \
+  "$([ "$rc_mgsf" -eq 0 ] \
+     && grep -q 'failed to read historical revision' "$tmp/mig_gsf.err" \
+     && json_eq "$env_cfg/dotrc/claude-settings.local.json" '{"localKey":"keep"}' && echo 0 || echo 1)"
+
+# ---------------------------------------------------------------------------
 # 9. Discrimination controls (mutants must fail the assertions they guard)
 # ---------------------------------------------------------------------------
 
@@ -781,6 +1056,40 @@ EOF
     "$(if ! jq -e '.trustedWorkspaces == ["/example/concurrent-win"]' "$mut_live" >/dev/null 2>&1; then echo 0; else echo 1; fi)"
 else
   check "control (mutant C): $mutate_err" 1
+fi
+
+# Mutant D: disable flock exclusion -> sync returns before holder releases lock
+mut_d="$tmp/mut-flock"
+if mutate_file "$script" "$mut_d" 's/if ! flock -w 30 9; then/if false; then/'; then
+  chmod +x "$mut_d"
+  new_env "mut_d_env"
+  printf '{"permissions":{"allow":["command(base)"]}}\n' >"$env_repo/dot/agy-cli/settings.json"
+  RUN_BIN="$mut_d" run_sync sync --repo "$env_repo" agy 2>/dev/null
+  mut_lock_file="$env_state/dotrc/agy-settings.lock"
+  mut_lock_acq="$tmp/mut_lock_acq"
+  mut_lock_rel="$tmp/mut_lock_rel"
+  rm -f "$mut_lock_acq" "$mut_lock_rel"
+  (
+    exec 8>"$mut_lock_file"
+    flock 8
+    : >"$mut_lock_acq"
+    sleep 0.6
+    : >"$mut_lock_rel"
+  ) &
+  mut_holder_pid=$!
+  mut_tries=0
+  while [ ! -e "$mut_lock_acq" ] && [ "$mut_tries" -lt 40 ]; do
+    sleep 0.05
+    mut_tries=$((mut_tries + 1))
+  done
+  RUN_BIN="$mut_d" run_sync sync --repo "$env_repo" agy 2>/dev/null
+  mut_marker_absent=0
+  [ -e "$mut_lock_rel" ] && mut_marker_absent=1
+  wait "$mut_holder_pid"
+  check "control (mutant D): disabling flock lets sync finish before lock release" \
+    "$mut_marker_absent"
+else
+  check "control (mutant D): $mutate_err" 1
 fi
 
 [ "$fail" = 0 ] && echo "all passed"
