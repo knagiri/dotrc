@@ -11,10 +11,10 @@ allowed-tools: Read, Grep, Glob
 
 ## 入力
 
-`$ARGUMENTS` に PR 番号と、`pr-review-loop` が収束時に出した `head_sha` / `last_seen` / `approve_gate` が入る
-（例: `/pr-automerge 42 head_sha=<sha> last_seen=<timestamp> approve_gate=ok`）。以降 `<PR>` / `<HEAD_SHA>` /
-`<LAST_SEEN>` / `<APPROVE_GATE>` と表記する。同じ session で `pr-review-loop` から続けて呼ぶときは、その収束
-メッセージの `収束: head_sha=... last_seen=... approve_gate=...` 行から読んでよい。`<APPROVE_GATE>` は手順 2 で
+`$ARGUMENTS` に PR 番号と、`pr-review-loop` が収束時に出した `head_sha` / `last_seen` / `base` / `approve_gate` が入る
+（例: `/pr-automerge 42 head_sha=<sha> last_seen=<timestamp> base=main approve_gate=ok`）。以降 `<PR>` / `<HEAD_SHA>` /
+`<LAST_SEEN>` / `<BASE>` / `<APPROVE_GATE>` と表記する。同じ session で `pr-review-loop` から続けて呼ぶときは、その収束
+メッセージの `収束: head_sha=... last_seen=... base=... approve_gate=...` 行から読んでよい。`<APPROVE_GATE>` は手順 2 で
 approve を依頼するかにだけ使い、`approve_gate` キーがちょうど 1 つで値が `ok` に完全一致するときだけ依頼する
 （欠落・重複・`ng:...`・その他の値なら依頼しない）。
 
@@ -88,6 +88,10 @@ PR の中身を判定しない。
    - `gh pr view <PR> --json headRefOid --jq .headRefOid` が `<HEAD_SHA>` と一致しない
      （収束後に commit が積まれた）
    - `last_seen=` キー自体が渡されていない（未受領）
+   - `base=` キー自体が渡されていない（未受領）、`<BASE>` が空、`gh pr view <PR> --json baseRefName --jq .baseRefName` の
+     取得が失敗または空（空同士の一致でゲートを通さない）、またはその値が
+     `<BASE>` と一致しない（収束後に base が付け替えられた。head が同じでも PR の diff が変わり、review した
+     diff ではなくなる）
    - `gh-await-reviews <PR>` が返す `last_activity_at` が `<LAST_SEEN>` より新しい（収束後に
      review が届いた）。`last_seen=null` は収束時点で HEAD 宛の activity が無かったことを示す
      正当な値で、現在の `last_activity_at` も null なら一致とみなしてゲートを通す。現在の値が

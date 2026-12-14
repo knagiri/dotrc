@@ -20,6 +20,8 @@ here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=test/lib/sandbox.sh
 . "$here/lib/sandbox.sh"
 sandbox_assert
+# shellcheck source=test/lib/mutate.sh
+. "$here/lib/mutate.sh"
 src="$here/../bin/deploy.sh"
 fail=0
 
@@ -307,9 +309,13 @@ if command -v mise >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
 
   # Controls. Each mutant replaces one line with a no-op (or an edited form) and
   # must differ from the script under test; a syntax error would make every
-  # control pass vacuously, so each run is also required to exit 0.
+  # control pass vacuously, so each run is also required to exit 0. An empty
+  # mutant (a failed sed) would exit 0 as well; mutate_file (test/lib/mutate.sh)
+  # refuses it, a failed sed and a no-op one, and the check below reports it.
+  mutate_bad=0
   mutate() {  # mutate <out> <sed-expr>
-    sed "$2" "$repo/bin/deploy.sh" >"$repo/bin/$1"
+    mutate_file "$repo/bin/deploy.sh" "$repo/bin/$1" "$2" \
+      || { echo "  mutant $1: $mutate_err"; mutate_bad=1; }
     chmod +x "$repo/bin/$1"
   }
   mutate deploy-nocp.sh 's|^        mise settings set node.corepack true$|        :|'
@@ -317,9 +323,7 @@ if command -v mise >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
   mutate deploy-yarnonly.sh 's|^            if \[ -e "${__node_dir}/bin/yarn" \] \&\& \[ -e "${__node_dir}/bin/pnpm" \]; then$|            if [ -e "${__node_dir}/bin/yarn" ]; then|'
   mutate deploy-nopath.sh 's|PATH="${__node_dir}/bin:${PATH}" "${__node_dir}/bin/corepack" enable|"${__node_dir}/bin/corepack" enable|'
   check "the controls really differ from the script under test" \
-    "$(ok=0; for m in nocp reenable yarnonly nopath; do
-         cmp -s "$repo/bin/deploy.sh" "$repo/bin/deploy-$m.sh" && ok=1
-       done; echo "$ok")"
+    "$mutate_bad"
   home_j2="$sandbox/home_j2"; mkdir -p "$home_j2"
   fake_node "$home_j2" 98.0.0
   run "$repo/bin/deploy-nocp.sh" "$home_j2"; rc_nocp=$?

@@ -14,6 +14,8 @@ here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=test/lib/sandbox.sh
 . "$here/lib/sandbox.sh"
 sandbox_assert
+# shellcheck source=test/lib/mutate.sh
+. "$here/lib/mutate.sh"
 bindir="$here/../bin"
 fail=0
 
@@ -51,10 +53,9 @@ run() {
 # Mutants: copies of the wrapper with one guard removed. A sed that matched
 # nothing is reported, since an unapplied mutant would make its check a no-op.
 mk_mutant() {  # mk_mutant <name> <sed expression>
-  sed "$2" "$bindir/db-query" >"$stubdir/$1"; chmod +x "$stubdir/$1"
-  if cmp -s "$bindir/db-query" "$stubdir/$1"; then
-    echo "FAIL: mutant '$1' is identical to db-query; its check is a no-op"; fail=1
-  fi
+  mutate_file "$bindir/db-query" "$stubdir/$1" "$2" \
+    || { echo "FAIL: mutant '$1' of db-query: $mutate_err"; fail=1; }
+  chmod +x "$stubdir/$1"
 }
 mk_mutant nooverride 's|^export MISE_OVERRIDE_CONFIG_FILENAMES=.*$|:|'
 # (misenv also drops the trust hardening: its case is about config precedence,
