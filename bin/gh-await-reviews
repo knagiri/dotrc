@@ -19,9 +19,10 @@ set -euo pipefail
 #     push came after it). A review or comment between that poll and the poll
 #     that saw the new HEAD is therefore still counted.
 # The wait base, which the CI and search waits are measured from, is the later of
-# the activity floor and the moment this script first saw the current HEAD: the
-# push happened no later than that, and its runs may not be registered yet. The
-# wait base is what the output reports as base_time.
+# the activity floor and, if HEAD moved while waiting, the moment this script
+# first saw the new HEAD: in that case the push happened no later than that, and
+# its runs may not be registered yet. Otherwise the wait base is the activity
+# floor. The wait base is what the output reports as base_time.
 #
 # On each poll, for the current HEAD:
 # 1. CI is the GitHub Actions runs on HEAD (from gh-pr-checks; commit statuses
