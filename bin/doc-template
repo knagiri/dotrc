@@ -110,8 +110,10 @@ if [ ! -d "$parent" ]; then
 fi
 
 # Write to a temporary file in the destination's directory first, then publish
-# it with link(2), which fails if <path> exists (a file created between the
-# check above and here, or a dangling symlink) and so never overwrites. A failed
+# it with link(1), which calls link(2) on <path> itself (unlike ln, it never
+# creates the link inside <path> when that is a directory) and fails if <path>
+# exists (a file created between the check above and here, or a dangling
+# symlink), so it never overwrites. A failed
 # write therefore leaves nothing at <path>; only the temporary file is removed,
 # never <path> itself.
 tmpf=""
@@ -125,7 +127,10 @@ if ! cat -- "$src" >"$tmpf" || ! chmod "$(printf '%03o' $((0666 & ~$(umask))))" 
   echo "$prog: failed to write $dest" >&2
   exit 2
 fi
-if ! ln -- "$tmpf" "$dest" 2>/dev/null; then
+# BSD link(1) does not take "--", so a name starting with "-" gets "./".
+case "$tmpf" in -*) tmpf="./$tmpf" ;; esac
+case "$dest" in -*) dest="./$dest" ;; esac
+if ! link "$tmpf" "$dest" 2>/dev/null; then
   echo "$prog: $dest already exists or cannot be created; not overwriting" >&2
   exit 2
 fi
