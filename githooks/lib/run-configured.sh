@@ -28,7 +28,7 @@
 #     `git commit <paths>`, a temporary one), and unsetting it makes the check
 #     read the old index and pass without seeing it. pre-push has no such index,
 #     so it keeps nothing.
-#   - The cd and unset happen in a subshell; the caller's shell is unchanged.
+#   - The export, cd and unset happen in a subshell; the caller's shell is unchanged.
 #
 # <label> prefixes the messages on stderr (e.g. "pre-push").
 
@@ -61,12 +61,12 @@ run_configured() {
     echo "$label: git rev-parse --local-env-vars failed; dotrc.$key was not run" >&2
     return 1
   }
-  # A kept variable that git passed as a relative path is made absolute before the cd.
-  if [ -n "$keep" ] && [ -n "${!keep-}" ]; then
-    case "${!keep}" in /*) ;; *) export "$keep=$PWD/${!keep}" ;; esac
-  fi
-  # A subshell, so the cd and unset do not leak into the caller.
+  # A subshell, so the export, cd and unset do not leak into the caller.
   (
+    # A kept variable that git passed as a relative path is made absolute before the cd.
+    if [ -n "$keep" ] && [ -n "${!keep-}" ]; then
+      case "${!keep}" in /*) ;; *) export "$keep=$PWD/${!keep}" ;; esac
+    fi
     cd "$top" || { echo "$label: cannot cd to $top; dotrc.$key was not run" >&2; exit 1; }
     for v in $vars; do [ "$v" = "$keep" ] || unset "$v"; done # unset-local-env@dotrc
     sh -c "$cmd" </dev/null
