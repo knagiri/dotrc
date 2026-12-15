@@ -47,7 +47,7 @@ AGENT_ROLE_SECOND_OPINION=opposite
 AGENT_ROLE_CRAWL=agy
 ```
 
-この配置では、対話窓口を Claude Code 側に残しつつ、消費量の大きい委譲実装（`AGENT_ROLE_DELEGATE=agy`）を `agy` 側へ逃がせる。`agy` 委譲セッション内で `pr-review-loop` を回す場合は、汎用レビュー役・修正役も呼び出し元（orchestrator）と同一の `agy` 側で動き、1 巡目の特化専門レビュー 4 観点（該当変更時）が `AGENT_ROLE_REVIEW=opposite` で指摘の細かい `claude` 側へ送られる（独立起動の `agent-review` も同様に呼び出し元の逆、agent 外シェルからは `AGENT_DEFAULT` の `claude` で起動する）。行き詰まり時の診断（`second-opinion`）は `AGENT_ROLE_SECOND_OPINION=opposite` により `claude` 対話からは `agy` へ、`agy` 委譲セッションからは `claude` へ双方向に送る。`AGENT_ROLE_CRAWL=agy` は Phase 4（§4）で `issue-crawl` が参照予定の定義済みキーであり、現行の `issue-crawl` 自体は未切替で `claude` を直接呼び出す。
+この配置では、対話窓口を Claude Code 側に残しつつ、消費量の大きい委譲実装（`AGENT_ROLE_DELEGATE=agy`）を `agy` 側へ逃がせる。`agy` 委譲セッション内で `pr-review-loop` を回す場合は、汎用レビュー役・修正役も呼び出し元（orchestrator）と同一の `agy` 側で動き、1 巡目の特化専門レビュー 4 観点（該当変更時）が `AGENT_ROLE_REVIEW=opposite` で指摘の細かい `claude` 側へ送られる（独立起動の `agent-review` も同様に呼び出し元の逆、agent 外シェルからは `AGENT_DEFAULT` の `claude` で起動する）。行き詰まり時の診断（`second-opinion`）は `AGENT_ROLE_SECOND_OPINION=opposite` により `claude` 対話からは `agy` へ、`agy` 委譲セッションからは `claude` へ双方向に送る。日次の `issue-crawl` は振り分けの判断を `AGENT_ROLE_CRAWL=agy` で `agy` 側へ送る（§4）。
 
 解決順はどのコマンドでも揃える。
 
@@ -98,12 +98,19 @@ flowchart TB
   Config["dotrc/config (役割ルーティング設定)"]
 
   subgraph L1["1. Harness 共有・展開 (bin/deploy.sh)"]
-    Shared["dot/agent/ (AGENTS.md / 共通 rules / skills)"]
-    ClaudeDot["dot/claude/ -> ~/.claude/"]
-    GeminiDot["dot/gemini-config/ -> ~/.gemini/config/"]
-    AgyCli["dot/agy-cli/ -> ~/.gemini/antigravity-cli/"]
-    Shared --> ClaudeDot
-    Shared --> GeminiDot
+    AgentMd["dot/agent/AGENTS.md"]
+    ClaudeDot["dot/claude/ (rules / skills 含む)"]
+    GeminiDot["dot/gemini-config/"]
+    AgyCli["dot/agy-cli/"]
+    ClaudeHome["~/.claude/"]
+    GeminiHome["~/.gemini/config/"]
+    AgyCliHome["~/.gemini/antigravity-cli/"]
+    AgentMd --> ClaudeHome
+    AgentMd --> GeminiHome
+    ClaudeDot --> ClaudeHome
+    ClaudeDot -->|"rules / skills 同期"| GeminiHome
+    GeminiDot --> GeminiHome
+    AgyCli --> AgyCliHome
   end
 
   subgraph L2["2. 統一台帳 (src/agent-queue)"]
@@ -141,15 +148,15 @@ flowchart TB
 
 ### 単一ソース構造
 
-共通規範と手順の二重管理を避けるため、`dot/` を共通層と agent 固有層に分ける。
+共通規範と手順の二重管理を避けるため、グローバル指示は `dot/agent/AGENTS.md` に置き、共通の rules・skills は既存の `~/.claude/` 展開を保ったまま `dot/claude/{rules,skills}` を単一ソースとして `agy` 側へ同期する（Claude 専用の rule・skill は同期時に除外する）。
 
 | 配置 | 役割 | 展開先（`bin/deploy.sh`） |
 |---|---|---|
-| `dot/agent/AGENTS.md` | 両 agent 共通のグローバル指示（応答言語・出力の簡潔さ等） | `~/.gemini/config/AGENTS.md` および `~/.claude/AGENTS.md` |
-| `dot/agent/rules/` | 両 agent 共通の規範 | `~/.claude/rules/` および `~/.gemini/config/rules/` |
-| `dot/agent/skills/` | 両 agent 共通のワークフロー skill | `~/.claude/skills/` および `~/.gemini/config/skills/` |
-| `dot/claude/` | Claude 固有（`CLAUDE.md`、`settings.json`、`agents/*.md`、Claude 固有 rule） | `MergeLinkMap` → `~/.claude/` |
-| `dot/gemini-config/` | Antigravity 共通（`hooks.json`、`agents/*.md`、`rules/agy-settings.md`） | `MergeLinkMap` → `~/.gemini/config/` |
+| `dot/agent/AGENTS.md` | 両 agent 共通のグローバル指示（応答言語・出力の簡潔さ等） | `~/.gemini/config/AGENTS.md` および `~/.claude/AGENTS.md`（symlink） |
+| `dot/claude/rules/` | 共通および Claude 専用の規範 | `~/.claude/rules/`（`MergeLinkMap` で link）および `~/.gemini/config/rules/`（`bin/lib/agy-rules-sync.sh` が frontmatter を変換した実ファイル。Claude 専用 rule は除外） |
+| `dot/claude/skills/` | 共通および Claude 専用のワークフロー skill | `~/.claude/skills/`（`MergeLinkMap` で link）および `~/.gemini/config/skills/`（`bin/lib/agy-skills-sync.sh` による実ファイルコピー。Claude 専用 skill は除外） |
+| `dot/claude/` | `rules/`・`skills/` 以外の Claude 固有（`CLAUDE.md`、`settings.json`、`agents/*.md` 等） | `MergeLinkMap` → `~/.claude/` |
+| `dot/gemini-config/` | Antigravity 共通（`hooks.json`、`agents/*.md`） | `MergeLinkMap` → `~/.gemini/config/` |
 | `dot/agy-cli/` | Antigravity CLI 固有（`settings.json`） | `MergeLinkMap` → `~/.gemini/antigravity-cli/` |
 
 `~/.gemini/antigravity-cli/` にはランタイム管理領域（`bin/`, `brain/`, `builtin/`, `conversations/`, `daemon/`）が同居するため、`~/.claude/` と同じくディレクトリ丸ごとではなく `MergeLinkMap` でエントリ単位に展開する。
@@ -168,7 +175,7 @@ flowchart TB
 
 ### Agent 固有の差異への対処
 
-- Rules の frontmatter 差: `agy 1.5.25` の実測では、`AGENTS.md` は frontmatter 無しで常に読まれる一方、`rules/*.md` は frontmatter 無しや Claude の `paths:` 形式を黙って無視する（`trigger: always_on` と `trigger: model_decision` + `description:` がロードされ、`trigger: glob` は `read_file` では発火しなかった）。したがって `dot/agent/rules/` は Claude 形式のまま単一管理し、`bin/deploy.sh` が `~/.gemini/config/rules/` へ展開する際に frontmatter を変換して書き出す（無指定 → `trigger: always_on`、`paths:` 付き → `trigger: model_decision` + `description:`）。
+- Rules の frontmatter 差: `agy 1.5.25` の実測では、`AGENTS.md` は frontmatter 無しで常に読まれる一方、`rules/*.md` は frontmatter 無しや Claude の `paths:` 形式を黙って無視する（`trigger: always_on` と `trigger: model_decision` + `description:` がロードされ、`trigger: glob` は `read_file` では発火しなかった）。したがって `dot/claude/rules/` は Claude 形式のまま単一管理し、`bin/deploy.sh` が `~/.gemini/config/rules/` へ展開する際に frontmatter を変換して書き出す（無指定 → `trigger: always_on`、`paths:` 付き → `trigger: model_decision` + `description:`）。
 - Skills の配置形式差: `agy` は起動時の skill 一覧注入は symlink 越しでも成功する一方、遅延読み込みで `read_file` が `~/.gemini/config/skills/` 配下から外へ解決される symlink（ディレクトリ・ファイル双方）をハードコードされた保護境界で拒否する。そのため `bin/deploy.sh` は `bin/lib/agy-skills-sync.sh` で `dot/claude/skills/<name>/` を実ファイルのコピーとして再帰同期（内部 symlink も実体化し `.dotrc-agy-generated` マーカーを付与）する。`agents/`・`AGENTS.md`・`hooks.json` の symlink は影響を受けないため symlink のまま維持する。
 - Subagent 定義: Antigravity の `agents/*.md` は `subagent: true`, `mainAgent: false`, `tools: [...]` を要求し、`model` フィールドを持たない（`invoke_subagent` の `Model` 引数 `pro` / `flash` / `flash_lite` で指定）。共通スキル本文では上位 tier / 標準 tier / 軽量 tier の役割名で記述し、各 agent 固有の対応表を 1 箇所に集約する。
 - Permissions（`dot/agy-cli/settings.json`）: `dot/claude/settings.json` と同じ最小権限ポリシー（`gh-*` / `agent-*` / `git-reap-gone` / `git-wt-stash` / 検証コマンドを allow、`.env` 読み取りや `git stash` / `git push -f` 等を deny）を Antigravity の `command(...)` / `read_file(...)` / `write_file(...)` 形式で定義する。`agy 1.5.25` の実測で `write_file(**)` はパスにマッチせず素通りし、`write_file(*)`（単一 `*`）がハードブロックしたため、パスワイルドカードには単一 `*` を使う。
@@ -264,14 +271,14 @@ agent-session handoff [--to claude|agy] [--mark-done] [--launch] [<session-id>]
 
 `claude-digest` は廃止対象のため含めず、日次自動化は `issue-crawl` と `agent-queue-watch` に絞る。
 
-- `issue-crawl`（[agent-issue-workflow.md](agent-issue-workflow.md)）: クラスタリング実行を `AGENT_ROLE_CRAWL`、グループ委譲を `agent-worktree`（`AGENT_ROLE_DELEGATE` に従う）へ切り替える。`agy` 委譲時の無人起動ゲートは `claude-queue daemon-running` ではなく既存 tmux server の生存確認とし、systemd service の環境変数を新規 server へ持ち込まない既存の不変条件を維持する。
+- `issue-crawl`（[agent-issue-workflow.md](agent-issue-workflow.md)）: クラスタリングの判断を `AGENT_ROLE_CRAWL` で解決した agent に、グループ委譲を `agent-worktree --agent <AGENT_ROLE_DELEGATE の解決結果> --model heavy` に任せる。クラスタリングの agent は tool なしで判断（操作の計画）だけを返し、`issue-crawl` が計画を検証して `gh-issue-group` で書く。agent 種別ごとに許可設定の効き方が違っても、書き込み経路を agent に渡さない形で境界をスクリプト側に持たせるためである。無人起動ゲートは解決結果で切り替え、`claude` は `agent-queue daemon-running`、`agy` は既存 tmux server の生存確認とし、systemd service の環境変数を新規 daemon / server へ持ち込まない不変条件を維持する。
 - systemd user units: `dot/systemd-user/agent-queue-watch.{service,timer}` へ移行し、`issue-crawl.service` は内部呼び出しを `agent-*` へ更新する。
 
 ## 段階的な移行順（依存関係）
 
 各段階は独立した PR として検証・merge する。既存の保証を落とさないよう、移動・置き換えの前に旧側の暗黙保証を列挙する（`removal-inventory.md`）。
 
-1. **Phase 1（Harness 共通化と役割設定基盤）**: `dot/agent/`（`AGENTS.md`, 共通 rules / skills）、`dot/gemini-config/`、`dot/agy-cli/` の構成整備と `bin/deploy.sh` 拡張（`rules/*.md` frontmatter 変換含む）、`dotrc` ルートの `AGENTS.md` 化と `CLAUDE.md` の `@AGENTS.md` 参照化、`githooks/pre-commit` の `ANTIGRAVITY_AGENT` 対応、`bin/lib/agent-role.sh` 追加、各種テスト拡張。
+1. **Phase 1（Harness 共通化と役割設定基盤）**: `dot/agent/AGENTS.md` と `dot/claude/{rules,skills}` の共通化、`dot/gemini-config/`・`dot/agy-cli/` の構成整備と `bin/deploy.sh` 拡張（`rules/*.md` frontmatter 変換含む）、`dotrc` ルートの `AGENTS.md` 化と `CLAUDE.md` の `@AGENTS.md` 参照化、`githooks/pre-commit` の `ANTIGRAVITY_AGENT` 対応、`bin/lib/agent-role.sh` 追加、各種テスト拡張。
 2. **Phase 2（`agent-queue` マルチエージェント化）**: `src/claude-queue` → `src/agent-queue`、`bin/claude-queue` 互換 symlink、`sessions.agent` 列と `internal/provider`（`claude` / `agy`）導入、`agy` hook 受信・subagent/print フィルタ・タイトル抽出・tmux/proc ベース reconcile・picker 表示と `agy --resume` 到達・`ANTIGRAVITY_CONVERSATION_ID` 解決・休眠・PR 監視自動再開。
 3. **Phase 3（委譲・クロスレビュー・引き継ぎ）**: `agent-worktree` / `agent-stop-bg` / `agent-spinoff` / `agent-review` の実装と旧名互換 symlink、`bin/agent-review-once` と `pr-review-loop` / `second-opinion` のクロスレビュー対応、`bin/agent-session handoff` と picker 連携、共通スキルの `agent-*`・モデル tier 抽象化。
 4. **Phase 4（日次自動化のマルチエージェント化）**: `issue-crawl` の `AGENT_ROLE_CRAWL` 対応と tmux server ゲート、`dot/systemd-user/` ユニット移行。

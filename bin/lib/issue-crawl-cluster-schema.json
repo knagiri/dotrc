@@ -1,0 +1,32 @@
+{
+  "type": "object",
+  "properties": {
+    "input_end": {
+      "type": "string",
+      "description": "The token given on the last line of the prompt, copied exactly."
+    },
+    "operations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "op": { "type": "string", "enum": ["attach", "create", "merge", "set_body"] },
+          "group": { "type": "integer", "description": "attach / set_body: the group number. 0 otherwise." },
+          "source_group": { "type": "integer", "description": "merge: the group closed into target_group. 0 otherwise." },
+          "target_group": { "type": "integer", "description": "merge: the group that receives every sub-issue of source_group. 0 otherwise." },
+          "observations": {
+            "type": "array",
+            "items": { "type": "integer" },
+            "description": "attach / create: unparented observation numbers. Empty otherwise."
+          },
+          "title": { "type": "string", "description": "create: the new group's title. Empty otherwise." },
+          "body": { "type": "string", "description": "create / merge / set_body: the group body. Empty for attach." }
+        },
+        "required": ["op", "group", "source_group", "target_group", "observations", "title", "body"],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": ["input_end", "operations"],
+  "additionalProperties": false
+}
