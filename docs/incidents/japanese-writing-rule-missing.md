@@ -12,17 +12,17 @@ harness にはこのルールが無かった。`doc-authoring.md` の観点 3（
 
 ## 観測
 
-指摘を受けたあとの design doc（並行する委譲の branch の先頭）にも、使わない言葉が残っていた。
+指摘を受けたあとの design doc（並行する委譲の branch の commit 79d1a22）にも、使わない言葉が残っていた。
 自動で走る同期の処理も能動態で書かれていた。
 
 ```
-$ git show origin/feat/settings-overlay-sync:docs/design/machine-local-config-overlay.md | rg -n "正とする|冪等"
+$ git show 79d1a22:docs/design/machine-local-config-overlay.md | rg -n "正とする|冪等"
 40:deploy 側合成の各対象（共通・overlay・live・状態）の配置は `bin/dotrc-settings-sync` のヘッダを正とする。
 85:CLI のサブコマンド・フラグ・終了コードは `bin/dotrc-settings-sync` のヘッダを正とする。
 98:状態のファイル名と置き場は `bin/dotrc-settings-sync` のヘッダを正とする。
 110:1 回の同期は、live にあるツールの書き込みを overlay へ移す capture と、`merge(new_common, overlay)` で live を書き直す段を続けて行う。結果は冪等である。
 
-$ git show origin/feat/settings-overlay-sync:docs/design/machine-local-config-overlay.md | rg -n "同期の処理が"
+$ git show 79d1a22:docs/design/machine-local-config-overlay.md | rg -n "同期の処理が"
 32:共通とマシン固有の重ね方は、ツールに個人用の layering の仕組みがあればそれを使う（ツール側 layering）。無ければ、同期の処理が共通と overlay を合成した実ファイルを書き出す（deploy 側合成）。
 ```
 
