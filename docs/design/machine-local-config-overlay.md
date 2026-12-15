@@ -1,84 +1,148 @@
 # ツール設定の共通 / マシン固有の分離
 
-ツール自身が書き換える設定ファイルやホスト固有値を含む設定ファイルを、tracked の共通設定と untracked のマシン固有設定へ分ける規約と、ツールごとの戦略を定める。
+ツール自身が書き換える設定ファイルやホスト固有値を含む設定ファイルを、tracked の共通設定と untracked のマシン固有設定へ分ける。節ごとに役割を分け、要求・方向の決定・振る舞い・仕組みの順に書く。
 
-## 規約（共通の型）
+## 要求
 
-1. tracked ファイルには全マシン共通の値だけを置く。
-2. マシン固有値とツールの書き込み先は untracked で checkout の外に置く。dotrc 固有の配置先は既存の `${XDG_CONFIG_HOME:-$HOME/.config}/dotrc/` に揃える（`docs/design/dotrc-machine-config.md`）。
-3. ツールごとの戦略は次の 2 種類から選ぶ。
-   - **ツール側 layering**: ツールが複数ファイルを順に読む仕組みを使い、共通とローカルを別ファイルのまま置く。
-   - **deploy 側合成**: ツールに個人用 layering が無い場合に、同期スクリプト（`bin/dotrc-settings-sync`）が共通と overlay を合成した実ファイルを書き出す。
-4. 対象ツールを増やすときは下の戦略表に行を足す。
+dotrc は設定ファイルを symlink でホームディレクトリへ展開している。ツールが自分の設定ファイルへ書き込む（承認したコマンドの allow 追加、UI での設定変更など）と、その値は symlink を経由して public repo の tracked ファイルに入る。ホスト固有値（署名鍵など）も、置き場が tracked ファイルしか無ければ同じ形で入る。逆に、symlink を張り直すと実ファイル化していた live の書き込みが消える。
 
-## ツールごとの戦略
+成功条件は次のとおり。
 
-| ツール | 戦略 | 共通（tracked） | マシン固有 / 書き込み先（untracked） | live（ツールが読む場所） |
-|---|---|---|---|---|
-| git | ツール側 layering | `dot/git/config` | `~/.gitconfig` | `$XDG_CONFIG_HOME/git/config` と `~/.gitconfig` |
-| Claude Code | deploy 側合成 | `dot/claude/settings.json` | `${XDG_CONFIG_HOME:-$HOME/.config}/dotrc/claude-settings.local.json` | `~/.claude/settings.json` |
-| agy | deploy 側合成 | `dot/agy-cli/settings.json` | `${XDG_CONFIG_HOME:-$HOME/.config}/dotrc/agy-settings.local.json` | `~/.gemini/antigravity-cli/settings.json` |
+- ツールの書き込みとホスト固有値が tracked ファイルに入らない。
+- 共通設定の変更が、マシン固有の値を消さずに各マシンへ届く。
+- ツールが書いた値は、書いたマシンで効き続ける。
 
-## ツール側 layering（git）
+目標にしないことは次のとおり。
 
-git は `$XDG_CONFIG_HOME/git/config` に続けて `~/.gitconfig` を読み、単一値設定では後勝ちで `~/.gitconfig` が勝つ。また `~/.gitconfig` が実在すると `git config --global` の書き込み先も `~/.gitconfig` になり、tracked な `dot/git/config` へ落ちない。`[include]` では `git config --global` の書き込み先が変わらないため、二層読み込みを採る。
+- 共通の項目をマシン単位で消すこと。共通にある値はどのマシンでも効く前提を置く。
+- agy の worktree ごとの trust 承認の扱い。これは別件で扱う。
 
-ホスト固有の `user.signingkey` 等は `~/.gitconfig` 側へ置く。`dot/git/config` には `commit.gpgsign = true`・`gpg.format = ssh` があるため、鍵を移す際は各マシンの `~/.gitconfig` に `user.signingkey` を設定する前提になる。
+次の状態は、上の条件を満たしていても失敗とみなす。
 
-## deploy 側合成（`bin/dotrc-settings-sync`）
+- 共通の `deny` や hook が欠けたまま、ツールが動いている。
+- 委譲 worktree のレビュー前の設定が `$HOME` へ展開される。
+- 共通の値が overlay に吸い込まれ、共通側の変更に追従しなくなる。
 
-Claude Code の `~/.claude/settings.local.json` はホームディレクトリ起動時にしか読まれず、`autoMode` のような設定も `~/.claude/settings.json` 等に限られる。symlink のまま wrapper の `--settings` へ逃がす案は、wrapper を通らない起動で設定が抜けるうえツール書き込みの混入も解けないため採らない。Claude Code・agy ともに live を実ファイルにし、共通と overlay を合成して書き出す。
+## 方向の決定
 
-### 差分の表現と合成規則
+### 共通の型
 
-マシン単位で共通項目を削除する要求は置かず、加算と上書きだけの自前 overlay を採る。JSON Merge Patch（RFC 7396）は配列を丸ごと置換するため overlay に共通配列を複写することになり、共通側の変更を覆い隠す。JSON Patch（RFC 6902）は配列添字に依存するため共通配列の変更で壊れる。
+tracked ファイルには全マシン共通の値だけを置く。マシン固有値とツールの書き込み先は untracked で、checkout の外に置く。dotrc 固有の置き場は既存の `${XDG_CONFIG_HOME:-$HOME/.config}/dotrc/` に揃える（`docs/design/dotrc-machine-config.md`）。
 
-合成 `merge(common, local)` は次の一般則 1 本で動く。
+共通とマシン固有の重ね方は、ツールに個人用の layering の仕組みがあればそれを使う（ツール側 layering）。無ければ、同期の処理が共通と overlay を合成した実ファイルを書き出す（deploy 側合成）。
+
+| ツール | 戦略 |
+|---|---|
+| git | ツール側 layering |
+| Claude Code | deploy 側合成 |
+| agy | deploy 側合成 |
+
+各対象の共通・overlay・live・状態の配置は `bin/dotrc-settings-sync` のヘッダを正とする。
+
+### git: `~/.gitconfig` を使い、`[include]` は使わない
+
+git は `$XDG_CONFIG_HOME/git/config` に続けて `~/.gitconfig` を読み、単一値の設定では後に読んだ `~/.gitconfig` が勝つ。さらに `~/.gitconfig` が実在すると、`git config --global` の書き込み先も `~/.gitconfig` になる。ツールの書き込みが tracked の `dot/git/config` へ落ちなくなるので、この二層読み込みを採る。`[include]` でローカルファイルを読ませる案は、読み込みは分けられても `git config --global` の書き込み先が tracked 側に残るため採らない。
+
+ホスト固有の `user.signingkey` などは `~/.gitconfig` に置く。`dot/git/config` は `commit.gpgsign = true` と `gpg.format = ssh` を持つので、各マシンの `~/.gitconfig` に `user.signingkey` があることが前提になる。
+
+### Claude Code と agy: 生成した実ファイルを live にする
+
+Claude Code の `~/.claude/settings.local.json` はホームディレクトリで起動したときにしか読まれず、`autoMode` のような設定は `~/.claude/settings.json` などに置いたときしか効かない。ツール側 layering では足りないので、live を実ファイルにし、共通と overlay を合成して書き出す。agy も同じ形にする。
+
+live を symlink のまま残し、ローカル分を wrapper の `--settings` で渡す案は採らない。wrapper を通らない起動ではローカル分が抜け、ツールの書き込みが tracked へ入る問題も解けないため。逆に、共通を wrapper で渡して live をローカル専用にする案も、wrapper を通らない起動で共通の `deny` や hook が抜けるので採らない。
+
+### 差分の表現: 加算だけの overlay
+
+overlay は、共通に対して要素を足すか、スカラーを上書きするだけにする。共通の項目を消す表現は持たない（目標にしないこととして要求で外している）。
+
+JSON Merge Patch（RFC 7396）は配列を丸ごと置き換えるので、配列に 1 要素足すにも overlay に共通の配列を写すことになる。写した配列が共通側の変更を覆い隠すため採らない。JSON Patch（RFC 6902）は配列の添字で操作を指すので、共通の配列が変わると壊れるため採らない。chezmoi の `modify_` スクリプトは合成の仕組みとしては近いが、ツールが live に書いた変更を元へ取り込む仕組みを持たず、その変更は次の適用で失われる。chezmoi を導入すること自体もこの用途には過大なので採らない。
+
+### 同期の契機: deploy と post-merge
+
+同期は `deploy.sh`（初回の移行と手動の同期）と、main working tree の既定ブランチでの `post-merge` から呼ぶ。`dot/git/config` は `pull.rebase = false` なので、通常の pull は fast-forward を含めて `post-merge` を発火させる。
+
+Claude Code の SessionStart hook では同期しない。起動のたびに処理が走る負荷と、複数 session が同時に同期する競合を避けるため。
+
+### 危険な設定は警告にとどめる
+
+overlay がセキュリティ境界を緩める設定（hook の無効化、承認の既定値の変更など）を持っていても、同期は拒まず、合成結果も変えずに警告を出すだけにする。overlay はそのマシン固有の値（ツールが書いた値を含む）であり、同期が捨てると「ツールが書いた値が効き続ける」という要求を満たさない。同期を拒むと、共通の新しい `deny` や hook の反映まで止まる。
+
+## 振る舞い
+
+この節の「外」は、ツールの利用者と、同期を呼ぶ側（`deploy.sh` と `post-merge`）である。
+
+- ツールが書いた値は、live に書かれた時点で効く。次の同期で overlay に移り、以後は共通の変更と合成されて live に残る。
+- overlay を手で編集した変更は、次の同期で live に反映される。
+- overlay が上書きしているスカラーは、共通側の値が変わっても追従しない。追従に戻すには、ツールの UI で共通と同じ値に戻すか、overlay から該当キーを消して同期する。
+- 次のときは警告を stderr に出すが、合成結果は変えない。
+  - overlay が、ツールごとに定めた保護キー（セキュリティ境界を緩めうるスカラー）を持っている。
+  - overlay が上書きしているスカラーについて、共通側の値が前回の同期から変わった（または追加された）。
+  - 共通側でオブジェクトか配列の場所に、overlay が別の型の値を置いている。このときは共通側を保つ。
+- live から共通の要素が消えていた、または書き換わっていたときは、異常とみなす。共通の変更は repo の PR からしか入らない前提だからである。それでも同期は止めず、共通から要素を戻して完遂し、書き換え前の live を退避して警告する。live が壊れた JSON のときも、退避して警告し、共通と既存の overlay から作り直す。
+- 自動の契機（`post-merge`）は、まだ移行していない対象には触らない。移行は `deploy.sh` からだけ行う。人が見ていないところで、既存の live を作り替えないため。
+- 移行で既存の設定から overlay を取り出したときは、結果の overlay を人が確かめられるよう出力する。
+
+CLI のサブコマンド・フラグ・終了コードは `bin/dotrc-settings-sync` のヘッダを正とする。
+
+## 仕組みの設計
+
+### 責務の境界
+
+1 つの対象は、次の 4 つを持つ。
+
+- **共通**: tracked のファイル。repo の PR からだけ変わる。
+- **overlay**: untracked のマシン固有分。共通への加算と上書きだけを持つ。
+- **live**: ツールが読み書きする実ファイル。同期が `merge(共通, overlay)` を書き出し、ツールがその上に書き込む。
+- **状態**: 前回の同期で使った共通（`last_common`）と、前回の同期で書き出した live（`last_generated`）、退避したファイル。同期だけが読み書きする。
+
+状態のファイル名と置き場は `bin/dotrc-settings-sync` のヘッダを正とする。
+
+### 合成の契約
+
+`merge(common, local)` は次の規則で値を合成する。
 
 - オブジェクトは再帰的に合成する。
-- 配列は `common` の後に `local` を連結し、最初の出現を残して重複を除く（順序保持。`jq` の `unique` はソートするため使わない）。要素がオブジェクト（`hooks` の matcher 付き要素など）のときは値全体の等値で比べる。
-- スカラーは `local` が勝つ。ただし `common` 側がオブジェクトまたは配列のパスへ `local` が異なる型を置いていた場合は、共通の `deny` や hook を欠落させないため `common` 側を保ち警告を出す。
+- 配列は `common` の後に `local` を連結し、値全体の等値で重複を除く。順序は最初の出現で保つ。
+- スカラーは `local` が勝つ。ただし `common` 側がオブジェクトか配列の場所では、型の違う `local` を採らず `common` を保つ。共通の `deny` や hook を欠かさないため。
 
-### capture と fast path
+### capture の契約
 
-1 回の同期は、live にあるツールの書き込みを overlay へ移す capture と、`merge(new_common, overlay)` による live の書き直しの 2 段を続けて行う（冪等）。
+1 回の同期は、live にあるツールの書き込みを overlay へ移す capture と、`merge(new_common, overlay)` で live を書き直す段を続けて行う。結果は冪等である。
 
-前回の生成物 `last_generated.json` と live がバイト一致していればツールの書き込みは無いので、既存の overlay をそのまま使う（fast path）。これにより、overlay を手で編集した変更も上書きされずに次回の同期で live へ反映される。
+live が `last_generated` とバイト一致していれば、ツールの書き込みは無い。このときは既存の overlay をそのまま使う（fast path）。overlay を手で編集した変更が capture で上書きされないのは、この経路による。
 
-バイト不一致のときだけ `local_new = live − (last_common ∪ new_common)` を計算して overlay を置き換える。前回の生成物との差分を足し上げる方式にしないのは、ツール UI で既定値へ戻した値や要素の削除が overlay に残り続けるためである。`last_common` も合わせて引くことで、PR で共通から消した項目が overlay へ漏れ込むのを防ぐ。
+一致しないときだけ、`live − (last_common ∪ new_common)` を新しい overlay にする。減算は次の規則による。
 
-- 共通に存在しないキー（`autoMode`・`trustedWorkspaces` 等）は空配列・空オブジェクトを含めそのまま残す。
-- 共通に存在するキーでは、減算の結果が空になったオブジェクト・配列は落とす。
-- スカラーは `last_common`・`new_common` のどちらとも異なるときだけ残す。ツールの UI で共通と同じ値に戻すと overlay から消え、以後は共通へ追従する。
+- 共通のどちらにも無いキーは、空の配列やオブジェクトも含めてそのまま残す。
+- 共通にあるキーでは、減算の結果が空になったオブジェクトや配列を落とす。
+- スカラーは、`last_common` と `new_common` のどちらとも違うときだけ残す。
 
-### 共通項目の消失・書き換えと警告
+前回の live との差分を overlay に足し上げる方式は採らない。ツールの UI で既定値に戻した値や、消した要素が overlay に残り続けるため。`new_common` だけでなく `last_common` も引くのは、PR で共通から消した項目が overlay へ漏れ込むのを防ぐため。
 
-共通設定の変更経路は repo 側の PR に限る前提なので、`last_common` にあったキーや配列要素が live から消えていた場合（配列要素の書き換えは「元の要素が消え、新しい要素が増えた」と見える）は異常経路として扱う。ただし同期を止めると新しい `deny` や hook の反映も止まるため、同期自体は止めずに完遂する。元の要素は `new_common` から復元し、書き換え前の live は状態ディレクトリへ退避して stderr に警告を出す。
+### 不変条件
 
-さらに同期のたびに、合成結果を変えない非ブロッキング警告を stderr に出す。
+- 同期の後、live には共通の要素がすべてそろっている。
+- capture が書いた overlay は、`last_common` と `new_common` のどちらとも同じ値を持たない。
+- 共通は、同期の処理を置いた repo の main checkout から読む。呼び出し側の cwd や linked worktree からは読まない。委譲 worktree のレビュー前の設定を `$HOME` へ展開しないため。
+- 1 つの対象の状態は 1 組の live にだけ対応する。Claude Code の live は `~/.claude/settings.json` に固定し、`CLAUDE_CONFIG_DIR` は見ない。状態を複数の live で共有すると、capture の差分が壊れるため。
 
-- **保護キーの上書き**: overlay がセキュリティ境界を緩和・無効化しうるスカラーキーを持っているとき。対象はツールごとの短いリストで、Claude Code は `disableAllHooks`・`permissions.defaultMode`、agy は `toolPermission`・`agentMode`・`enableTerminalSandbox`・`allowNonWorkspaceAccess`。
-- **共通への追従停止**: overlay が上書きしているスカラーについて、`last_common` と `new_common` の間で共通側の値が変わった（または新しく追加された）とき。追従させるにはツールの UI で共通と同じ値に戻すか、overlay から該当キーを消して同期を実行する。
+### 書き込みの要件
 
-### 書き込み・排他・参照元の固定
+- live を読むツールに、書き換えの途中の内容を見せない。複数の session が hot-reload で live を読むため、空や途中の JSON を読ませると設定が一時的に抜ける。書き出す前に、単一の JSON オブジェクトであることを確かめる。live のファイルモードは保つ。
+- 同じ対象の同期どうしは排他する。`deploy.sh` と `post-merge` が同時に走りうるため。排他のための物は、未移行の判定に使う状態の置き場の外に置く。
+- 状態は、live と overlay を書いた後に更新する。先に更新して live の書き込みが失敗すると、`last_common` が live の元になった共通と食い違い、次の capture で共通から消えた項目が overlay へ入るため。
+- live を読んでから書き換えるまでの間にツールが書き込むと、その変更を落としうる。書き換えの直前に live が読んだときから変わっていないかを確かめ、変わっていれば capture からやり直す。これは隙間を縮めるだけで、なくしはしない。残る隙間は許容する。
+- live が壊れた JSON のときは短く読み直す。直らなければ、原本を状態の置き場へ退避して capture を飛ばし、共通と既存の overlay から作り直す。
 
-- 対象ごとに `flock` で排他し、`deploy.sh` と git hook の同時実行に備える。ロックファイルは状態ディレクトリの外側に置き、未移行判定に使う状態ディレクトリを不用意に作らない。
-- 生成物は live と同じディレクトリの一時ファイルへ書き出し、単一の JSON オブジェクトであることを検証したうえで元のファイルモードを保って `mv` で置き換える（複数 session の hot-reload 中に空や途中の JSON を読ませないため）。
-- live が壊れた JSON なら短く再試行し、回復しなければ capture を飛ばして原本を状態ディレクトリへ退避・警告し、`merge(new_common, 既存 overlay)` で再生成する。
-- live を読んでから `mv` するまでの並行書き込みで変更を落とさないよう、`mv` 直前に live のハッシュを読み直し、変化していれば capture からやり直す（窓を縮める設計であり完全排除はしない）。
-- `last_generated.json` と `last_common.json` は live の `mv` の後に更新する。
-- 共通設定はスクリプト自身の配置から解決した main checkout のファイルを読む（呼び出し側の cwd や linked worktree は使わない）。委譲 worktree の未レビュー設定が `$HOME` へ展開されるのを防ぐためである。
-- Claude Code の live は `~/.claude/settings.json` に固定し、`CLAUDE_CONFIG_DIR` は見ない。状態 1 組を複数ディレクトリで共有すると capture の差分計算が壊れるためである。
+### 移行の段階
 
-### 同期の契機と初回移行
+移行前の live の原本は、状態の置き場へ退避する。そのうえで、live の形に応じて overlay を取り出す。
 
-同期の契機としては `deploy.sh`（初回移行と手動同期）と `githooks/post-merge`（main working tree の既定ブランチでの merge 時）の 2 経路からの呼び出しを想定している（現行の `bin/deploy.sh` と `githooks/post-merge` にはまだ組み込まれておらず、現在は `bin/dotrc-settings-sync` を直接実行して使う）。`dot/git/config` は `pull.rebase = false` のため通常の pull と fast-forward で `post-merge` が発火する。Claude の SessionStart hook では起動ごとの負荷と複数 session の競合を避けるため同期しない。
+- live が symlink のとき（退避済みのファイルを移行元に指定したときも同じ）: `移行元 − 今の共通` を overlay にし、symlink を実ファイルへ置き換える。
+- live がすでに実ファイルとして分岐しているとき: symlink が切れた時点の古い共通が残っている可能性がある。今の共通だけを引くと、過去に共通から消した項目が overlay へ吸い込まれる。そこで、git の履歴で辿れる共通ファイルの全版と今の共通の和を引く。
 
-想定設計では、初回移行を `deploy.sh` 側のみが `migrate` サブコマンドで担い、`post-merge` 側は `--if-migrated` を付けて状態初期化済みの対象だけを同期する（未移行の対象を無人で動かさないため）。
+移行が済んだかどうかは、状態が初期化されているかで判定する。
 
-- 移行前に既存の live 原本を状態ディレクトリへ退避する。
-- live が symlink（または退避済みファイル `--source` 指定）のときは `source − common` を overlay として計算し、symlink を実ファイルへ置き換える。
-- live が既に実ファイルのときは、symlink が切れた時点の古い共通設定が残っている可能性がある。今の共通だけを引くと過去に共通から削除された項目が overlay へ吸い込まれるため、`git log --follow` で辿れる共通ファイルの全版と現行版の和を引く。
-- `--source`・有効な symlink・既存の実ファイルから移行して overlay を抽出した場合は、結果の overlay を人が確認できるよう標準出力へ出す（未存在・壊れた symlink・既移行の再実行時は出力しない）。
+### 対象の足し方
 
-CLI の引数・終了コード・状態ファイルの配置の詳細は `bin/dotrc-settings-sync` のヘッダを正典とする。
+ツールを足すときは、まず個人用の layering の仕組みがあるかを確かめ、あればツール側 layering で足す。無ければ deploy 側合成の対象として、共通・overlay・live・状態の置き場と、そのツールの保護キーを定める。合成と capture の規則はツールによらず共通なので、対象ごとに規則を足さない。足したら方向の決定の戦略表に行を足す。

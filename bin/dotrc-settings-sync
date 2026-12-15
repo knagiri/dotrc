@@ -17,6 +17,25 @@
 #           live:    $HOME/.gemini/antigravity-cli/settings.json
 #           state:   ${XDG_STATE_HOME:-$HOME/.local/state}/dotrc/agy-settings/
 #
+# Protected keys (overlay scalars that may relax a security boundary; a sync
+# warns when the overlay sets one, but still applies it):
+#   claude  disableAllHooks, permissions.defaultMode
+#   agy     toolPermission, agentMode, enableTerminalSandbox,
+#           allowNonWorkspaceAccess
+#
+# State files (inside each target's state dir):
+#   last_common.json     common settings used by the last successful sync
+#   last_generated.json  live content written by the last successful sync
+#   backup-<tag>-<UTC timestamp>.<random>.json
+#                        copies of live (or --source) taken before migration,
+#                        when live is corrupt, or when common entries were
+#                        missing or modified in live
+# Both last_*.json files are written only after live (and a captured overlay)
+# are in place. A target counts as migrated when last_common.json exists.
+# The per-target lock file sits next to the state dir
+# (${XDG_STATE_HOME:-$HOME/.local/state}/dotrc/<state dir name>.lock), outside
+# it, so taking the lock never creates the state dir used for the migrated check.
+#
 # Common settings are resolved from the main checkout of the repository holding
 # this script (never from the caller's cwd or a linked worktree) unless --repo
 # is given explicitly.
