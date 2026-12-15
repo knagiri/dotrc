@@ -64,7 +64,7 @@ resolve_path() { # <base> <path>
   esac
 }
 
-hint_branch='main working tree でブランチを作ろうとしている。commit を伴う変更（doc・一手の修正を含む）は worktree で行う（WHAT/HOW が確定していれば delegate-to-worktree、詰める段なら claude-worktree <name> -b <branch> で作って /cd）。承認するのは「main でやって」のように main checkout での作業を名指ししたときだけ。「この場で」「この session で」は場所の許可ではないので、それ以外は拒否して worktree へ移らせる（session-scope.md §5）。'
+hint_branch='main working tree でブランチを作ろうとしている。commit を伴う変更（doc・一手の修正を含む）は worktree で行う（WHAT/HOW はこの場で会話として詰め、確定したら delegate-to-worktree。この session を担い手に明示指定されたときだけ claude-worktree <name> -b <branch> で作って /cd）。承認するのは「main でやって」のように main checkout での作業を名指ししたときだけ。「この場で」「この session で」は場所の許可ではないので、それ以外は拒否して worktree へ移らせる（session-scope.md §5）。'
 
 check_branch_create() { # <dir> <switch|checkout> <args...>
   local dir="$1" cmd="$2" a hit="" common gitdir
