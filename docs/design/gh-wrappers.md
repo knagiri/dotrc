@@ -195,3 +195,24 @@ Read）は通る。
   `gh pr view --json reviews,comments` を使わないのは、author の type（`Bot` / `User` 等）と
   更新時刻を返さないためである。bot と人間は author の type で見分け、login では見分けない
   （GraphQL の bot の login には `[bot]` が付かず、bot の名前の一覧は古くなる）
+
+## `gh-await-reviews` の待ち方
+
+`gh-await-reviews` は、bot の名前も通知の文言も読まずに、「CI の完了」と「HEAD に何かをした参加者の
+完了」を待つ。待つ手順・出力の形は `bin/gh-await-reviews` のヘッダが正典で、ここには形の理由を書く。
+
+- review bot は、進行中の信号を出すもの（commit status を pending にする等）と出さないものがあり、
+  review を出すまでの時間も幅がある。名前ごとに待ち方を持つと、知らない bot・挙動が変わった bot で
+  待ちすぎるか取りこぼす。そこで、出した信号（commit status・コメント・review とその編集）だけで
+  参加者を見つけ、信号の種類ごとに完了を判定する。review できないという通知も activity として扱われ、
+  通知の後に静かな時間が続けば完了する
+- 参加者を探す時間は CI の完了までとし、短くても N 秒（既定 90）は探す。CI の完了を待つ時間は
+  どのみち要るので、その間に現れた参加者を拾っても待ちは伸びない。CI の完了後に初めて出る
+  reviewer は取りこぼしうる。merge 前の照合で `last_activity_at` が進んでいれば止まる
+- CI は Actions の run だけで判断する。push の直後は run が未登録で「未完了 0 件」が真になるので、
+  run が 1 件以上現れてから全件の完了を待つ。この repo の PR では、PR の作成から最初の run の登録まで
+  2〜8 秒だった（2026-12 時点の 119 件の PR で、`actions/runs?event=pull_request` の最初の run の
+  `created_at` と PR の `createdAt` の差）。CI 無しとみなすまでの既定の 90 秒は、これに十分な余裕を持つ
+- commit status の作成者（REST、app には `[bot]` が付く）とコメントの author（GraphQL、付かない）は、
+  小文字にして `[bot]` を外してから照合する。同じ app が 2 人の参加者に割れると、status による完了の
+  判定が効かなくなる

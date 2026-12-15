@@ -1053,255 +1053,272 @@ PATH="$checksstub:$PATH" "$bindir/gh-pr-checks" 42 --watch >/dev/null 2>&1; [ $?
   && echo "ok: gh-pr-checks rejects extra flag arg" || { echo "FAIL: gh-pr-checks extra flag"; fail=1; }
 
 # --- gh-await-reviews -------------------------------------------------------
-# A second stub: ignores argv and prints the Nth fixture on the Nth call (the
-# last fixture repeats). gh-await-reviews consumes gh's *output*, so the argv
-# recorder above is not enough. A fixture is either the REQ/ACT tab-separated
-# lines the wrapper's --jq expression produces against real gh (printed as is),
-# or, when it starts with `{`, the raw `gh pr view --json` document, which the
-# stub runs through the wrapper's own --jq so the filter itself is exercised.
+# gh-await-reviews consumes gh's *output* across several calls per poll (its own
+# PR view, then gh-pr-checks' and gh-pr-comments' calls, then the commit
+# statuses), so its stub answers each call from raw API fixtures and applies the
+# caller's --jq the way gh does. A poll is counted on the PR view that asks for
+# `commits` (only gh-await-reviews' own view does); poll <n> reads $AW_DIR/<n>/,
+# and the last directory repeats once the polls outrun the fixtures.
+#
+# The script runs on its simulated clock (GH_AWAIT_REVIEWS_CLOCK_FILE): a poll's
+# wait advances the clock file by GH_AWAIT_REVIEWS_POLL instead of sleeping, so
+# no case waits in real time. Fixture times are written relative to $T0, the
+# clock's start.
 awaitstub="$(mktemp -d)"
 trap 'sandbox_cleanup; rm -rf "$stubdir" "$checksstub" "$awaitstub"' EXIT
 cat >"$awaitstub/gh" <<'STUB'
 #!/usr/bin/env bash
-n=$(( $(cat "$GH_STUB_COUNT" 2>/dev/null || echo 0) + 1 ))
-printf '%s' "$n" >"$GH_STUB_COUNT"
-f="$GH_STUB_DIR/$n"
-[ -f "$f" ] || f="$GH_STUB_DIR/$(ls "$GH_STUB_DIR" | sort -n | tail -1)"
-if [ "$(head -c1 "$f")" = "{" ]; then
-  expr=""
-  while [ $# -gt 0 ]; do
-    case "$1" in --jq) expr="$2"; shift 2 ;; *) shift ;; esac
-  done
-  jq -r "$expr" "$f"
-else
-  cat "$f"
+jqexpr="" prev="" json="" query=""
+for a in "$@"; do
+  [ "$prev" = "--jq" ] && jqexpr="$a"
+  [ "$prev" = "--json" ] && json="$a"
+  case "$a" in query=*) query="$a" ;; esac
+  prev="$a"
+done
+count="$AW_DIR/.count"
+n=$(cat "$count" 2>/dev/null || echo 0)
+if [ "$1 $2" = "pr view" ]; then
+  case ",$json," in *,commits,*) n=$((n + 1)); printf '%s' "$n" >"$count" ;; esac
 fi
+d="$AW_DIR/$n"
+# The newest fixture at or before this poll.
+[ -d "$d" ] || d="$AW_DIR/$(ls "$AW_DIR" | grep -E '^[0-9]+$' | sort -n | awk -v n="$n" '$1 <= n' | tail -1)"
+case "$*" in
+  "repo view"*) f="$AW_DIR/repo.json" ;;
+  "pr view"*)   f="$d/pr.json" ;;
+  *actions/runs*) f="$d/runs.json" ;;
+  *"/statuses"*) f="$d/statuses.json" ;;
+  *"/status"*)   f="$d/status.json" ;;
+  *) case "$query" in
+       *"reviews(first"*) f="$d/reviews.json" ;;
+       *"comments(first"*) f="$d/comments.json" ;;
+       *) echo "unexpected gh call: $*" >&2; exit 1 ;;
+     esac ;;
+esac
+# Like gh: a string result prints raw, anything else as compact JSON.
+if [ -n "$jqexpr" ]; then jq -rc "$jqexpr" "$f"; else cat "$f"; fi
 STUB
 chmod +x "$awaitstub/gh"
 install_mise_stub "$awaitstub"
 
-# Fast clocks so the state machine is exercised in ~1s, not ~10min.
-awaitenv() { env GH_AWAIT_REVIEWS_TIMEOUT=3 GH_AWAIT_REVIEWS_QUIET=1 \
-  GH_AWAIT_REVIEWS_GRACE=1 GH_AWAIT_REVIEWS_POLL=1 \
-  GH_STUB_DIR="$1" GH_STUB_COUNT="$1/.count" PATH="$awaitstub:$PATH" \
-  "$bindir/gh-await-reviews" "${@:2}"; }
-
-old='2020-01-01T00:00:00Z'
-
-# Case A: an already-reviewed, quiet PR settles immediately (quiet is measured
-# from the real timestamp, not from when we started polling). CRT is old so
-# the $expected_floor_s gate (default 90s, irrelevant here since copilot
-# already arrived) can never be the reason this settles.
-fx="$awaitstub/a"; mkdir -p "$fx"
-printf 'CRT\t%s\nACT\tcopilot-pull-request-reviewer\t%s\n' "$old" "$old" >"$fx/1"
-out=$(awaitenv "$fx" 42 2>/dev/null); rc=$?
-if [ "$rc" -eq 0 ] \
-  && printf '%s' "$out" | grep -q '"settled":true' \
-  && printf '%s' "$out" | grep -q '"timed_out":false' \
-  && printf '%s' "$out" | grep -q '"login":"copilot-pull-request-reviewer"' \
-  && printf '%s' "$out" | grep -q "\"last_activity_at\":\"$old\""; then
-  echo "ok: gh-await-reviews settles immediately on a quiet reviewed PR"
-else echo "FAIL: gh-await-reviews quiet PR rc=$rc out=$out"; fail=1; fi
-
-# Case B: copilot is requested but never posts -> timed_out with missing=[copilot].
-fx="$awaitstub/b"; mkdir -p "$fx"
-printf 'REQ\tcopilot-pull-request-reviewer\n' >"$fx/1"
-out=$(awaitenv "$fx" 42 2>/dev/null); rc=$?
-if [ "$rc" -eq 0 ] \
-  && printf '%s' "$out" | grep -q '"timed_out":true' \
-  && printf '%s' "$out" | grep -q '"settled":false' \
-  && printf '%s' "$out" | grep -q '"missing":\["copilot"\]' \
-  && printf '%s' "$out" | grep -q '"arrived":false' \
-  && printf '%s' "$out" | grep -q '"expected_unknown":false'; then
-  echo "ok: gh-await-reviews times out with missing=[copilot] when copilot never posts"
-else echo "FAIL: gh-await-reviews missing copilot rc=$rc out=$out"; fail=1; fi
-
-# Case C: copilot requested, then arrives -> settled, expected.arrived=true.
-fx="$awaitstub/c"; mkdir -p "$fx"
-printf 'REQ\tcopilot-pull-request-reviewer\n' >"$fx/1"
-printf 'ACT\tcopilot-pull-request-reviewer\t%s\n' "$old" >"$fx/2"
-out=$(awaitenv "$fx" 42 2>/dev/null); rc=$?
-if [ "$rc" -eq 0 ] \
-  && printf '%s' "$out" | grep -q '"settled":true' \
-  && printf '%s' "$out" | grep -q '"name":"copilot"' \
-  && printf '%s' "$out" | grep -q '"arrived":true' \
-  && printf '%s' "$out" | grep -q '"missing":\[\]' \
-  && printf '%s' "$out" | grep -q '"expected_unknown":false'; then
-  echo "ok: gh-await-reviews settles once the requested copilot review arrives"
-else echo "FAIL: gh-await-reviews copilot arrival rc=$rc out=$out"; fail=1; fi
-
-# Case D: no expected reviewer and nobody posted -> settle after GRACE, empty
-# report. CRT is old so the $expected_floor_s gate is already satisfied and
-# GRACE (not the floor) is what this case is exercising.
-fx="$awaitstub/d"; mkdir -p "$fx"
-printf 'CRT\t%s\n' "$old" >"$fx/1"
-out=$(awaitenv "$fx" 42 2>/dev/null); rc=$?
-if [ "$rc" -eq 0 ] \
-  && printf '%s' "$out" | grep -q '"settled":true' \
-  && printf '%s' "$out" | grep -q '"timed_out":false' \
-  && printf '%s' "$out" | grep -q '"expected":\[\]' \
-  && printf '%s' "$out" | grep -q '"observed":\[\]' \
-  && printf '%s' "$out" | grep -q '"last_activity_at":null' \
-  && printf '%s' "$out" | grep -q '"expected_unknown":true'; then
-  echo "ok: gh-await-reviews settles after GRACE when no automated review runs"
-else echo "FAIL: gh-await-reviews grace rc=$rc out=$out"; fail=1; fi
-
-# Case E: a non-copilot participant (e.g. coderabbit) is tracked without any
-# pre-arrival signal, and the PR author's own comment is not tracked. The
-# wrapper's --jq already drops the author, so the fixture only carries others.
-# CRT is old for the same reason as case D.
-fx="$awaitstub/e"; mkdir -p "$fx"
-printf 'CRT\t%s\nACT\tcoderabbitai\t%s\n' "$old" "$old" >"$fx/1"
-out=$(awaitenv "$fx" 42 2>/dev/null); rc=$?
-if [ "$rc" -eq 0 ] \
-  && printf '%s' "$out" | grep -q '"login":"coderabbitai"' \
-  && printf '%s' "$out" | grep -q '"expected":\[\]' \
-  && printf '%s' "$out" | grep -q '"expected_unknown":true' \
-  && printf '%s' "$out" | grep -q '"settled":true'; then
-  echo "ok: gh-await-reviews tracks a non-copilot participant with no pre-arrival signal"
-else echo "FAIL: gh-await-reviews tracks coderabbit rc=$rc out=$out"; fail=1; fi
-
-# Case F: PR just created (CRT ~= now), nothing posted, no reviewer requested.
-# The floor (EXPECTED_FLOOR=90) outlives TIMEOUT=3, so an empty `expected`
-# must not be believed within either the GRACE or the timeout window -- the
-# floor keeps this timed_out rather than settling early, and does not itself
-# stretch the overall timeout past TIMEOUT.
-fx="$awaitstub/f"; mkdir -p "$fx"
-printf 'CRT\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$fx/1"
-out=$(env GH_AWAIT_REVIEWS_TIMEOUT=3 GH_AWAIT_REVIEWS_QUIET=1 GH_AWAIT_REVIEWS_GRACE=1 \
-  GH_AWAIT_REVIEWS_POLL=1 GH_AWAIT_REVIEWS_EXPECTED_FLOOR=90 \
-  GH_STUB_DIR="$fx" GH_STUB_COUNT="$fx/.count" PATH="$awaitstub:$PATH" \
-  "$bindir/gh-await-reviews" 42 2>/dev/null); rc=$?
-if [ "$rc" -eq 0 ] \
-  && printf '%s' "$out" | grep -q '"settled":false' \
-  && printf '%s' "$out" | grep -q '"timed_out":true' \
-  && printf '%s' "$out" | grep -Eq '"waited_seconds":[34]' \
-  && printf '%s' "$out" | grep -q '"expected_unknown":true'; then
-  echo "ok: gh-await-reviews floor outlasting TIMEOUT times out instead of settling early, without stretching TIMEOUT"
-else echo "FAIL: gh-await-reviews floor-outlives-timeout rc=$rc out=$out"; fail=1; fi
-
-# Case G: same fresh-PR fixture as F, but with a floor (1s) shorter than
-# TIMEOUT (3s) -- once the floor age is reached, an empty `expected` may be
-# believed and the PR settles instead of timing out.
-fx="$awaitstub/g"; mkdir -p "$fx"
-printf 'CRT\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$fx/1"
-out=$(env GH_AWAIT_REVIEWS_TIMEOUT=3 GH_AWAIT_REVIEWS_QUIET=1 GH_AWAIT_REVIEWS_GRACE=1 \
-  GH_AWAIT_REVIEWS_POLL=1 GH_AWAIT_REVIEWS_EXPECTED_FLOOR=1 \
-  GH_STUB_DIR="$fx" GH_STUB_COUNT="$fx/.count" PATH="$awaitstub:$PATH" \
-  "$bindir/gh-await-reviews" 42 2>/dev/null); rc=$?
-if [ "$rc" -eq 0 ] \
-  && printf '%s' "$out" | grep -q '"settled":true' \
-  && printf '%s' "$out" | grep -q '"timed_out":false' \
-  && printf '%s' "$out" | grep -q '"expected_unknown":true'; then
-  echo "ok: gh-await-reviews settles once a short floor has elapsed"
-else echo "FAIL: gh-await-reviews short-floor rc=$rc out=$out"; fail=1; fi
-
-# Case H: an ACT timestamp that fails to parse (`date -u -d` rejects it) must
-# not crash the script before it emits JSON -- regression test for the inline
-# `$(( now - $(date ...) ))` trap described above expected_settled(). CRT is
-# old so only the quiet-window `date` call (not the floor) is exercised.
-fx="$awaitstub/h"; mkdir -p "$fx"
-printf 'CRT\t%s\nACT\tcoderabbitai\tgarbage\n' "$old" >"$fx/1"
-out=$(awaitenv "$fx" 42 2>/dev/null); rc=$?
-if [ "$rc" -eq 0 ] \
-  && printf '%s' "$out" | grep -q '"pr":42' \
-  && printf '%s' "$out" | grep -q '"login":"coderabbitai"'; then
-  echo "ok: gh-await-reviews emits JSON instead of crashing on an unparseable ACT timestamp"
-else echo "FAIL: gh-await-reviews unparseable timestamp rc=$rc out=$out"; fail=1; fi
-
-# The cases below feed raw `gh pr view --json` documents so the wrapper's --jq
-# filter (HEAD-targeted activity) is exercised, not bypassed. Commit `aaa` was
-# reviewed; `bbb` is the fix pushed on top of it and is the current HEAD.
-# pr_json <reviews-json> <comments-json> [head-committedDate]
-pr_json() {
-  jq -n --argjson reviews "$1" --argjson comments "$2" --arg hd "${3:-2020-01-02T00:00:00Z}" '
-    {author: {login: "me"}, createdAt: "2020-01-01T00:00:00Z", headRefOid: "bbb",
-     commits: [{oid: "aaa", committedDate: "2020-01-01T00:00:00Z"},
-               {oid: "bbb", committedDate: $hd}],
-     reviewRequests: [], reviews: $reviews, comments: $comments}'
+T0=1700000000
+iso() { date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; }
+HEAD_OID='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+OLD_OID='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+aw_new() {  # aw_new <name> -> a fresh fixture dir in $aw
+  aw="$awaitstub/$1"; rm -rf "$aw"; mkdir -p "$aw"
+  printf '{"owner":{"login":"example-org"},"name":"example-repo"}' >"$aw/repo.json"
 }
-cop_old='{"author":{"login":"copilot-pull-request-reviewer"},"submittedAt":"2020-01-01T00:10:00Z","commit":{"oid":"aaa"}}'
-cop_new='{"author":{"login":"copilot-pull-request-reviewer"},"submittedAt":"2020-01-02T00:10:00Z","commit":{"oid":"bbb"}}'
+# aw_poll <n> <created> <runs-json> <statuses-json> <reviews-json> <comments-json>
+# Times in the JSON are already ISO strings. The head commit's committedDate is
+# $T0 - 1000, so the base time comes from createdAt or --since.
+aw_poll() {
+  local d="$aw/$1"; mkdir -p "$d"
+  jq -n --arg c "$2" --arg h "$HEAD_OID" --arg hd "$(iso $((T0 - 1000)))" \
+    '{author: {login: "example-author"}, createdAt: $c, headRefOid: $h,
+      commits: [{oid: $h, committedDate: $hd}]}' >"$d/pr.json"
+  printf '{"workflow_runs":%s}' "$3" >"$d/runs.json"
+  printf '{"statuses":[]}' >"$d/status.json"
+  printf '%s' "$4" >"$d/statuses.json"
+  jq -n --argjson n "$5" '{data: {repository: {pullRequest: {reviews: {pageInfo: {hasNextPage: false, endCursor: null}, nodes: $n}}}}}' >"$d/reviews.json"
+  jq -n --argjson n "$6" '{data: {repository: {pullRequest: {comments: {pageInfo: {hasNextPage: false, endCursor: null}, nodes: $n}}}}}' >"$d/comments.json"
+}
+run_done='[{"id":11,"name":"CI","status":"completed","conclusion":"success","run_number":1,"workflow_id":5}]'
+run_pending='[{"id":11,"name":"CI","status":"in_progress","conclusion":null,"run_number":1,"workflow_id":5}]'
+run_failed='[{"id":11,"name":"CI","status":"completed","conclusion":"failure","run_number":1,"workflow_id":5}]'
+comment() {  # comment <login> <type> <created epoch> [<updated epoch>]
+  jq -nc --arg l "$1" --arg t "$2" --arg c "$(iso "$3")" --arg u "$(iso "${4:-$3}")" \
+    '{id: "IC_\($l)", author: {login: $l, __typename: $t}, body: "x", createdAt: $c, updatedAt: $u}'
+}
+review() {  # review <login> <type> <commit> <epoch>
+  jq -nc --arg l "$1" --arg t "$2" --arg o "$3" --arg s "$(iso "$4")" \
+    '{id: "PRR_\($l)", author: {login: $l, __typename: $t}, state: "COMMENTED", body: "x", commit: {oid: $o}, submittedAt: $s, updatedAt: $s}'
+}
+status() {  # status <creator> <state> <updated epoch> [<id>]
+  jq -nc --arg c "$1" --arg s "$2" --arg u "$(iso "$3")" --argjson id "${4:-1}" \
+    '{id: $id, context: "review", state: $s, creator: {login: $c}, updated_at: $u}'
+}
+# aw_run <bindir> [args...]: runs on the simulated clock with the defaults
+# (N=90, Q=30, cap 600) unless the caller exported overrides; the poll is 10s.
+aw_run() {
+  printf '%s\n' "$T0" >"$aw/.clock"; rm -f "$aw/.count"
+  env AW_DIR="$aw" GH_AWAIT_REVIEWS_CLOCK_FILE="$aw/.clock" GH_AWAIT_REVIEWS_POLL="${AW_POLL:-10}" \
+    GH_AWAIT_REVIEWS_SEARCH="${AW_SEARCH:-90}" GH_AWAIT_REVIEWS_CI_ABSENT="${AW_CI_ABSENT:-90}" \
+    PATH="$awaitstub:$PATH" "$1/gh-await-reviews" "${@:2}" 2>/dev/null
+}
+aw_polls() { cat "$aw/.count"; }
+now0="$(iso "$T0")"
 
-# Case I: right after a push. The only review targets the previous commit and
-# is far past the quiet window; a Copilot comment also predates HEAD. Neither
-# is activity on HEAD, and Copilot is known to review this PR, so this must
-# wait for a HEAD-targeted review and time out rather than settle at once.
-fx="$awaitstub/i"; mkdir -p "$fx"
-pr_json "[$cop_old]" '[{"author":{"login":"copilot-pull-request-reviewer"},"createdAt":"2020-01-01T00:11:00Z"}]' >"$fx/1"
-out=$(awaitenv "$fx" 42 2>/dev/null); rc=$?
-if [ "$rc" -eq 0 ] \
-  && printf '%s' "$out" | grep -q '"timed_out":true' \
-  && printf '%s' "$out" | grep -q '"settled":false' \
-  && printf '%s' "$out" | grep -q '"head_sha":"bbb"' \
-  && printf '%s' "$out" | grep -q '"missing":\["copilot"\]' \
-  && printf '%s' "$out" | grep -q '"observed":\[\]' \
-  && printf '%s' "$out" | grep -q '"last_activity_at":null'; then
-  echo "ok: gh-await-reviews does not settle on the previous commit's review right after a push"
-else echo "FAIL: gh-await-reviews post-push stale review rc=$rc out=$out"; fail=1; fi
+# Each case below is a function of the bin dir, so the mutants further down can
+# rerun exactly the case that should catch them. Each returns 0 on pass and
+# leaves its output in $out for the FAIL message.
 
-# Case J: same PR once the HEAD-targeted Copilot review is past the quiet
-# window -> settled, and only that review is reported.
-fx="$awaitstub/j"; mkdir -p "$fx"
-pr_json "[$cop_old,$cop_new]" '[]' >"$fx/1"
-out=$(awaitenv "$fx" 42 2>/dev/null); rc=$?
-if [ "$rc" -eq 0 ] \
-  && printf '%s' "$out" | grep -q '"settled":true' \
-  && printf '%s' "$out" | grep -q '"head_sha":"bbb"' \
-  && printf '%s' "$out" | grep -q '"arrived":true' \
-  && printf '%s' "$out" | grep -q '"last_activity_at":"2020-01-02T00:10:00Z"'; then
-  echo "ok: gh-await-reviews settles once the HEAD-targeted review is quiet"
-else echo "FAIL: gh-await-reviews HEAD review settles rc=$rc out=$out"; fail=1; fi
+# await_waits_for_runs_to_appear: no run on poll 1, pending on 2, completed on
+# 3. With no search floor (N=0) it still must not return before poll 3: zero
+# runs right after a push is "not registered yet", not "done".
+case_runs_appear() {
+  aw_new runs_appear
+  aw_poll 1 "$now0" '[]' '[]' '[]' '[]'
+  aw_poll 2 "$now0" "$run_pending" '[]' '[]' '[]'
+  aw_poll 3 "$now0" "$run_done" '[]' '[]' '[]'
+  out="$(AW_SEARCH=0 aw_run "$1" 42)" || return 1
+  [ "$(aw_polls)" = 3 ] && printf '%s' "$out" | jq -e '.ci == "completed" and .timed_out == false and .head == "'"$HEAD_OID"'"' >/dev/null
+}
+if case_runs_appear "$bindir"; then echo "ok: gh-await-reviews waits for runs to appear and finish"
+else echo "FAIL: gh-await-reviews runs appear polls=$(aw_polls) out=$out"; fail=1; fi
 
-# Case K: standalone comments carry no commit, so only those newer than the
-# HEAD commit count: the pre-push comment is dropped, the post-push one kept.
-fx="$awaitstub/k"; mkdir -p "$fx"
-pr_json '[]' '[{"author":{"login":"coderabbitai"},"createdAt":"2020-01-01T00:12:00Z"},{"author":{"login":"alice"},"createdAt":"2020-01-02T00:20:00Z"}]' >"$fx/1"
-out=$(awaitenv "$fx" 42 2>/dev/null); rc=$?
-if [ "$rc" -eq 0 ] \
-  && printf '%s' "$out" | grep -q '"settled":true' \
-  && printf '%s' "$out" | grep -q '"login":"alice"' \
-  && ! printf '%s' "$out" | grep -q 'coderabbitai' \
-  && printf '%s' "$out" | grep -q '"last_activity_at":"2020-01-02T00:20:00Z"'; then
-  echo "ok: gh-await-reviews counts only comments newer than the HEAD commit"
-else echo "FAIL: gh-await-reviews comment HEAD filter rc=$rc out=$out"; fail=1; fi
+# await_no_ci_uses_n90: no run ever appears -> ci none once 90s have passed
+# since the base time, and not before.
+case_no_ci() {
+  aw_new no_ci
+  aw_poll 1 "$now0" '[]' '[]' '[]' '[]'
+  out="$(aw_run "$1" 42)" || return 1
+  printf '%s' "$out" | jq -e '.ci == "none" and .timed_out == false and .waited_seconds == 90 and .participants == []' >/dev/null
+}
+if case_no_ci "$bindir"; then echo "ok: gh-await-reviews treats no run within 90s as no CI, and returns no earlier"
+else echo "FAIL: gh-await-reviews no CI out=$out"; fail=1; fi
 
-# Case L: no review bot at all (no reviews, no comments, ever) on an old PR ->
-# settles through grace/floor instead of waiting for the timeout.
-fx="$awaitstub/l"; mkdir -p "$fx"
-pr_json '[]' '[]' >"$fx/1"
-out=$(awaitenv "$fx" 42 2>/dev/null); rc=$?
-if [ "$rc" -eq 0 ] \
-  && printf '%s' "$out" | grep -q '"settled":true' \
-  && printf '%s' "$out" | grep -q '"timed_out":false' \
-  && printf '%s' "$out" | grep -q '"expected_unknown":true' \
-  && printf '%s' "$out" | grep -q '"head_sha":"bbb"'; then
-  echo "ok: gh-await-reviews without any review bot settles via grace, not timeout"
-else echo "FAIL: gh-await-reviews no-bot grace rc=$rc out=$out"; fail=1; fi
+# The search floor: CI is done on the first look, but a participant that first
+# speaks at +50s is still waited for (N=90 keeps the search open), and its 30s
+# of quiet is then waited out.
+case_search_floor() {
+  aw_new search_floor
+  aw_poll 1 "$now0" "$run_done" '[]' '[]' '[]'
+  aw_poll 6 "$now0" "$run_done" '[]' '[]' "[$(comment example-reviewer Bot $((T0 + 50)))]"
+  out="$(AW_CI_ABSENT=0 aw_run "$1" 42)" || return 1
+  printf '%s' "$out" | jq -e '.ci == "completed" and .waited_seconds == 90
+    and .participants == [{login: "example-reviewer", signal: "activity", done: true, last_activity_at: "'"$(iso $((T0 + 50)))"'"}]' >/dev/null
+}
+if case_search_floor "$bindir"; then echo "ok: gh-await-reviews keeps searching for participants for N even when CI is done at once"
+else echo "FAIL: gh-await-reviews search floor out=$out"; fail=1; fi
 
-# Case M: an old PR whose HEAD commit was just made, no bot. The floor runs
-# from the HEAD commit time too, so with a floor longer than TIMEOUT an empty
-# `expected` is not believed and this times out; measured from PR creation
-# alone it would settle after grace.
-fx="$awaitstub/m"; mkdir -p "$fx"
-pr_json '[]' '[]' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$fx/1"
-out=$(env GH_AWAIT_REVIEWS_TIMEOUT=3 GH_AWAIT_REVIEWS_QUIET=1 GH_AWAIT_REVIEWS_GRACE=1 \
-  GH_AWAIT_REVIEWS_POLL=1 GH_AWAIT_REVIEWS_EXPECTED_FLOOR=90 \
-  GH_STUB_DIR="$fx" GH_STUB_COUNT="$fx/.count" PATH="$awaitstub:$PATH" \
-  "$bindir/gh-await-reviews" 42 2>/dev/null); rc=$?
-if [ "$rc" -eq 0 ] \
-  && printf '%s' "$out" | grep -q '"timed_out":true' \
-  && printf '%s' "$out" | grep -q '"expected_unknown":true'; then
-  echo "ok: gh-await-reviews floor also runs from the HEAD commit time"
-else echo "FAIL: gh-await-reviews floor from HEAD commit rc=$rc out=$out"; fail=1; fi
+# await_status_participant: example-bot[bot]'s commit status is pending until
+# +100s and success from then on; its GraphQL comment author is example-bot.
+# It is one participant, by its status: it does not finish at the comment's 30s
+# of quiet (+45s) but at the status's completion plus the status quiet (+110s).
+case_status() {
+  aw_new status
+  local c; c="$(comment example-bot Bot $((T0 + 15)))"
+  aw_poll 1 "$now0" "$run_done" "[$(status 'example-bot[bot]' pending "$T0" 1)]" '[]' '[]'
+  aw_poll 3 "$now0" "$run_done" "[$(status 'example-bot[bot]' pending "$T0" 1)]" '[]' "[$c]"
+  aw_poll 11 "$now0" "$run_done" "[$(status 'example-bot[bot]' success $((T0 + 100)) 2),$(status 'example-bot[bot]' pending "$T0" 1)]" '[]' "[$c]"
+  out="$(AW_SEARCH=0 AW_CI_ABSENT=0 aw_run "$1" 42)" || return 1
+  printf '%s' "$out" | jq -e '.waited_seconds == 110 and .timed_out == false
+    and (.participants | length) == 1
+    and .participants[0].signal == "status" and .participants[0].done
+    and .participants[0].login == "example-bot"' >/dev/null
+}
+if case_status "$bindir"; then echo "ok: gh-await-reviews waits for a participant's commit status, matching its REST and GraphQL logins"
+else echo "FAIL: gh-await-reviews status participant out=$out"; fail=1; fi
 
-# gh-await-reviews: missing / non-numeric / extra-flag arg fail (no flag passthrough).
-PATH="$awaitstub:$PATH" "$bindir/gh-await-reviews" >/dev/null 2>&1; [ $? -ne 0 ] \
-  && echo "ok: gh-await-reviews missing arg fails" || { echo "FAIL: gh-await-reviews missing arg"; fail=1; }
-PATH="$awaitstub:$PATH" "$bindir/gh-await-reviews" 9z >/dev/null 2>&1; [ $? -ne 0 ] \
-  && echo "ok: gh-await-reviews non-numeric fails" || { echo "FAIL: gh-await-reviews non-numeric"; fail=1; }
-PATH="$awaitstub:$PATH" "$bindir/gh-await-reviews" 42 --watch >/dev/null 2>&1; [ $? -ne 0 ] \
-  && echo "ok: gh-await-reviews rejects extra flag arg" || { echo "FAIL: gh-await-reviews extra flag"; fail=1; }
+# await_activity_participant_q30: a participant without a status is done 30s
+# after its last activity (+5s -> +35s, the first poll at or past it is +40s).
+case_activity() {
+  aw_new activity
+  aw_poll 1 "$now0" "$run_done" '[]' '[]' "[$(comment example-person User $((T0 + 5)))]"
+  out="$(AW_SEARCH=0 aw_run "$1" 42)" || return 1
+  printf '%s' "$out" | jq -e '.waited_seconds == 40 and .participants[0].signal == "activity"
+    and .last_activity_at == "'"$(iso $((T0 + 5)))"'"' >/dev/null
+}
+if case_activity "$bindir"; then echo "ok: gh-await-reviews waits out Q=30 after a participant's last activity"
+else echo "FAIL: gh-await-reviews activity participant out=$out"; fail=1; fi
+
+# await_ignores_activity_before_base_time: with --since $T0, a comment made and
+# last edited before it is not a participant, while one made before it but
+# edited after it is. The PR author's own comment never counts.
+case_base_time() {
+  aw_new base_time
+  aw_poll 1 "$(iso $((T0 - 5000)))" "$run_done" '[]' '[]' \
+    "[$(comment example-old Bot $((T0 - 100))),$(comment example-edited Bot $((T0 - 100)) $((T0 - 40))),$(comment example-author User $((T0 - 1)))]"
+  out="$(AW_SEARCH=0 aw_run "$1" 42 --since "$(iso $((T0 - 60)))")" || return 1
+  printf '%s' "$out" | jq -e '[.participants[].login] == ["example-edited"]
+    and .base_time == "'"$(iso $((T0 - 60)))"'"' >/dev/null
+}
+if case_base_time "$bindir"; then echo "ok: gh-await-reviews ignores activity before the base time (edits after it count)"
+else echo "FAIL: gh-await-reviews base time out=$out"; fail=1; fi
+
+# await_ignores_review_for_old_head: a review on the previous HEAD, however
+# recent, is not activity on this HEAD.
+case_old_head() {
+  aw_new old_head
+  aw_poll 1 "$now0" "$run_done" '[]' "[$(review example-bot Bot "$OLD_OID" $((T0 + 1)))]" '[]'
+  out="$(AW_SEARCH=0 aw_run "$1" 42)" || return 1
+  printf '%s' "$out" | jq -e '.participants == [] and .last_activity_at == null and .waited_seconds == 0' >/dev/null
+}
+if case_old_head "$bindir"; then echo "ok: gh-await-reviews ignores a review on the previous HEAD"
+else echo "FAIL: gh-await-reviews old head review out=$out"; fail=1; fi
+
+# await_ci_failure_keeps_waiting: a failed CI does not end the wait; the
+# participant's quiet is still waited out, and the failure is reported.
+case_ci_failure() {
+  aw_new ci_failure
+  aw_poll 1 "$now0" "$run_failed" '[]' "[$(review example-bot Bot "$HEAD_OID" $((T0 + 5)))]" '[]'
+  out="$(AW_SEARCH=0 aw_run "$1" 42)" || return 1
+  printf '%s' "$out" | jq -e '.ci == "completed" and .has_failure == true and .waited_seconds == 40
+    and .participants[0].done' >/dev/null
+}
+if case_ci_failure "$bindir"; then echo "ok: gh-await-reviews keeps waiting for participants when CI fails"
+else echo "FAIL: gh-await-reviews ci failure out=$out"; fail=1; fi
+
+# await_global_cap_600: a status that stays pending forever ends at the 600s
+# cap with timed_out, and still exits 0.
+case_cap() {
+  aw_new cap
+  aw_poll 1 "$now0" "$run_done" "[$(status 'example-bot[bot]' pending "$T0")]" '[]' '[]'
+  out="$(AW_POLL=60 aw_run "$1" 42)" || return 1
+  printf '%s' "$out" | jq -e '.timed_out == true and .waited_seconds == 600 and .ci == "completed"
+    and .participants[0].done == false' >/dev/null
+}
+if case_cap "$bindir"; then echo "ok: gh-await-reviews gives up at 600s with timed_out and exit 0"
+else echo "FAIL: gh-await-reviews cap out=$out"; fail=1; fi
+
+# A push while waiting: HEAD moves to a commit made long ago, with no runs yet.
+# The moment the new HEAD was seen bounds the base time, so it is not declared
+# "no CI" at once.
+case_head_moves() {
+  aw_new head_moves
+  aw_poll 1 "$now0" "$run_pending" '[]' '[]' '[]'
+  aw_poll 2 "$now0" '[]' '[]' '[]' '[]'
+  jq --arg h "$OLD_OID" '.headRefOid = $h | .commits[0].oid = $h' "$aw/2/pr.json" >"$aw/2/pr.tmp" && mv "$aw/2/pr.tmp" "$aw/2/pr.json"
+  out="$(AW_SEARCH=0 aw_run "$1" 42)" || return 1
+  printf '%s' "$out" | jq -e '.head == "'"$OLD_OID"'" and .ci == "none" and .waited_seconds == 100' >/dev/null
+}
+if case_head_moves "$bindir"; then echo "ok: gh-await-reviews restarts the CI wait from when it sees HEAD move"
+else echo "FAIL: gh-await-reviews head moves out=$out"; fail=1; fi
+
+# await_no_bot_name_literals: the rule names no bot.
+if ! rg -qi 'copilot|coderabbit' "$bindir/gh-await-reviews"; then
+  echo "ok: gh-await-reviews names no review bot"
+else echo "FAIL: gh-await-reviews contains a bot name: $(rg -ni 'copilot|coderabbit' "$bindir/gh-await-reviews")"; fail=1; fi
+
+# Discrimination: each mutant removes one guard and must break the case that
+# covers it.
+awmut="$awaitstub/mutant"
+aw_mutant() {  # aw_mutant <name> <sed expression> <case fn>
+  rm -rf "${awmut:?}/$1"; mkdir -p "$awmut/$1"; cp -a "$bindir/." "$awmut/$1/"
+  if ! mutate_file "$bindir/gh-await-reviews" "$awmut/$1/gh-await-reviews" "$2"; then
+    echo "FAIL: gh-await-reviews mutant '$1': $mutate_err"; fail=1; return
+  fi
+  if "$3" "$awmut/$1"; then echo "FAIL: gh-await-reviews mutant '$1' still passes $3"; fail=1
+  else echo "ok: mutant '$1' is caught by $3"; fi
+}
+# Zero runs read as a finished CI.
+aw_mutant norunscheck 's|then (if $now - $base >= $ci_absent then "none" else "waiting" end)|then "completed"|' case_runs_appear
+# No search floor.
+aw_mutant nosearchfloor 's|and $now - $base >= $search) as $searched|) as $searched|' case_search_floor
+# No [bot] normalisation: the REST and GraphQL logins become two participants.
+aw_mutant nobotnorm 's/ | sub("[^"]*bot[^"]*"; "")//' case_status
+# The HEAD change no longer bounds the base time.
+aw_mutant noheadseen 's|head_seen="$now"; fi|:; fi|' case_head_moves
+
+# gh-await-reviews: bad arguments fail before any gh call.
+mkdir -p "$awaitstub/none"
+for args in "" "9z" "42 --watch" "42 --since" "42 --since yesterday" "42 --until 2020-01-01T00:00:00Z"; do
+  # shellcheck disable=SC2086  # the words of $args are the arguments
+  PATH="$awaitstub:$PATH" AW_DIR="$awaitstub/none" "$bindir/gh-await-reviews" $args >/dev/null 2>&1; rc=$?
+  if [ "$rc" -ne 0 ] && [ ! -e "$awaitstub/none/.count" ]; then echo "ok: gh-await-reviews rejects '$args'"
+  else echo "FAIL: gh-await-reviews accepted '$args' rc=$rc"; fail=1; fi
+done
 
 # --- mise env plumbing (bin/lib/gh-mise.sh) ---------------------------------
 # Every wrapper must reach gh through `MISE_ENV=gh mise exec -C <repo root> --
