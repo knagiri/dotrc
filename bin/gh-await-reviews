@@ -9,29 +9,33 @@ set -euo pipefail
 # The rule knows no bot by name and reads no notification text. A bot and a
 # person are told apart nowhere in here; both are "participants".
 #
-# Base time. Activity older than the base time is about an earlier push and is
-# ignored. The base time is the later of
+# Two lower bounds. Activity older than the activity floor is about an earlier
+# push and is ignored. The floor is the latest of
 #   - --since (the push time a caller recorded), or the HEAD commit's
-#     committedDate when --since is not given, and
+#     committedDate when --since is not given,
 #   - the PR's createdAt (a branch pushed before its PR existed gets its first
-#     bot reviews only once the PR is opened).
-# If HEAD moves while waiting, the moment this script first saw the new HEAD is
-# also a lower bound: the push happened no later than that, and its runs may not
-# be registered yet.
+#     bot reviews only once the PR is opened), and
+#   - if HEAD moved while waiting, the last poll that still saw the old HEAD (the
+#     push came after it). A review or comment between that poll and the poll
+#     that saw the new HEAD is therefore still counted.
+# The wait base, which the CI and search waits are measured from, is the later of
+# the activity floor and the moment this script first saw the current HEAD: the
+# push happened no later than that, and its runs may not be registered yet. The
+# wait base is what the output reports as base_time.
 #
 # On each poll, for the current HEAD:
 # 1. CI is the GitHub Actions runs on HEAD (from gh-pr-checks; commit statuses
 #    are not CI here, see 2). Zero runs is not "done": right after a push the
 #    runs are not registered yet, so "0 pending" holds on the first look. CI is
 #    `completed` once at least one run exists and none is unfinished, and `none`
-#    once no run has appeared $ci_absent_s after the base time. The search for
+#    once no run has appeared $ci_absent_s after the wait base. The search for
 #    participants lasts until CI is completed or none, and never less than
-#    $search_s after the base time, so a repo whose CI finishes at once still
+#    $search_s after the wait base, so a repo whose CI finishes at once still
 #    gets that long to show who reviews it. A failing CI does not stop the wait:
 #    the failure and the reviews are fixed together, so both are returned.
 # 2. A participant is anyone other than the PR author who, on HEAD, created a
 #    commit status, or posted / edited a review (on the HEAD commit) or a
-#    standalone comment after the base time. Commit-status creators come from
+#    standalone comment after the activity floor. Commit-status creators come from
 #    REST, where an app's login ends in `[bot]`; comment authors come from
 #    GraphQL, where it does not. Both are lowercased and stripped of `[bot]`
 #    before they are matched, so one app is one participant.
@@ -47,6 +51,7 @@ set -euo pipefail
 #   {pr, head, base_time, ci, has_failure, participants, timed_out,
 #    waited_seconds, last_activity_at}
 # - head: the HEAD oid that was waited on (null if it could never be read).
+# - base_time: the wait base as ISO-8601 UTC (null if HEAD could never be read).
 # - ci: `none` | `completed` | `timed_out` (the cap hit before CI finished, or
 #   before it could be told that there is none).
 # - has_failure: gh-pr-checks' has_failure on HEAD at the last poll (Actions runs
@@ -60,9 +65,10 @@ set -euo pipefail
 # Remembering a HEAD that was already waited on is the caller's job; every call
 # waits afresh.
 #
-# A poll whose gh calls fail, or whose CI report is for another HEAD than the PR
-# view (a push landed between the two reads), decides nothing; the next poll
-# tries again, up to the cap.
+# A poll whose gh calls fail, whose CI report is for another HEAD than the PR
+# view (a push landed between the two reads), or whose data cannot be parsed,
+# decides nothing; the next poll tries again, up to the cap. If no poll ever
+# succeeds, the report at the cap has head: null, base_time: null, ci: timed_out.
 #
 # Wrapped so the caller needs no `sleep` grant. Allowlist as
 # `Bash(gh-await-reviews *)`. Requires jq (see bin/list-install.sh). Calls
@@ -133,18 +139,28 @@ fetch() {
        headDate: (((.commits // []) | ((map(select(.oid == $h)) | last) // last) // {}).committedDate // null)}') \
     || return 1
   head=$(printf '%s' "$meta" | jq -r '.head // ""') || return 1
-  [[ "$head" =~ ^[0-9a-f]{7,40}$ ]] || return 1
+  if [[ ! "$head" =~ ^[0-9a-f]{7,40}$ ]]; then
+    echo "gh-await-reviews: PR $pr: unexpected head value: $head" >&2
+    return 1
+  fi
   checks=$("$here/gh-pr-checks" "$pr") || return 1
-  statuses=$(gh_mise api "repos/{owner}/{repo}/commits/$head/statuses?per_page=100" \
-    --jq '[.[] | {id, context, state, creator: (.creator.login // null), updated_at}]') || return 1
+  # The CI report must be for the HEAD this poll reads; a push between the two
+  # reads makes the poll decide nothing.
+  [ "$(printf '%s' "$checks" | jq -r '.sha // ""')" = "$head" ] || {
+    echo "gh-await-reviews: PR $pr: CI report is for another HEAD than $head" >&2
+    return 1
+  }
+  statuses=$(gh_mise api "repos/{owner}/{repo}/commits/$head/statuses?per_page=100" --paginate \
+    --jq '[.[] | {id, context, state, creator: (.creator.login // null), updated_at}]' \
+    | jq -cs 'add // []') || return 1
   comments=$("$here/gh-pr-comments" "$pr") || return 1
   printf '%s\n%s\n%s\n%s\n' "$meta" "$checks" "$statuses" "$comments"
 }
 
 # Judges one poll. Reads the four documents from fetch on stdin; prints the
 # report with an extra `done` key.
-judge() {  # judge <now> <head_seen_epoch|""> <started>
-  jq -n --argjson pr "$pr" --argjson now "$1" --arg head_seen "$2" --argjson started "$3" \
+judge() {  # judge <now> <head_seen_epoch|""> <started> <act_floor_epoch|"">
+  jq -n --argjson pr "$pr" --argjson now "$1" --arg head_seen "$2" --argjson started "$3" --arg act_floor "$4" \
     --arg since "$since_epoch" --argjson search "$search_s" --argjson ci_absent "$ci_absent_s" \
     --argjson quiet "$quiet_s" --argjson status_quiet "$status_quiet_s" '
     # GitHub timestamps are second-precision UTC; drop any fraction before parsing.
@@ -157,22 +173,23 @@ judge() {  # judge <now> <head_seen_epoch|""> <started>
     | ($meta.head) as $head
     | ([ (if $since != "" then ($since | tonumber) else ($meta.headDate | ep) end),
          ($meta.createdAt | ep),
-         (if $head_seen != "" then ($head_seen | tonumber) else null end) ]
-       | map(select(. != null)) | max // $now) as $base
-    # CI: Actions runs only, and only from a report on this HEAD.
-    | ($checks.sha == $head) as $consistent
+         (if $act_floor != "" then ($act_floor | tonumber) else null end) ]
+       | map(select(. != null)) | max // $now) as $act_base
+    | ([ $act_base, (if $head_seen != "" then ($head_seen | tonumber) else null end) ]
+       | map(select(. != null)) | max) as $wait_base
+    # CI: Actions runs only (fetch has checked the report is on this HEAD).
     | ([$checks.checks[]? | select(.source == "actions")]) as $runs
     | (if ($runs | length) == 0
-       then (if $now - $base >= $ci_absent then "none" else "waiting" end)
+       then (if $now - $wait_base >= $ci_absent then "none" else "waiting" end)
        elif any($runs[]; .status != "completed") then "pending"
        else "completed" end) as $ci
-    | (($ci == "none" or $ci == "completed") and $now - $base >= $search) as $searched
+    | (($ci == "none" or $ci == "completed") and $now - $wait_base >= $search) as $searched
     # Activity on HEAD by anyone but the PR author, newer than the base time.
     | ([ ($comments.reviews[]? | select(.commit == $head)
           | {login: .author.login, t: ([.submittedAt, .updatedAt] | map(ep) | max)}),
          ($comments.comments[]?
           | {login: .author.login, t: ([.createdAt, .updatedAt] | map(ep) | max)}) ]
-       | map(select(.login != null and (.login | norm) != $author and .t != null and .t >= $base))) as $acts
+       | map(select(.login != null and (.login | norm) != $author and .t != null and .t >= $act_base))) as $acts
     # Commit statuses on HEAD by anyone but the PR author; the latest per context decides.
     | ([$statuses[]? | select(.creator != null and (.creator | norm) != $author)]) as $sts
     | ([$acts[].login] + [$sts[].creator] | map(norm) | unique) as $keys
@@ -190,33 +207,37 @@ judge() {  # judge <now> <head_seen_epoch|""> <started>
     | ($now - $started) as $waited
     | {pr: $pr,
        head: (if $head == "" then null else $head end),
-       base_time: ($base | iso),
-       ci: (if ($ci == "none" or $ci == "completed") and $consistent then $ci else "timed_out" end),
+       base_time: ($wait_base | iso),
+       ci: (if $ci == "none" or $ci == "completed" then $ci else "timed_out" end),
        has_failure: ($checks.has_failure // false),
        participants: $participants,
        timed_out: false,
        waited_seconds: $waited,
        last_activity_at: ($acts | map(.t) | max | iso),
-       done: ($consistent and $searched and all($participants[]; .done))}'
+       done: ($searched and all($participants[]; .done))}'
 }
 
 started=$(now_epoch)
 head_seen=""     # when a HEAD change was first seen, as epoch
+act_floor=""     # when the previous HEAD was last seen, as epoch (the push came after)
+last_poll=""     # the last successful poll, as epoch
 prev_head=""
 report=""
 while :; do
   now=$(now_epoch)
-  if raw=$(fetch); then
-    head=$(printf '%s\n' "$raw" | jq -rn 'input.head')
-    if [ -n "$prev_head" ] && [ "$head" != "$prev_head" ]; then head_seen="$now"; fi
-    prev_head="$head"
-    report=$(printf '%s\n' "$raw" | judge "$now" "$head_seen" "$started")
-    if [ "$(printf '%s' "$report" | jq -r '.done')" = true ]; then
+  if raw=$(fetch) \
+    && head=$(printf '%s\n' "$raw" | jq -rn 'input.head') \
+    && new_seen="$head_seen" && new_floor="$act_floor" \
+    && { if [ -n "$prev_head" ] && [ "$head" != "$prev_head" ]; then new_seen="$now"; new_floor="$last_poll"; fi; } \
+    && new_report=$(printf '%s\n' "$raw" | judge "$now" "$new_seen" "$started" "$new_floor") \
+    && is_done=$(printf '%s' "$new_report" | jq -r '.done'); then
+    prev_head="$head" head_seen="$new_seen" act_floor="$new_floor" last_poll="$now" report="$new_report"
+    if [ "$is_done" = true ]; then
       printf '%s' "$report" | jq 'del(.done)'
       exit 0
     fi
   else
-    echo "gh-await-reviews: a read for PR $pr failed; retrying on the next poll" >&2
+    echo "gh-await-reviews: a read or parse for PR $pr failed; retrying on the next poll" >&2
   fi
   if [ $(( now - started )) -ge "$timeout_s" ]; then
     if [ -n "$report" ]; then

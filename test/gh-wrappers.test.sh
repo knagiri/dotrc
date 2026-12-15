@@ -1079,13 +1079,21 @@ count="$AW_DIR/.count"
 n=$(cat "$count" 2>/dev/null || echo 0)
 if [ "$1 $2" = "pr view" ]; then
   case ",$json," in *,commits,*) n=$((n + 1)); printf '%s' "$n" >"$count" ;; esac
+  # $AW_DIR/fail_polls: poll numbers (or "all") whose reads fail.
+  case ",$json," in *,commits,*)
+    if [ -f "$AW_DIR/fail_polls" ] && case " $(cat "$AW_DIR/fail_polls") " in *" all "*|*" $n "*) true ;; *) false ;; esac; then
+      echo "stub: poll $n fails" >&2; exit 1
+    fi ;;
+  esac
 fi
 d="$AW_DIR/$n"
 # The newest fixture at or before this poll.
 [ -d "$d" ] || d="$AW_DIR/$(ls "$AW_DIR" | grep -E '^[0-9]+$' | sort -n | awk -v n="$n" '$1 <= n' | tail -1)"
 case "$*" in
   "repo view"*) f="$AW_DIR/repo.json" ;;
-  "pr view"*)   f="$d/pr.json" ;;
+  "pr view"*)   f="$d/pr.json"
+    # gh-pr-checks asks only for headRefOid; pr_checks.json, when present, is its answer.
+    [ "$json" = headRefOid ] && [ -f "$d/pr_checks.json" ] && f="$d/pr_checks.json" ;;
   *actions/runs*) f="$d/runs.json" ;;
   *"/statuses"*) f="$d/statuses.json" ;;
   *"/status"*)   f="$d/status.json" ;;
@@ -1109,12 +1117,12 @@ aw_new() {  # aw_new <name> -> a fresh fixture dir in $aw
   aw="$awaitstub/$1"; rm -rf "$aw"; mkdir -p "$aw"
   printf '{"owner":{"login":"example-org"},"name":"example-repo"}' >"$aw/repo.json"
 }
-# aw_poll <n> <created> <runs-json> <statuses-json> <reviews-json> <comments-json>
+# aw_poll <n> <created> <runs-json> <statuses-json> <reviews-json> <comments-json> [<committed epoch>]
 # Times in the JSON are already ISO strings. The head commit's committedDate is
-# $T0 - 1000, so the base time comes from createdAt or --since.
+# $T0 - 1000 unless given, so the base time comes from createdAt or --since.
 aw_poll() {
   local d="$aw/$1"; mkdir -p "$d"
-  jq -n --arg c "$2" --arg h "$HEAD_OID" --arg hd "$(iso $((T0 - 1000)))" \
+  jq -n --arg c "$2" --arg h "$HEAD_OID" --arg hd "$(iso "${7:-$((T0 - 1000))}")" \
     '{author: {login: "example-author"}, createdAt: $c, headRefOid: $h,
       commits: [{oid: $h, committedDate: $hd}]}' >"$d/pr.json"
   printf '{"workflow_runs":%s}' "$3" >"$d/runs.json"
@@ -1134,9 +1142,9 @@ review() {  # review <login> <type> <commit> <epoch>
   jq -nc --arg l "$1" --arg t "$2" --arg o "$3" --arg s "$(iso "$4")" \
     '{id: "PRR_\($l)", author: {login: $l, __typename: $t}, state: "COMMENTED", body: "x", commit: {oid: $o}, submittedAt: $s, updatedAt: $s}'
 }
-status() {  # status <creator> <state> <updated epoch> [<id>]
-  jq -nc --arg c "$1" --arg s "$2" --arg u "$(iso "$3")" --argjson id "${4:-1}" \
-    '{id: $id, context: "review", state: $s, creator: {login: $c}, updated_at: $u}'
+status() {  # status <creator> <state> <updated epoch> [<id> [<context>]]
+  jq -nc --arg c "$1" --arg s "$2" --arg u "$(iso "$3")" --argjson id "${4:-1}" --arg x "${5:-review}" \
+    '{id: $id, context: $x, state: $s, creator: {login: $c}, updated_at: $u}'
 }
 # aw_run <bindir> [args...]: runs on the simulated clock with the defaults
 # (N=90, Q=30, cap 600) unless the caller exported overrides; the poll is 10s.
@@ -1179,15 +1187,15 @@ if case_no_ci "$bindir"; then echo "ok: gh-await-reviews treats no run within 90
 else echo "FAIL: gh-await-reviews no CI out=$out"; fail=1; fi
 
 # The search floor: CI is done on the first look, but a participant that first
-# speaks at +50s is still waited for (N=90 keeps the search open), and its 30s
-# of quiet is then waited out.
+# speaks at +70s is still waited for (N=90 keeps the search open), and its 30s
+# of quiet is then waited out, past N (+100s).
 case_search_floor() {
   aw_new search_floor
   aw_poll 1 "$now0" "$run_done" '[]' '[]' '[]'
-  aw_poll 6 "$now0" "$run_done" '[]' '[]' "[$(comment example-reviewer Bot $((T0 + 50)))]"
+  aw_poll 8 "$now0" "$run_done" '[]' '[]' "[$(comment example-reviewer Bot $((T0 + 70)))]"
   out="$(AW_CI_ABSENT=0 aw_run "$1" 42)" || return 1
-  printf '%s' "$out" | jq -e '.ci == "completed" and .waited_seconds == 90
-    and .participants == [{login: "example-reviewer", signal: "activity", done: true, last_activity_at: "'"$(iso $((T0 + 50)))"'"}]' >/dev/null
+  printf '%s' "$out" | jq -e '.ci == "completed" and .waited_seconds == 100
+    and .participants == [{login: "example-reviewer", signal: "activity", done: true, last_activity_at: "'"$(iso $((T0 + 70)))"'"}]' >/dev/null
 }
 if case_search_floor "$bindir"; then echo "ok: gh-await-reviews keeps searching for participants for N even when CI is done at once"
 else echo "FAIL: gh-await-reviews search floor out=$out"; fail=1; fi
@@ -1211,6 +1219,31 @@ case_status() {
 if case_status "$bindir"; then echo "ok: gh-await-reviews waits for a participant's commit status, matching its REST and GraphQL logins"
 else echo "FAIL: gh-await-reviews status participant out=$out"; fail=1; fi
 
+# Commit-status edges. (1) Two contexts of one creator: success on one does not
+# finish it while the other is pending (+50s), then the status quiet runs (+60s).
+# (2) Activity after the statuses completed (+105s, status success at +100s)
+# restarts the 10s status quiet: done at +120s's poll, not +110s. (3) The PR
+# author's own pending status is not a participant.
+case_status_more() {
+  local c1 c2
+  aw_new status_ctx
+  c1="$(status example-bot[bot] success $((T0 + 1)) 1 a)"
+  aw_poll 1 "$now0" "$run_done" "[$c1,$(status example-bot[bot] pending $((T0 + 1)) 2 b)]" '[]' '[]'
+  aw_poll 6 "$now0" "$run_done" "[$c1,$(status example-bot[bot] success $((T0 + 50)) 3 b),$(status example-bot[bot] pending $((T0 + 1)) 2 b)]" '[]' '[]'
+  out="$(AW_SEARCH=0 AW_CI_ABSENT=0 aw_run "$1" 42)" || return 1
+  printf '%s' "$out" | jq -e '.waited_seconds == 60 and (.participants | length) == 1 and .participants[0].done' >/dev/null || return 1
+  aw_new status_quiet
+  aw_poll 1 "$now0" "$run_done" "[$(status example-bot[bot] success $((T0 + 100)) 2)]" '[]' "[$(comment example-bot Bot $((T0 + 105)))]"
+  out="$(AW_SEARCH=0 AW_CI_ABSENT=0 aw_run "$1" 42)" || return 1
+  printf '%s' "$out" | jq -e '.waited_seconds == 120 and .participants[0].signal == "status"' >/dev/null || return 1
+  aw_new status_author
+  aw_poll 1 "$now0" "$run_done" "[$(status example-author pending "$T0" 1)]" '[]' '[]'
+  out="$(AW_SEARCH=0 AW_CI_ABSENT=0 aw_run "$1" 42)" || return 1
+  printf '%s' "$out" | jq -e '.participants == [] and .waited_seconds == 0' >/dev/null
+}
+if case_status_more "$bindir"; then echo "ok: gh-await-reviews handles several status contexts, activity after statuses, and the author's own status"
+else echo "FAIL: gh-await-reviews status edges out=$out"; fail=1; fi
+
 # await_activity_participant_q30: a participant without a status is done 30s
 # after its last activity (+5s -> +35s, the first poll at or past it is +40s).
 case_activity() {
@@ -1223,7 +1256,7 @@ case_activity() {
 if case_activity "$bindir"; then echo "ok: gh-await-reviews waits out Q=30 after a participant's last activity"
 else echo "FAIL: gh-await-reviews activity participant out=$out"; fail=1; fi
 
-# await_ignores_activity_before_base_time: with --since $T0, a comment made and
+# await_ignores_activity_before_base_time: with --since $T0 - 60, a comment made and
 # last edited before it is not a participant, while one made before it but
 # edited after it is. The PR author's own comment never counts.
 case_base_time() {
@@ -1236,6 +1269,19 @@ case_base_time() {
 }
 if case_base_time "$bindir"; then echo "ok: gh-await-reviews ignores activity before the base time (edits after it count)"
 else echo "FAIL: gh-await-reviews base time out=$out"; fail=1; fi
+
+# Without --since the base time is the HEAD commit's committedDate: the PR was
+# created long before (T0 - 5000), the commit is made at T0, so the wait is
+# measured from T0 (no run -> none at +90s) and a comment before T0 is ignored.
+case_head_date() {
+  aw_new head_date
+  aw_poll 1 "$(iso $((T0 - 5000)))" '[]' '[]' '[]' "[$(comment example-old Bot $((T0 - 100)))]" "$T0"
+  out="$(aw_run "$1" 42)" || return 1
+  printf '%s' "$out" | jq -e '.base_time == "'"$(iso "$T0")"'" and .ci == "none" and .waited_seconds == 90
+    and .participants == []' >/dev/null
+}
+if case_head_date "$bindir"; then echo "ok: gh-await-reviews takes the base time from the HEAD commit when --since is absent"
+else echo "FAIL: gh-await-reviews head date out=$out"; fail=1; fi
 
 # await_ignores_review_for_old_head: a review on the previous HEAD, however
 # recent, is not activity on this HEAD.
@@ -1286,6 +1332,52 @@ case_head_moves() {
 if case_head_moves "$bindir"; then echo "ok: gh-await-reviews restarts the CI wait from when it sees HEAD move"
 else echo "FAIL: gh-await-reviews head moves out=$out"; fail=1; fi
 
+# A push while waiting: HEAD moves at the poll at +20s (the last poll on the old
+# HEAD was +10s). A review for the new HEAD at +15s, after the push and before
+# this script saw the new HEAD, still counts; the wait base moves to +20s.
+case_head_moves_activity() {
+  aw_new head_moves_act
+  aw_poll 1 "$now0" "$run_pending" '[]' '[]' '[]'
+  aw_poll 3 "$now0" "$run_done" '[]' "[$(review example-bot Bot "$OLD_OID" $((T0 + 15)))]" '[]'
+  jq --arg h "$OLD_OID" '.headRefOid = $h | .commits[0].oid = $h' "$aw/3/pr.json" >"$aw/3/pr.tmp" && mv "$aw/3/pr.tmp" "$aw/3/pr.json"
+  jq -n --arg h "$OLD_OID" '{headRefOid: $h}' >"$aw/3/pr_checks.json"
+  out="$(AW_SEARCH=0 aw_run "$1" 42)" || return 1
+  printf '%s' "$out" | jq -e '.head == "'"$OLD_OID"'" and .base_time == "'"$(iso $((T0 + 20)))"'"
+    and [.participants[].login] == ["example-bot"] and .last_activity_at == "'"$(iso $((T0 + 15)))"'"' >/dev/null
+}
+if case_head_moves_activity "$bindir"; then echo "ok: gh-await-reviews counts activity between a push and the poll that saw the new HEAD"
+else echo "FAIL: gh-await-reviews head moves activity out=$out"; fail=1; fi
+
+# A poll whose CI report is for another HEAD than the PR view (a push between the
+# two reads) decides nothing: poll 1 would be done at once, so the wait must
+# carry on to poll 2.
+case_checks_mismatch() {
+  aw_new checks_mismatch
+  aw_poll 1 "$now0" "$run_done" '[]' '[]' '[]'
+  jq -n --arg h "$OLD_OID" '{headRefOid: $h}' >"$aw/1/pr_checks.json"
+  aw_poll 2 "$now0" "$run_done" '[]' '[]' '[]'
+  out="$(AW_SEARCH=0 aw_run "$1" 42)" || return 1
+  [ "$(aw_polls)" = 2 ] && printf '%s' "$out" | jq -e '.waited_seconds == 10 and .head == "'"$HEAD_OID"'" and .timed_out == false' >/dev/null
+}
+if case_checks_mismatch "$bindir"; then echo "ok: gh-await-reviews ignores a poll whose CI report is for another HEAD"
+else echo "FAIL: gh-await-reviews checks mismatch polls=$(aw_polls) out=$out"; fail=1; fi
+
+# A failed read is retried on the next poll; if every poll fails the cap yields
+# a report with head null, still exit 0.
+case_fetch_fails() {
+  aw_new fetch_fail
+  aw_poll 1 "$now0" "$run_done" '[]' '[]' '[]'
+  printf '1' >"$aw/fail_polls"
+  out="$(AW_SEARCH=0 aw_run "$1" 42)" || return 1
+  [ "$(aw_polls)" = 2 ] && printf '%s' "$out" | jq -e '.waited_seconds == 10 and .head == "'"$HEAD_OID"'" and .timed_out == false' >/dev/null || return 1
+  printf 'all' >"$aw/fail_polls"
+  out="$(AW_SEARCH=0 aw_run "$1" 42)" || return 1
+  printf '%s' "$out" | jq -e '. == {pr: 42, head: null, base_time: null, ci: "timed_out", has_failure: false,
+    participants: [], timed_out: true, waited_seconds: 600, last_activity_at: null}' >/dev/null
+}
+if case_fetch_fails "$bindir"; then echo "ok: gh-await-reviews retries a failed read and reports head null when every read fails"
+else echo "FAIL: gh-await-reviews fetch fails out=$out"; fail=1; fi
+
 # A timestamp that does not parse is ignored instead of aborting the report.
 case_bad_time() {
   aw_new bad_time
@@ -1314,13 +1406,22 @@ aw_mutant() {  # aw_mutant <name> <sed expression> <case fn>
   else echo "ok: mutant '$1' is caught by $3"; fi
 }
 # Zero runs read as a finished CI.
-aw_mutant norunscheck 's|then (if $now - $base >= $ci_absent then "none" else "waiting" end)|then "completed"|' case_runs_appear
+aw_mutant norunscheck 's|then (if $now - $wait_base >= $ci_absent then "none" else "waiting" end)|then "completed"|' case_runs_appear
 # No search floor.
-aw_mutant nosearchfloor 's|and $now - $base >= $search) as $searched|) as $searched|' case_search_floor
+aw_mutant nosearchfloor 's|and $now - $wait_base >= $search) as $searched|) as $searched|' case_search_floor
 # No [bot] normalisation: the REST and GraphQL logins become two participants.
 aw_mutant nobotnorm 's/ | sub("[^"]*bot[^"]*"; "")//' case_status
 # The HEAD change no longer bounds the base time.
-aw_mutant noheadseen 's|head_seen="$now"; fi|:; fi|' case_head_moves
+aw_mutant noheadseen 's|new_seen="$now"; new_floor|:; new_floor|' case_head_moves
+
+# Activity floor and wait base are separate: the wait base must not cut activity off.
+aw_mutant actfloor 's/\.t >= \$act_base/.t >= $wait_base/' case_head_moves_activity
+# The HEAD commit's date no longer feeds the base time.
+aw_mutant noheaddate 's/else (\$meta.headDate | ep) end/else null end/' case_head_date
+# A CI report for another HEAD is accepted.
+aw_mutant nochecksha 's/ = "\$head" \] || {/ = "$head" ] || : || {/' case_checks_mismatch
+# A failed read ends the run instead of retrying.
+aw_mutant noretry 's/    && head=\$(printf/    || exit 1; head=$(printf/' case_fetch_fails
 
 # gh-await-reviews: bad arguments fail before any gh call.
 mkdir -p "$awaitstub/none"

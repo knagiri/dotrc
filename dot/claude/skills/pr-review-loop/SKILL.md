@@ -84,10 +84,12 @@ thread の resolve は reply コメントの投稿とは別物で、`gh-commands
    あわせて `gh pr view <PR> --json baseRefName --jq .baseRefName` を `BASE` として記録する（レビュー役が読む
    diff の base。手順 2.a-0 で `LAST_SEEN` と同時に更新し、手順 3.a で照合する）。取得が失敗または空なら
    収束とせず手順 4（停止・報告）へ（空の `BASE` は 3.a の照合が空同士で一致し、`base=` 付きの収束行を出してしまう）。
-   `participants` / `last_activity_at` は **現 HEAD（`head`）宛の activity だけ**から計算される（review は
-   宛先 commit が HEAD のもの、standalone comment は push の時刻の目安より後に作成・編集されたもの）。前 commit
-   宛の review では返らないので、push 直後に呼んでも新 HEAD 宛の review を待つ。
-   `timed_out: true`（どこかの参加者が終わらないまま上限に達した）でも **収束をブロックしない**。報告に使う。
+   `participants` は HEAD に commit status を作った者と、HEAD 宛の review・push 後の comment を出した者
+   （PR の author を除く）で、`last_activity_at` は後者の最新時刻になる。前 commit 宛ての activity は
+   `participants` にも `last_activity_at` にも入らない。細部は `bin/gh-await-reviews` のヘッダを参照する。
+   `head` が `null` のとき（全 poll で PR を読めなかった）は収束とせず手順 4（停止・報告）へ進む。
+   `timed_out: true`（CI が終わらない `ci: timed_out`、参加者が終わらない、PR を読めない `head: null` のいずれかで
+   上限に達した）でも `head` が取れていれば **収束をブロックしない**。報告に使う。
    `participants` が空でも「レビュー bot 無し」とは限らない（CI の完了後に初めて投稿する reviewer は
    拾えない）。実際に届いた review はレビュー役が `gh-pr-comments` で読む（`reviewer-prompt.md` 手順 2）
    前提を維持する。
@@ -98,7 +100,7 @@ thread の resolve は reply コメントの投稿とは別物で、`gh-commands
 
    a-0. **`LAST_SEEN` の更新**: イテレーション 2 以降は、レビュー役を dispatch する**前**に
       `gh-await-reviews <PR>` を実行し、返る `last_activity_at` を `LAST_SEEN` に代入する
-      （`<DETECTION_REPORT>` も返ってきた最新の内容に差し替える。`BASE` も手順 0 と同じコマンドで読み直す。取得が失敗または空なら収束とせず手順 4（停止・報告）へ）。イテレーション 1 は手順 0 が
+      （`<DETECTION_REPORT>` も返ってきた最新の内容に差し替える。`BASE` も手順 0 と同じコマンドで読み直す。取得が失敗または空、あるいは返った `head` が `null` なら収束とせず手順 4（停止・報告）へ）。イテレーション 1 は手順 0 が
       この待機そのものなので、手順 0 で記録した値をそのまま使い、再実行はしない。
       **更新はイテレーションの開始時に打つ。終了時ではない。** 終了時に打つと、レビュー役が読み終えた
       後に届いたレビューまで「見た」ことにして飲み込み、手順 3.a が取りこぼす。開始時に打てば
@@ -301,7 +303,7 @@ thread の resolve は reply コメントの投稿とは別物で、`gh-commands
       更新される）。返った `head` が、最後のレビュー役を dispatch する前の `gh-await-reviews`（手順 0 / 2.a-0）が
       返した `head` と違うときも、レビュー役が読んでいない commit があるので同じく手順 2 に戻る（新 HEAD 宛の
       activity がまだ無いと `last_activity_at` は null のままで、時刻の比較では気づけず、未レビューの HEAD に
-      `approve_gate` 付きの収束行が付くため）。`gh pr view <PR> --json baseRefName --jq .baseRefName` の取得が失敗または空なら、収束とせず手順 4（停止・報告）へ。取得できた値が `BASE` と
+      `approve_gate` 付きの収束行が付くため）。返った `head` が `null` のとき、または `gh pr view <PR> --json baseRefName --jq .baseRefName` の取得が失敗または空なら、収束とせず手順 4（停止・報告）へ。取得できた値が `BASE` と
       違うとき（base が付け替えられた）も同じく手順 2 に戻る（head が同じでも PR の diff が変わり、レビュー役が
       読んだ diff ではなくなるため）。いずれも同じなら b へ進む。上限に達していて手順 2 に戻れないときは、収束とせず手順 4（停止・報告）へ。
    b. **収束の最終サマリ出力**: 全イテレーションの「指摘→対応」（レビュー役の仕分けと修正役の変更）、最後の検出
