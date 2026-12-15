@@ -82,3 +82,29 @@ grant を与える経路は、`agy` を linked worktree でサンドボックス
 - `test/agy-git-grants.test.sh` / `test/claude-worktree.test.sh` / `test/agent-session-handoff.test.sh` /
   `test/agent-review-once.test.sh`
 - `docs/design/multi-agent-architecture.md`（`agent-worktree` の `agy` 起動と `--settings` の段落）
+
+## 後続の観測
+
+`agy` 1.5.31 で、`~/` 配下の使い捨て repo `<repo>` の linked worktree `<wt>`（通常の repo の
+確認は `<repo>`）で次を実測した。
+
+- auto mode では、起動時の `--settings` に `"enableTerminalSandbox": false` を渡してもサンドボックスは
+  外れなかった（会話ログに `Ran in the sandbox`）。
+- `permissions.allow` に `unsandboxed(git)` を足すと、CLI ログに
+  `Invalid "unsandboxed" permission rules found; they are ignored and grant nothing` と出て
+  無視された（公式ドキュメントでは `unsandboxed` ルールは business / enterprise アカウント向け）。
+- サンドボックス内では commit 署名（ssh 形式、鍵は `~/.ssh`）が
+  `error: Couldn't load public key ...: No such file or directory?` /
+  `fatal: failed to write commit object` で失敗した。署名を切った同じ commit は通った。
+  サンドボックス内の `ls ~/.ssh/` は空だった。
+- サンドボックス内の `ssh -T git@github.com` は
+  `Bad owner or permissions on /etc/ssh/ssh_config.d/...` で exit 255 になった。
+- workspace 内の `.git`（worktree ではない通常の repo）も、grant が無ければサンドボックスから読み取り
+  専用だった（`Unable to create '<repo>/.git/index.lock': Read-only file system`）。
+- auto mode の `-p` では、agent が `BypassSandbox: true` を選ぶと、allow に無いコマンドもプロンプト無し
+  にサンドボックスの外で走った。
+- `--mode accept-edits -i` では、grant 無しで allow 済みの `git status` と `git commit`（署名付き）が
+  通り、会話ログに `Ran in the sandbox` が残らなかった。allow に無い `uname -s` は承認プロンプトで止まった。
+
+auto mode ではサンドボックスの外で走らせるかを agent が呼び出しごとに決め、script からは決められない。
+サンドボックス内で完結させる grant 方式では、commit 署名と ssh の push が解決しない。
