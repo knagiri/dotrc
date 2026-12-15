@@ -90,6 +90,7 @@ allowed-tools: Bash(agent-worktree *), Bash(agent-stop-bg *), Bash(agent-queue w
    **doc の執筆を委譲するときは、骨子を役割の説明で渡し、具体名（ファイルパス・クラス名・
    エンドポイント等）を書き込まない。** 委譲先はプロンプトにある具体名をそのまま doc 本文へ写す。
    役割と粒度は委譲元が決めて渡す（決め方は `dot/claude/rules/doc-authoring.md` 観点 0）。
+   実例: dotrc/docs/incidents/agent-design-doc-role-mixing.md
 
    **issue 起点で委譲する場合**、着手条件は `status/ready` label が付いていることだけである。
    `status/triage` の issue は HOW が未確定でありうるので委譲しない（上の「WHAT と HOW が固まって
