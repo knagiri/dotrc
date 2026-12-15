@@ -17,8 +17,9 @@
 #           live:    $HOME/.gemini/antigravity-cli/settings.json
 #           state:   ${XDG_STATE_HOME:-$HOME/.local/state}/dotrc/agy-settings/
 #
-# Protected keys (overlay scalars that may relax a security boundary; a sync
-# warns when the overlay sets one, but still applies it):
+# Protected keys (overlay scalars that may relax a security boundary; when the
+# overlay sets one, a warning is printed during sync, but the value is still
+# applied):
 #   claude  disableAllHooks, permissions.defaultMode
 #   agy     toolPermission, agentMode, enableTerminalSandbox,
 #           allowNonWorkspaceAccess
@@ -31,11 +32,11 @@
 #                        when live is corrupt, or when common entries were
 #                        missing or modified in live
 # Both last_*.json files are written only after live (and a captured overlay)
-# are in place. sync --if-migrated treats a target as migrated when
-# last_common.json exists. migrate treats it as migrated only when
+# are in place. In sync --if-migrated, a target is treated as migrated when
+# last_common.json exists. In migrate, it is treated as migrated only when
 # last_common.json exists and live is not a symlink (a live that went back to a
-# symlink is migrated again), while sync refuses a symlink live ("run migrate
-# first").
+# symlink is migrated again), while a symlink live is refused by sync ("run
+# migrate first").
 # The per-target lock file sits next to the state dir
 # (${XDG_STATE_HOME:-$HOME/.local/state}/dotrc/<state dir name>.lock), outside
 # it, so taking the lock never creates the state dir used for the migrated check.
@@ -45,20 +46,22 @@
 # is given explicitly.
 #
 # Subcommands:
-#   sync     Capture tool edits from live into overlay, then regenerate live as
-#            merge(common, overlay). Idempotent. Refuses unmigrated existing
-#            live files or symlinks unless migrated first. With --if-migrated,
-#            silently skips targets whose state is not initialized yet.
-#   migrate  One-time migration from symlink or pre-existing real live file
-#            into the overlay-managed layout (backs up the original live file
-#            first). Real live files subtract the union of all git log versions
-#            of the tracked common file plus the current common file; symlinks
-#            and --source subtract the current common file. When migrating from
-#            --source, a valid symlink, or an existing real file (where capture
-#            runs), prints the resulting overlay on stdout for review; fresh
-#            machines, broken symlinks, and already-migrated sync delegations
-#            produce no stdout. Re-running without --source on an
-#            already-migrated target delegates to sync.
+#   sync     Tool edits in live are captured into the overlay, then live is
+#            regenerated as merge(common, overlay). Running it again gives the
+#            same result. Unmigrated existing live files and symlinks are
+#            refused until they are migrated. With --if-migrated, targets whose
+#            state is not initialized yet are skipped without output.
+#   migrate  A symlink or pre-existing real live file is migrated once into
+#            the overlay-managed layout (the original live file is backed up
+#            first). For a real live file, the union of all git log versions of
+#            the tracked common file plus the current common file is
+#            subtracted; for a symlink or --source, the current common file is
+#            subtracted. When migrating from --source, a valid symlink, or an
+#            existing real file (where capture runs), the resulting overlay is
+#            printed on stdout for review; nothing is printed on stdout for
+#            fresh machines, broken symlinks, or already-migrated targets
+#            handed to sync. Re-running without --source on an
+#            already-migrated target runs sync instead.
 #
 # Exit codes:
 #   0  Success (including targets skipped by --if-migrated)
