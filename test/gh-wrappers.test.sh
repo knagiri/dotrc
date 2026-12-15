@@ -1225,7 +1225,7 @@ else echo "FAIL: gh-await-reviews status participant out=$out"; fail=1; fi
 # restarts the 10s status quiet: done at +120s's poll, not +110s. (3) The PR
 # author's own pending status is not a participant.
 case_status_more() {
-  local c1 c2
+  local c1
   aw_new status_ctx
   c1="$(status example-bot[bot] success $((T0 + 1)) 1 a)"
   aw_poll 1 "$now0" "$run_done" "[$c1,$(status example-bot[bot] pending $((T0 + 1)) 2 b)]" '[]' '[]'
