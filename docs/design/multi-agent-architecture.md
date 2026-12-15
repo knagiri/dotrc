@@ -18,7 +18,6 @@
 
 非目標:
 
-- `claude-digest`（朝の日報）のマルチエージェント対応（廃止方針のため本設計の対象外とし、別タスクで撤去する）
 - Codex へのレビュー一本化（既存の `codex-review` は現状維持のまま触れない）
 - Gemini CLI（`gemini`）への同時対応（provider 抽象により将来の追加余地は残す）
 - Claude Code 固有機能（`claude --bg` 等）の廃止
@@ -279,7 +278,7 @@ agent-session handoff [--to claude|agy] [--mark-done] [--launch] [<session-id>]
 
 ## 4. 日次自動化（`issue-crawl` / systemd units）
 
-`claude-digest` は廃止対象のため含めず、日次自動化は `issue-crawl` と `agent-queue-watch` に絞る。
+日次自動化は `issue-crawl` と `agent-queue-watch` が担う。
 
 - `issue-crawl`（[agent-issue-workflow.md](agent-issue-workflow.md)）: クラスタリングの判断を `AGENT_ROLE_CRAWL` で解決した agent に、グループ委譲を `agent-worktree --agent <AGENT_ROLE_DELEGATE の解決結果> --model heavy` に任せる。クラスタリングの agent は tool なしで判断（操作の計画）だけを返し、`issue-crawl` が計画を検証して `gh-issue-group` で書く。agent 種別ごとに許可設定の効き方が違っても、書き込み経路を agent に渡さない形で境界をスクリプト側に持たせるためである。無人起動ゲートは解決結果で切り替え、`claude` は `agent-queue daemon-running`、`agy` は既存 tmux server の生存確認とし、systemd service の環境変数を新規 daemon / server へ持ち込まない不変条件を維持する。
 - systemd user units: `dot/systemd-user/agent-queue-watch.{service,timer}` へ移行し、`issue-crawl.service` は内部呼び出しを `agent-*` へ更新する。
