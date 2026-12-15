@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# doc-template -- copy one of dotrc's doc templates (one per doc role) to a
+# given path.
+#
+# Usage:
+#   doc-template <role> <path>   copy the template for <role> to <path>
+#   doc-template --list          print the available roles, one per line
+#   doc-template -h|--help
+#
+# Source: the templates are read from docs/templates/<role>.md of the dotrc
+# checkout this script lives in (resolved through symlinks). Neither the
+# current directory nor the target repo is consulted, and no repo-local
+# template is looked up: whether a repo defines its own is for the caller to
+# judge by reading that repo.
+#
+# Roles: the basenames (without .md) of the files in docs/templates/. There is
+# no built-in list.
+#
+# Destination: <path> is required and is used as given; no default location is
+# derived from the role. Its parent directory must already exist. An existing
+# file (or a symlink, even a dangling one) at <path> is never overwritten.
+#
+# Exit codes:
+#   0  copied (or --list / --help printed)
+#   1  usage error: missing or extra arguments, unknown option, unknown role
+#   2  not copied: <path> already exists, its parent directory is missing, or
+#      the write failed
+#   3  the template directory is missing or holds no templates
+set -euo pipefail
+
+prog=doc-template
+
+usage() {
+  cat <<'EOF'
+usage: doc-template <role> <path>
+       doc-template --list
+       doc-template -h|--help
+
+Copy dotrc's template for <role> (docs/templates/<role>.md of the dotrc
+checkout) to <path>. <path> must not exist; its parent directory must.
+EOF
+}
+
+here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+tpl_dir="$(dirname "$here")/docs/templates"
+
+list_roles() {
+  local f found=0
+  if [ -d "$tpl_dir" ]; then
+    for f in "$tpl_dir"/*.md; do
+      [ -f "$f" ] || continue
+      found=1
+      basename "$f" .md
+    done
+  fi
+  if [ "$found" -eq 0 ]; then
+    echo "$prog: no templates found in $tpl_dir" >&2
+    return 3
+  fi
+}
+
+case "${1:-}" in
+  -h|--help)
+    if [ $# -gt 1 ]; then
+      echo "$prog: unexpected argument: $2" >&2; usage >&2; exit 1
+    fi
+    usage; exit 0 ;;
+  --list)
+    if [ $# -gt 1 ]; then
+      echo "$prog: unexpected argument: $2" >&2; usage >&2; exit 1
+    fi
+    rc=0; list_roles || rc=$?; exit "$rc" ;;
+  -*)
+    echo "$prog: unknown option: $1" >&2; usage >&2; exit 1 ;;
+esac
+
+if [ $# -ne 2 ]; then
+  echo "$prog: expected <role> <path>, got $# argument(s)" >&2; usage >&2; exit 1
+fi
+role="$1" dest="$2"
+
+rc=0; roles="$(list_roles)" || rc=$?
+[ "$rc" -eq 0 ] || exit "$rc"
+
+# Match the role against the list rather than building a path from it, so a
+# role like ../x cannot reach outside the template directory.
+if ! grep -qxF -- "$role" <<<"$roles"; then
+  echo "$prog: unknown role: $role (available: $(printf '%s' "$roles" | tr '\n' ' '))" >&2
+  exit 1
+fi
+src="$tpl_dir/$role.md"
+
+if [ -e "$dest" ] || [ -L "$dest" ]; then
+  echo "$prog: $dest already exists; not overwriting" >&2
+  exit 2
+fi
+parent="$(dirname -- "$dest")"
+if [ ! -d "$parent" ]; then
+  echo "$prog: parent directory does not exist: $parent" >&2
+  exit 2
+fi
+
+# noclobber makes the redirection open with O_EXCL, so a file created between
+# the check above and this write is not overwritten either.
+set -o noclobber
+if ! cat -- "$src" >"$dest"; then
+  echo "$prog: failed to write $dest" >&2
+  exit 2
+fi
