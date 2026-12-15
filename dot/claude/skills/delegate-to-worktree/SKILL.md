@@ -119,7 +119,7 @@ allowed-tools: Bash(agent-worktree *), Bash(agent-stop-bg *), Bash(agent-queue w
    着手できるよう、目的・背景・制約・関連ファイル・期待成果物に加え、**確定した設計（HOW）**を
    畳み込む。先頭に `implement-and-review` の明示起動命令を置く。
 
-   HOW に事実（対象外にする理由・外部の状態・手順の帰結・データの意味等）を書くなら、確かめた
+   HOW に事実（対象外にする理由・外部の状態・手順の結果・データの意味等）を書くなら、確かめた
    ものだけを断定で書き、確かめていないものには「未確認」と添える。委譲先が成果物に断定で書く事実は
    `dot/claude/rules/evidence-over-guesswork.md` §6 に従って確かめるが、確度が明示されていれば
    どこから確かめるかの見当が付く。

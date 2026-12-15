@@ -39,7 +39,7 @@ description: worktree に委譲されたタスクを実装→merge で完遂す�
      - 数回の tool call で終えられる仕事は自分で書く（ハイブリッド）。
      - **検証・ダブルチェック目的で dispatch しない**（手順 3 と手順 4 で足りる）。
      - 1 タスクを細切れ並列 dispatch しない（並列は独立した大きなトラックのみ）。
-     - 一度委譲したら通し、結果のやり直しや同じ調査の再導出をしない。
+     - 一度委譲したら通し、結果のやり直しや同じ調査の繰り返しをしない。
 
 3. **verification**: PR 前にテスト・ビルド・lint 通過だけを確認する（`superpowers:verification-before-completion`）。**重い self-review はしない**（独立文脈の手順 4 に委ねる）。
 
