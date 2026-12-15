@@ -22,9 +22,10 @@
 #
 # Exit codes:
 #   0  copied (or --list / --help printed)
-#   1  usage error: missing or extra arguments, unknown option, unknown role
+#   1  usage error: missing, extra or empty arguments, unknown option, unknown
+#      role
 #   2  not copied: <path> already exists, its parent directory is missing, or
-#      the write failed
+#      the write failed (nothing is left at <path> or in its parent directory)
 #   3  the template directory is missing or holds no templates
 set -euo pipefail
 
@@ -78,17 +79,25 @@ if [ $# -ne 2 ]; then
   echo "$prog: expected <role> <path>, got $# argument(s)" >&2; usage >&2; exit 1
 fi
 role="$1" dest="$2"
+if [ -z "$role" ] || [ -z "$dest" ]; then
+  echo "$prog: <role> and <path> must not be empty" >&2; usage >&2; exit 1
+fi
 
 rc=0; roles="$(list_roles)" || rc=$?
 [ "$rc" -eq 0 ] || exit "$rc"
 
-# Match the role against the list rather than building a path from it, so a
-# role like ../x cannot reach outside the template directory.
-if ! grep -qxF -- "$role" <<<"$roles"; then
+# Pick the source from the files actually listed in the template directory by
+# exact string comparison; the path is never built from the role, so a role
+# like ../x (or one containing a newline) cannot point outside that directory.
+src=""
+for f in "$tpl_dir"/*.md; do
+  [ -f "$f" ] || continue
+  if [ "$(basename "$f" .md)" = "$role" ]; then src="$f"; break; fi
+done
+if [ -z "$src" ]; then
   echo "$prog: unknown role: $role (available: $(printf '%s' "$roles" | tr '\n' ' '))" >&2
   exit 1
 fi
-src="$tpl_dir/$role.md"
 
 if [ -e "$dest" ] || [ -L "$dest" ]; then
   echo "$prog: $dest already exists; not overwriting" >&2
@@ -100,10 +109,23 @@ if [ ! -d "$parent" ]; then
   exit 2
 fi
 
-# noclobber makes the redirection open with O_EXCL, so a file created between
-# the check above and this write is not overwritten either.
-set -o noclobber
-if ! cat -- "$src" >"$dest"; then
+# Write to a temporary file in the destination's directory first, then publish
+# it with link(2), which fails if <path> exists (a file created between the
+# check above and here, or a dangling symlink) and so never overwrites. A failed
+# write therefore leaves nothing at <path>; only the temporary file is removed,
+# never <path> itself.
+tmpf=""
+trap '[ -z "$tmpf" ] || rm -f -- "$tmpf"' EXIT
+if ! tmpf="$(mktemp "$parent/.doc-template.XXXXXX" 2>/dev/null)"; then
+  tmpf=""
+  echo "$prog: failed to write $dest (cannot create a file in $parent)" >&2
+  exit 2
+fi
+if ! cat -- "$src" >"$tmpf" || ! chmod "$(printf '%03o' $((0666 & ~$(umask))))" "$tmpf"; then
   echo "$prog: failed to write $dest" >&2
+  exit 2
+fi
+if ! ln -- "$tmpf" "$dest" 2>/dev/null; then
+  echo "$prog: $dest already exists or cannot be created; not overwriting" >&2
   exit 2
 fi

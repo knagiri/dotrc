@@ -34,7 +34,7 @@ mkdir -p "$tmp/target/docs"
 all_ok=1
 for role in $expected; do
   dest="$tmp/target/docs/$role-copy.md"
-  if ! (cd "$tmp/target" && "$sut" "$role" "$dest") 2>"$err" || ! cmp -s "$tpl_dir/$role.md" "$dest"; then
+  if ! (cd "$tmp/target" && "$sut" "$role" "$dest") 2>"$err" || ! cmp -s "$tpl_dir/$role.md" "$dest" || [ -s "$err" ]; then
     all_ok=0; echo "  role=$role err=$(cat "$err")"
   fi
 done
@@ -46,7 +46,7 @@ fi
 
 # A relative destination is taken relative to cwd.
 first="$(printf '%s\n' "$expected" | head -n1)"
-if (cd "$tmp/target" && "$sut" "$first" rel.md) 2>"$err" && cmp -s "$tpl_dir/$first.md" "$tmp/target/rel.md"; then
+if (cd "$tmp/target" && "$sut" "$first" rel.md) 2>"$err" && cmp -s "$tpl_dir/$first.md" "$tmp/target/rel.md" && [ ! -s "$err" ]; then
   pass "relative path is resolved against cwd"
 else
   nope "relative path is resolved against cwd (err=$(cat "$err"))"
@@ -62,15 +62,16 @@ if (cd "$tmp/decoy" && "$sut" "$first" out.md) 2>"$err" && cmp -s "$tpl_dir/$fir
 else
   nope "templates in cwd's docs/templates/ are ignored"
 fi
-if ! (cd "$tmp/decoy" && "$sut" decoyrole out2.md) 2>/dev/null; then
-  pass "roles defined only in cwd are unknown"
+rc=0; (cd "$tmp/decoy" && "$sut" decoyrole out2.md) >/dev/null 2>/dev/null || rc=$?
+if [ "$rc" -eq 1 ] && [ ! -e "$tmp/decoy/out2.md" ]; then
+  pass "roles defined only in cwd are unknown (exit 1)"
 else
-  nope "roles defined only in cwd are unknown"
+  nope "roles defined only in cwd are unknown (exit 1) (rc=$rc)"
 fi
 
 # Invoked through a symlink (as from PATH), the source still resolves.
 ln -s "$sut" "$tmp/linked-doc-template"
-if "$tmp/linked-doc-template" "$first" "$tmp/via-link.md" 2>"$err" && cmp -s "$tpl_dir/$first.md" "$tmp/via-link.md"; then
+if "$tmp/linked-doc-template" "$first" "$tmp/via-link.md" 2>"$err" && cmp -s "$tpl_dir/$first.md" "$tmp/via-link.md" && [ ! -s "$err" ]; then
   pass "invoked via a symlink, templates resolve from the real checkout"
 else
   nope "invoked via a symlink, templates resolve from the real checkout (err=$(cat "$err"))"
@@ -100,6 +101,31 @@ else
   nope "missing parent directory is an error and is not created (exit 2) (rc=$rc)"
 fi
 
+# An existing directory as <path> is not written into.
+mkdir -p "$tmp/adir"; echo keep >"$tmp/adir/f"
+"$sut" "$first" "$tmp/adir" >/dev/null 2>"$err"; rc=$?
+if [ "$rc" -eq 2 ] && [ -s "$err" ] && [ "$(ls -A "$tmp/adir")" = "f" ]; then
+  pass "an existing directory as <path> is refused (exit 2) and unchanged"
+else
+  nope "an existing directory as <path> is refused (exit 2) and unchanged (rc=$rc)"
+fi
+
+# A failed write (unwritable parent) leaves nothing behind. Root can write
+# anywhere, so skip there.
+if [ "$(id -u)" -ne 0 ]; then
+  mkdir -p "$tmp/ro"; chmod a-w "$tmp/ro"
+  "$sut" "$first" "$tmp/ro/x.md" >/dev/null 2>"$err"; rc=$?
+  left="$(ls -A "$tmp/ro")"
+  chmod u+w "$tmp/ro"
+  if [ "$rc" -eq 2 ] && [ -s "$err" ] && [ -z "$left" ]; then
+    pass "write failure exits 2 with a diagnostic and leaves no dest or temp file"
+  else
+    nope "write failure exits 2 with a diagnostic and leaves no dest or temp file (rc=$rc left=[$left])"
+  fi
+else
+  pass "write failure test skipped (running as root)"
+fi
+
 # --- 5. argument errors --------------------------------------------------------------
 check_usage_error() {
   local desc="$1"; shift
@@ -119,7 +145,14 @@ check_usage_error "role with path traversal" "../templates/$first" "$tmp/trav.md
 check_usage_error "role with .md suffix" "$first.md" "$tmp/suffix.md"
 check_usage_error "unknown option" --bogus
 check_usage_error "--list with extra argument" --list x
-if [ ! -e "$tmp/extra.md" ] && [ ! -e "$tmp/unknown.md" ] && [ ! -e "$tmp/trav.md" ] && [ ! -e "$tmp/suffix.md" ]; then
+check_usage_error "-h with extra argument" -h extra
+check_usage_error "role containing a newline" $'design\n../x' "$tmp/nl.md"
+check_usage_error "role starting with a known role then newline" "$first"$'\n../x' "$tmp/nl2.md"
+check_usage_error "empty path" "$first" ""
+check_usage_error "empty role" "" "$tmp/emptyrole.md"
+if [ ! -e "$tmp/extra.md" ] && [ ! -e "$tmp/unknown.md" ] && [ ! -e "$tmp/trav.md" ] && [ ! -e "$tmp/suffix.md" ] \
+   && [ ! -e "$tmp/nl.md" ] && [ ! -e "$tmp/nl2.md" ] && [ ! -e "$tmp/emptyrole.md" ] \
+   && ! compgen -G "$tmp/.doc-template.*" >/dev/null; then
   pass "usage errors write nothing"
 else
   nope "usage errors write nothing"
@@ -139,11 +172,23 @@ fi
 mkdir -p "$tmp/bare/bin"
 cp "$sut" "$tmp/bare/bin/doc-template"
 "$tmp/bare/bin/doc-template" "$first" "$tmp/bare-out.md" >/dev/null 2>"$err"; rc=$?
-"$tmp/bare/bin/doc-template" --list >/dev/null 2>/dev/null; rc_list=$?
-if [ "$rc" -eq 3 ] && [ "$rc_list" -eq 3 ] && [ ! -e "$tmp/bare-out.md" ]; then
-  pass "missing docs/templates/ exits 3"
+"$tmp/bare/bin/doc-template" --list >/dev/null 2>"$tmp/bare-list.err"; rc_list=$?
+if [ "$rc" -eq 3 ] && [ "$rc_list" -eq 3 ] && [ -s "$err" ] && [ -s "$tmp/bare-list.err" ] && [ ! -e "$tmp/bare-out.md" ]; then
+  pass "missing docs/templates/ exits 3 with a diagnostic"
 else
-  nope "missing docs/templates/ exits 3 (rc=$rc list=$rc_list)"
+  nope "missing docs/templates/ exits 3 with a diagnostic (rc=$rc list=$rc_list)"
+fi
+
+# docs/templates/ exists but holds no *.md.
+mkdir -p "$tmp/empty/bin" "$tmp/empty/docs/templates"
+cp "$sut" "$tmp/empty/bin/doc-template"
+echo x >"$tmp/empty/docs/templates/README.txt"
+"$tmp/empty/bin/doc-template" "$first" "$tmp/empty-out.md" >/dev/null 2>"$err"; rc=$?
+"$tmp/empty/bin/doc-template" --list >/dev/null 2>"$tmp/empty-list.err"; rc_list=$?
+if [ "$rc" -eq 3 ] && [ "$rc_list" -eq 3 ] && [ -s "$err" ] && [ -s "$tmp/empty-list.err" ] && [ ! -e "$tmp/empty-out.md" ]; then
+  pass "docs/templates/ without *.md exits 3 with a diagnostic"
+else
+  nope "docs/templates/ without *.md exits 3 with a diagnostic (rc=$rc list=$rc_list)"
 fi
 
 exit "$fail"
