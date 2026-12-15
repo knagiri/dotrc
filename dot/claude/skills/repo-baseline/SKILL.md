@@ -157,8 +157,9 @@ git symbolic-ref -q refs/remotes/origin/HEAD || git remote set-head origin --aut
 ```
 
 1. **Git の対応を確かめる**: `git hook list pre-commit` の終了コードが 129（`unknown subcommand`）なら、
-   PATH 上の Git は設定の hook を何も言わずに無視する。この手順は適用せず、その旨を報告する
-   （0 は hook あり、1 は hook なしで、どちらも対応している）
+   PATH 上の Git は設定の hook を何も言わずに無視する。設定の hook（2 と、4 の `dotrc.prePush`・
+   `dotrc.preCommit`）は登録せず、その旨を報告する。3・5・6 は進める（symlink と `dotrc.worktreeSeed` は
+   Git の対応に依らず効く）。0 は hook あり、1 は hook なしで、どちらも対応している
 2. **設定の hook を登録する**:
    ```
    git config --local hook.dotrc-main-guard.event pre-commit
@@ -175,7 +176,9 @@ git symbolic-ref -q refs/remotes/origin/HEAD || git remote set-head origin --aut
    `hook from hookdir` が出るなら hookdir の `pre-push` を、hook manager（lefthook・pre-commit
    等）があればその設定を読み、push 前に既に回っている確認と、`dotrc.prePush` に書く候補
    （repo の task runner・Makefile・CI の lint と test から選ぶ）の差分を人に示す。既に同じ確認が
-   回っているなら書かない。書くときは `git config --local dotrc.prePush '<command>'`
+   回っているなら書かない。書くときは `git config --local dotrc.prePush '<command>'`。
+   `dotrc.preCommit`（任意。速いものだけ）も同じ要領で差分を示し、承認を得てから
+   `git config --local dotrc.preCommit '<command>'` で書く
 5. **`dotrc.worktreeSeed` を書く**: 委譲先が無いと動けない gitignore 済みのパス（token を供給する
    設定ファイル、ローカルの `.env` 等）を、repo root からの相対パスで 1 値ずつ足す
    （`git config --local --add dotrc.worktreeSeed <path>`）。旧来の `.claude/worktree-seed` /

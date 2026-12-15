@@ -330,7 +330,7 @@ checkout される）は、`<repo>` の `mise trust` では覆われず untruste
 `bin/deploy.sh` が checkout を `trusted_config_paths`（path prefix で一致する）に登録して覆う。
 
 委譲先が無いと動けない gitignore 済み設定は `git config --local dotrc.worktreeSeed`（複数値。repo root からの
-相対パス。設定は repo-baseline の手順で人が行う）で供給するのが正規経路で、それが
+相対パス。設定は人が承認した repo-baseline の手順で書く）で供給するのが正規経路で、それが
 効かないなら seed 側の不具合として直す。秘密ファイルを直接 source する回避策は使わない
 （`dot/claude/rules/session-scope.md`「委譲まわりで常に守ること」）。
 

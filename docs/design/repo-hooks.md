@@ -69,7 +69,8 @@ Git 2.43.0 は設定の hook を何も言わずに無視する（hook を登録�
   起動した場合には既に済んでいるが、スクリプトを直接呼んだ場合にも同じ場所で走るように持たせている
 - `.git/hooks/pre-commit` の main ガードの symlink は残す。古い Git からの commit でもガードが走る。
   ガードは 2 回走っても害が無い
-- `repo-baseline` は、PATH 上の Git で `git hook list` が使えない（129）なら適用せずに報告する
+- `repo-baseline` は、PATH 上の Git で `git hook list` が使えない（129）なら設定の hook は登録せずに
+  報告する（symlink と `dotrc.worktreeSeed` は Git の対応に依らず効くので入れる）
 
 既存の hookdir の hook は上書きしないので、repo の lefthook・pre-commit 等はそのまま走る。
 `repo-baseline` の「`pre-commit` が既にあれば skip」「`core.hooksPath` があれば skip」は hookdir の
@@ -81,9 +82,10 @@ repo の pre-push hook が同じ確認を既に回しているなら、`dotrc.pr
 ## push 前の確認が無い repo
 
 `git hook list pre-push` が空の repo でも、push は止めない。止めると、baseline を当てるまでその repo
-では委譲が 1 件も完了しなくなる。push 前の確認が無い分は CI と review で補い、push する側の道具が
-「push 前のチェック無し」を報告に載せて baseline の適用を促す。Git が `git hook list` に対応して
-いないときは、hookdir の pre-push の有無だけを見て「設定の hook は実行されない」を報告に載せる。
+では委譲が 1 件も完了しなくなる。push 前の確認が無い分は CI と review で補う。push する側の道具が
+この状態を報告するなら、「push 前のチェック無し」を載せて baseline の適用を促し、Git が
+`git hook list` に対応していないときは hookdir の pre-push の有無だけを見て「設定の hook は
+実行されない」を載せる、という要件を満たす。
 
 ## worktree の seed
 

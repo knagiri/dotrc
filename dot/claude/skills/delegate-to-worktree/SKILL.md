@@ -273,6 +273,6 @@ settings で allow 済み（`agent-worktree` / `agent-stop-bg`。旧名 `claude-
 - **`dotrc.worktreeSeed`**: 現 checkout の `git config --local --get-all dotrc.worktreeSeed` の各値
   （repo root からの相対パス）は、`--seed` 無しでも既定で seed される。委譲先が無いと動けない
   gitignore 済み設定（token を供給する設定ファイル、ローカルの `.env` 等）を repo 側が名指しする
-  場所で、設定は `repo-baseline` の手順で人が行う。明示 `--seed` と違い挙げたパスが無いときは
+  場所で、設定は人が承認した `repo-baseline` の手順で書く。明示 `--seed` と違い挙げたパスが無いときは
   skip する。絶対パスや checkout の外へ出る値は fail する。値が無い repo では旧来の
   `.claude/worktree-seed` / `.agent/worktree-seed`（1 行 1 パス）を警告付きで読む。
