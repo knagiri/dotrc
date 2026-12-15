@@ -1286,6 +1286,17 @@ case_head_moves() {
 if case_head_moves "$bindir"; then echo "ok: gh-await-reviews restarts the CI wait from when it sees HEAD move"
 else echo "FAIL: gh-await-reviews head moves out=$out"; fail=1; fi
 
+# A timestamp that does not parse is ignored instead of aborting the report.
+case_bad_time() {
+  aw_new bad_time
+  aw_poll 1 "$now0" "$run_done" '[]' '[]' \
+    '[{"id":"IC_x","author":{"login":"example-bot","__typename":"Bot"},"body":"x","createdAt":"garbage","updatedAt":"garbage"}]'
+  out="$(AW_SEARCH=0 aw_run "$1" 42)" || return 1
+  printf '%s' "$out" | jq -e '.pr == 42 and .participants == [] and .last_activity_at == null' >/dev/null
+}
+if case_bad_time "$bindir"; then echo "ok: gh-await-reviews ignores an unparseable timestamp instead of crashing"
+else echo "FAIL: gh-await-reviews bad timestamp out=$out"; fail=1; fi
+
 # await_no_bot_name_literals: the rule names no bot.
 if ! rg -qi 'copilot|coderabbit' "$bindir/gh-await-reviews"; then
   echo "ok: gh-await-reviews names no review bot"
