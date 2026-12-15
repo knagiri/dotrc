@@ -31,7 +31,11 @@
 #                        when live is corrupt, or when common entries were
 #                        missing or modified in live
 # Both last_*.json files are written only after live (and a captured overlay)
-# are in place. A target counts as migrated when last_common.json exists.
+# are in place. sync --if-migrated treats a target as migrated when
+# last_common.json exists. migrate treats it as migrated only when
+# last_common.json exists and live is not a symlink (a live that went back to a
+# symlink is migrated again), while sync refuses a symlink live ("run migrate
+# first").
 # The per-target lock file sits next to the state dir
 # (${XDG_STATE_HOME:-$HOME/.local/state}/dotrc/<state dir name>.lock), outside
 # it, so taking the lock never creates the state dir used for the migrated check.
