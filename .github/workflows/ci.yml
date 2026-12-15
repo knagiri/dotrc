@@ -92,8 +92,11 @@ jobs:
             bin/lib/grant-gate.sh \
             bin/lib/issue-repo.sh \
             bin/lib/wt-stash-lock.sh \
+            githooks/lib/run-configured.sh \
             githooks/post-merge \
             githooks/pre-commit \
+            githooks/pre-push \
+            githooks/run-pre-commit \
             test/agent-quota.test.sh \
             test/agent-review-once.test.sh \
             test/agent-role.test.sh \
@@ -114,6 +117,7 @@ jobs:
             test/claude-worktree.test.sh \
             test/codex-review.test.sh \
             test/codex-review-tally.test.sh \
+            test/configured-hooks.test.sh \
             test/context-size-limits.test.sh \
             test/db-query.test.sh \
             test/deploy.test.sh \
