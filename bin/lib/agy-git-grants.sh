@@ -52,11 +52,29 @@ agy_user_allow_json() {
 # the write grants described above. Prints `[]` when <dir> is not inside a
 # linked worktree (a main working tree's `.git/` is already inside the
 # workspace, and a non-repo needs nothing).
+#
+# The paths come from the worktree's `.git` file and its admin dir, which an
+# earlier sandboxed session could have rewritten. Grants are emitted only for
+# the layout `git worktree add` creates: the admin dir is
+# `<common>/worktrees/<name>` and its `gitdir` file points back at this
+# worktree's `.git`. Anything else yields `[]`.
+#
+# The admin dir is granted whole: git replaces its files through `<file>.lock`
+# + rename, so per-file grants fail with "Unable to create .../index.lock"
+# (measured). That lets the sandbox rewrite `commondir` / `config.worktree`
+# there, but it adds no new reach: the worktree's own `.git` file is inside the
+# writable workspace, so the sandbox can already point git anywhere.
 agy_git_grants_json() {
-  local dir="$1" mode="$2" common gitdir
-  common="$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" \
-    && gitdir="$(git -C "$dir" rev-parse --path-format=absolute --git-dir 2>/dev/null)" \
+  local dir="$1" mode="$2" top common gitdir back
+  top="$(env -u GIT_DIR -u GIT_COMMON_DIR -u GIT_WORK_TREE git -C "$dir" rev-parse --show-toplevel 2>/dev/null)" \
+    && common="$(env -u GIT_DIR -u GIT_COMMON_DIR -u GIT_WORK_TREE git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" \
+    && gitdir="$(env -u GIT_DIR -u GIT_COMMON_DIR -u GIT_WORK_TREE git -C "$dir" rev-parse --path-format=absolute --git-dir 2>/dev/null)" \
     && [ "$common" != "$gitdir" ] \
+    && [ "$(dirname "$gitdir")" = "$common/worktrees" ] \
+    && back="$(cat "$gitdir/gitdir" 2>/dev/null)" && [ -n "$back" ] \
+    && { [ "${back#/}" != "$back" ] || back="$gitdir/$back"; } \
+    && back="$(realpath -e "$back" 2>/dev/null)" \
+    && [ "$back" = "$(realpath -e "$top/.git" 2>/dev/null)" ] \
     || { echo '[]'; return 0; }
   jq -cn --arg c "$common" --arg g "$gitdir" --arg m "$mode" '
     ["read_file(\($c))"]

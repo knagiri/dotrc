@@ -68,6 +68,60 @@ else
   nope "main working tree grants got=$got"
 fi
 
+# A rewritten gitfile / admin dir must not steer grants elsewhere.
+other="$tmp/other"
+git init -q -b main "$other"
+git -C "$other" -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
+git -C "$other" worktree add -q -b o "$other/.worktrees/o"
+fake="$tmp/fake-wt"
+mkdir -p "$fake"
+printf 'gitdir: %s\n' "$other/.git/worktrees/o" >"$fake/.git"
+got="$(agy_git_grants_json "$fake" rw)"
+if [ "$got" = "[]" ]; then
+  pass "gitfile pointing at another worktree's admin dir (gitdir back-pointer mismatch) gets no grants"
+else
+  nope "foreign admin dir got=$got"
+fi
+
+cp -p "$gitdir/gitdir" "$tmp/gitdir.bak"
+printf '%s\n' "$tmp/elsewhere/.git" >"$gitdir/gitdir"
+got="$(agy_git_grants_json "$wt" rw)"
+cp -p "$tmp/gitdir.bak" "$gitdir/gitdir"
+if [ "$got" = "[]" ]; then
+  pass "admin dir whose gitdir file does not point back at the worktree gets no grants"
+else
+  nope "broken back-pointer got=$got"
+fi
+
+# Admin dir copied outside `<common>/worktrees/` (back-pointer still matches):
+# write grants would land on a directory git worktree never created.
+rogue="$tmp/rogue-admin"
+cp -a "$gitdir" "$rogue"
+printf '%s\n' "$common" >"$rogue/commondir"
+cp -p "$wt/.git" "$tmp/gitfile.bak"
+printf 'gitdir: %s\n' "$rogue" >"$wt/.git"
+rogue_seen="$(git -C "$wt" rev-parse --path-format=absolute --git-dir 2>/dev/null)"
+got="$(agy_git_grants_json "$wt" rw)"
+cp -p "$tmp/gitfile.bak" "$wt/.git"
+if [ "$rogue_seen" = "$rogue" ] && [ "$got" = "[]" ]; then
+  pass "admin dir outside <common>/worktrees/ gets no grants"
+else
+  nope "rogue admin dir seen=$rogue_seen got=$got"
+fi
+
+# `worktree.useRelativePaths` (git 2.48+) writes the back-pointer relative to
+# the admin dir; it must still be recognized.
+relrepo="$tmp/relrepo"
+git init -q -b main "$relrepo"
+git -C "$relrepo" -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
+git -C "$relrepo" -c worktree.useRelativePaths=true worktree add -q -b r "$relrepo/.worktrees/r"
+got="$(agy_git_grants_json "$relrepo/.worktrees/r" ro)"
+if [ "${got#\[\"read_file(}" != "$got" ]; then
+  pass "relative gitdir back-pointer (worktree.useRelativePaths) still gets grants"
+else
+  nope "relative back-pointer got=$got (gitdir file: $(cat "$relrepo/.git/worktrees/r/gitdir"))"
+fi
+
 mkdir -p "$tmp/plain"
 got="$(agy_git_grants_json "$tmp/plain" rw)"
 if [ "$got" = "[]" ]; then

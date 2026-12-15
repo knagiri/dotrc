@@ -33,6 +33,8 @@ env -u TMUX_PANE AGENT_QUEUE_IGNORE=1 agy --mode auto --print-timeout 180s --set
   "/etc/*"` と出るので、glob は使えない。
 - 書き込みの範囲を測った。`read_file(<G>)` に加えて `write_file` を `<G>/objects`・`<G>/refs`・
   `<G>/logs`・`<G>/worktrees/<name>` に与えると、commit（署名なし）・fetch・push が通った。
+  admin dir への書き込みをファイル単位（`HEAD`・`index` 等）の grant にすると、`git add` が
+  `Unable to create '<G>/worktrees/<name>/index.lock': Read-only file system` で失敗した。
   `<G>/logs` を外すと commit が `unable to append to '<G>/logs/refs/heads/<branch>': Read-only file
   system` で失敗した。`<G>/hooks/` と `<G>/config` への `touch` は `Read-only file system` で失敗した。
 - その範囲では次の 3 つが失敗する。
@@ -56,7 +58,9 @@ env -u TMUX_PANE AGENT_QUEUE_IGNORE=1 agy --mode auto --print-timeout 180s --set
 `bin/lib/agy-git-grants.sh` を新設し、起動ごとの `--settings` に `permissions.allow` として共有 git dir
 への grant を載せる。読み取りは `<G>` 全体に、書き込みは `<G>/objects`・`<G>/refs`・`<G>/logs` と
 worktree の admin dir（`git rev-parse --git-dir`）に限る。`<G>/config` と `<G>/hooks` はサンドボックスの
-外で後から解釈・実行されるため、書き込みを与えない。`push -u` の upstream を起動前に `agent-worktree`
+外で後から解釈・実行されるため、書き込みを与えない。grant の対象パスは書き換えられうる `.git` ファイルから
+引くので、admin dir が `<G>/worktrees/` 直下にあり、その `gitdir` ファイルが worktree の `.git` を指し返す
+ときだけ grant を出す。`push -u` の upstream を起動前に `agent-worktree`
 側で設定しておく案は採らなかった。未 push の branch に upstream を設定すると、remote-tracking ref が
 無いため `[gone]` と表示され、`git-reap-gone` が「remote で消された branch」として扱う対象に入るため。
 
