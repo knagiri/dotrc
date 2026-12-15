@@ -49,19 +49,21 @@ ln -s "$git_bin" "$nogo/git"
 
 # Mutants, one guard removed each.
 mut="$tmp/mutants"; mkdir -p "$mut"
-sed 's|^    git diff --quiet ORIG_HEAD HEAD -- ":/src/agent-queue" && exit 0$|    :|' \
+sed 's|^    git diff --quiet ORIG_HEAD HEAD -- ":/src/agent-queue" && exit "$sync_failed"$|    :|' \
   "$hook" >"$mut/nodiff"
 grep -v '^command -v go ' "$hook" >"$mut/nogo"
 grep -v '^unset GIT_DIR ' "$hook" >"$mut/nounset"
-grep -v '^\[ -d "\$top/src/agent-queue" \] || exit 0$' "$hook" >"$mut/nosrcdir"
+grep -v '^\[ -d "\$top/src/agent-queue" \] || exit "\$sync_failed"$' "$hook" >"$mut/nosrcdir"
 # Range mutants: only the last commit, and the wrong merge parent.
 sed 's|git diff --quiet ORIG_HEAD HEAD |git diff --quiet HEAD~1 HEAD |' "$hook" >"$mut/lastcommit"
 sed 's|git diff --quiet ORIG_HEAD HEAD |git diff --quiet HEAD^2 HEAD |' "$hook" >"$mut/wrongparent"
 # Settings-sync guards: the main-working-tree check and the default-branch check.
 grep -v '^    \[ "\$git_dir" = "\$common_dir" \] || exit 0$' "$hook" >"$mut/nowtguard"
-grep -v '^    \[ "\$branch" = "\${default#origin/}" \] || exit 0$' "$hook" >"$mut/nobranchguard"
+grep -v '^    \[ "\$branch" = "\$default_branch" \] || exit 0$' "$hook" >"$mut/nobranchguard"
+# Failure reporting: sync failures must reach the hook's exit status.
+sed 's|^) \|\| sync_failed=1$|) \|\| :|' "$hook" >"$mut/norc"
 chmod +x "$mut"/*
-for m in nodiff nogo nounset nosrcdir lastcommit wrongparent nowtguard nobranchguard; do
+for m in nodiff nogo nounset nosrcdir lastcommit wrongparent nowtguard nobranchguard norc; do
   check "mutant '$m' really differs from the hook" \
     "$(if ! cmp -s "$hook" "$mut/$m"; then echo 0; else echo 1; fi)"
 done
@@ -260,6 +262,15 @@ r="$(s_sync_linked real "$hook")"
 check "in a linked worktree on the default branch, sync is not called ($r)" \
   "$(if [ "$r" = none ]; then echo 0; else echo 1; fi)"
 
+# A tag named like the default branch makes `symbolic-ref --short HEAD` print
+# heads/main; the comparison must still see the default branch.
+read -r seed work < <(new_sync_case sync-ambig "$hook")
+git -C "$work" tag main
+push_change "$seed" docs/readme.md
+pull_in "$work" "$stubs:$PATH" SYNC_LOG="$work.sync.log"
+check "with a tag named like the default branch, sync still runs on the default branch" \
+  "$(if [ "$(sync_log "$work")" = "sync --if-migrated all" ]; then echo 0; else echo 1; fi)"
+
 # A failing sync: the merge lands, stderr says so, and the agent-queue rebuild
 # still runs.
 read -r seed work < <(new_sync_case sync-fail "$hook")
@@ -271,6 +282,37 @@ check "a failed sync leaves the merge in place, is reported on stderr, and make 
        && grep -qF 'post-merge: settings sync failed' "$work.err" \
        && [ "$(calls "$work")" = 1 ]
      then echo 0; else echo 1; fi)"
+
+# git ignores post-merge's exit status, so run the hook directly: a failed sync
+# makes it exit non-zero, and a successful one exits 0.
+s_sync_rc() {  # s_sync_rc <name> <hook> <SYNC_RC>
+  read -r seed work < <(new_sync_case "$1" "$2")
+  (cd "$work" && env SYNC_LOG="$work.sync.log" SYNC_RC="$3" PATH="$stubs:$PATH" sh "$2" >/dev/null 2>&1)
+  echo $?
+}
+r="$(s_sync_rc sync-rc-fail "$hook" 1)"
+check "a failed sync makes the hook exit non-zero when run directly (rc=$r)" \
+  "$(if [ "$r" != 0 ]; then echo 0; else echo 1; fi)"
+r="$(s_sync_rc sync-rc-ok "$hook" 0)"
+check "a successful sync leaves the hook exiting 0 (rc=$r)" \
+  "$(if [ "$r" = 0 ]; then echo 0; else echo 1; fi)"
+
+# bin/dotrc-settings-sync exists but is not executable: reported, not silent.
+read -r seed work < <(new_sync_case sync-noexec "$hook")
+chmod -x "$work/bin/dotrc-settings-sync"
+(cd "$work" && env SYNC_LOG="$work.sync.log" PATH="$stubs:$PATH" sh "$hook" >/dev/null 2>"$work.noexec.err")
+rc=$?
+check "a non-executable bin/dotrc-settings-sync is reported on stderr, exits non-zero, and is not run (rc=$rc)" \
+  "$(if [ "$rc" != 0 ] && grep -qF 'is not executable; settings sync skipped' "$work.noexec.err" \
+       && [ "$(sync_log "$work")" = none ]
+     then echo 0; else echo 1; fi)"
+
+# bin/dotrc-settings-sync absent (another repo sharing core.hooksPath): silent.
+read -r seed work < <(new_case sync-absent "$hook")
+(cd "$work" && env PATH="$stubs:$PATH" sh "$hook" >"$work.absent.out" 2>"$work.absent.err")
+rc=$?
+check "without bin/dotrc-settings-sync the settings part says nothing and exits 0 (rc=$rc)" \
+  "$(if [ "$rc" = 0 ] && ! grep -qi 'settings' "$work.absent.err"; then echo 0; else echo 1; fi)"
 
 # origin/HEAD unset: the default branch is unknown, so no sync, with a note.
 read -r seed work < <(new_sync_case sync-nohead "$hook")
@@ -348,6 +390,9 @@ check "control: without unsetting GIT_DIR, the worktree build sees the wrong top
 r="$(s_sync_linked nowtguard "$mut/nowtguard")"
 check "control: without the main-working-tree guard, a linked worktree merge calls sync ($r)" \
   "$(if [ "$r" = "sync --if-migrated all" ]; then echo 0; else echo 1; fi)"
+r="$(s_sync_rc norc "$mut/norc" 1)"
+check "control: without reporting sync failure in the exit status, a failed sync still exits 0 (rc=$r)" \
+  "$(if [ "$r" = 0 ]; then echo 0; else echo 1; fi)"
 r="$(s_sync_side_branch nobranchguard "$mut/nobranchguard")"
 check "control: without the default-branch guard, a merge on another branch calls sync ($r)" \
   "$(if [ "$r" = "sync --if-migrated all" ]; then echo 0; else echo 1; fi)"

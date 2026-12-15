@@ -136,13 +136,16 @@ fi
 # of linked. `migrate` moves a pre-existing live file (or an old symlink) into
 # the overlay once and prints the resulting overlay on stdout for review; on an
 # already-migrated machine it runs sync instead (contract: the header of
-# bin/dotrc-settings-sync). It replaces live by an atomic rename, so a failure
-# leaves the previous live file as it was. Like the other blocks here, a
-# failure is reported on stderr and the rest of deploy.sh still runs.
+# bin/dotrc-settings-sync). It replaces live by an atomic rename, so live is
+# never missing or a symlink afterwards. A failure before the rename leaves the
+# previous live file as it was; a failure after it (writing the overlay or the
+# state) leaves live updated but the overlay or state possibly incomplete, so
+# rerun the command. Like the other blocks here, a failure is reported on
+# stderr and the rest of deploy.sh still runs.
 if [ ! -x "${REPO_DIR}/bin/dotrc-settings-sync" ]; then
     echo "deploy.sh: ${REPO_DIR}/bin/dotrc-settings-sync missing or not executable; agy settings.json not deployed" >&2
 elif ! "${REPO_DIR}/bin/dotrc-settings-sync" migrate agy; then
-    echo "deploy.sh: dotrc-settings-sync migrate agy failed (see above); agy settings.json left as it was. Fix and rerun: ${REPO_DIR}/bin/dotrc-settings-sync migrate agy" >&2
+    echo "deploy.sh: dotrc-settings-sync migrate agy failed (see above); rerun after fixing the cause: ${REPO_DIR}/bin/dotrc-settings-sync migrate agy" >&2
 fi
 
 # mise: trust this checkout's configs, including those of every worktree under
@@ -250,7 +253,10 @@ fi
 # even from a linked worktree (hooks are shared across worktrees), and to
 # core.hooksPath when that is set, i.e. wherever git actually reads hooks from.
 # If core.hooksPath is a dir shared by several repos, the hook runs in all of
-# them; it exits at once where src/agent-queue did not change.
+# them; it exits at once where src/agent-queue did not change. The hook also
+# runs `bin/dotrc-settings-sync sync --if-migrated all` in the main working
+# tree on the default branch, and skips that step silently in a repo that has
+# no bin/dotrc-settings-sync.
 # Existing hooks are left alone unless they are our own link: a regular file
 # and a symlink that does not end in githooks/post-merge (a hook manager's,
 # say) are reported on stderr and skipped. A link to another checkout's

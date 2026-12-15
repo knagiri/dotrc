@@ -6,51 +6,75 @@
 # change to the tracked common settings reaches the live files. It runs only in
 # the main working tree (--git-dir equals --git-common-dir) while the current
 # branch is the default branch (origin/HEAD); a merge in a linked worktree or on
-# another branch runs nothing. Targets that are not migrated yet are skipped by
-# --if-migrated (migration is deploy.sh's job). Skipped silently where
-# bin/dotrc-settings-sync does not exist; when origin/HEAD is not set it says so
-# on stderr. A failed sync is reported on stderr and the agent-queue part below
-# still runs.
+# another branch runs nothing. This part also runs for `git merge --squash`.
+# Targets that are not migrated yet are skipped by --if-migrated (migration is
+# deploy.sh's job). Skipped silently where bin/dotrc-settings-sync does not
+# exist. When origin/HEAD is not set it says so on stderr and skips. A
+# bin/dotrc-settings-sync that exists but is not executable, a failed git
+# rev-parse, and a failed sync are reported on stderr and make the hook exit
+# non-zero at the end; the agent-queue part below still runs.
 #
-# bin/agent-queue is a gitignored build of src/agent-queue (and bin/claude-queue
-# is its compat symlink created by `make build`), so a merge (and so
-# a `git pull` with pull.rebase=false, fast-forward included) that brings in new
-# source leaves the old binary in place. This hook runs `make build` in that
-# case. It assumes it sits in git's hooks dir under the name post-merge.
+# Agent-queue rebuild: bin/agent-queue is a gitignored build of src/agent-queue
+# (and bin/claude-queue is its compat symlink created by `make build`), so a
+# merge (and so a `git pull` with pull.rebase=false, fast-forward included)
+# that brings in new source leaves the old binary in place. This hook runs
+# `make build` in that case. It assumes it sits in git's hooks dir under the
+# name post-merge.
 #
 # git does not run post-merge for a rebase pull or for a merge that stopped on
 # conflicts (the later `git commit` does not fire it). It does run for `git
-# merge --squash`, but HEAD does not move, so the hook sees no diff and does
-# nothing. None of those is covered.
+# merge --squash`, but HEAD does not move, so the agent-queue part sees no diff
+# and does nothing. None of those rebuilds.
 #
-# Skips (exit 0) when nothing under src/agent-queue changed, or when
-# src/agent-queue no longer exists. When go is not on PATH it also exits 0 but
-# says so on stderr, since that leaves the binary stale. A failed build cannot
-# undo the merge, which has already completed; the hook says so on stderr and
-# exits non-zero (git ignores the status of post-merge).
+# Agent-queue rebuild skips (exit with the settings-sync status, 0 when it
+# succeeded) when nothing under src/agent-queue changed, or when src/agent-queue
+# no longer exists. When go is not on PATH it also skips but says so on stderr,
+# since that leaves the binary stale. A failed build cannot undo the merge,
+# which has already completed; the hook says so on stderr and exits non-zero
+# (git ignores the status of post-merge).
 set -u
 
 top="$(git rev-parse --show-toplevel)" || exit 0
 
 # --- settings sync -----------------------------------------------------------
 # Run in a subshell so its unset of git env vars and its early exits stay local.
+# Exit 1 inside means a failure to report at the end; exit 0 means done or skipped.
+sync_failed=0
 (
-    git_dir="$(git rev-parse --path-format=absolute --git-dir)" || exit 0
-    common_dir="$(git rev-parse --path-format=absolute --git-common-dir)" || exit 0
-    [ "$git_dir" = "$common_dir" ] || exit 0
     sync_bin="$top/bin/dotrc-settings-sync"
-    [ -x "$sync_bin" ] || exit 0
-    branch="$(git symbolic-ref --quiet --short HEAD)" || exit 0
-    if ! default="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD)"; then
+    if [ ! -e "$sync_bin" ] && [ ! -L "$sync_bin" ]; then
+        exit 0
+    fi
+    if [ ! -x "$sync_bin" ]; then
+        echo "post-merge: $sync_bin is not executable; settings sync skipped" >&2
+        exit 1
+    fi
+    git_dir="$(git rev-parse --path-format=absolute --git-dir)" &&
+        common_dir="$(git rev-parse --path-format=absolute --git-common-dir)" || {
+        echo "post-merge: git rev-parse failed; settings sync skipped. Run: $sync_bin sync --if-migrated all" >&2
+        exit 1
+    }
+    [ "$git_dir" = "$common_dir" ] || exit 0
+    head_ref="$(git symbolic-ref --quiet HEAD)" || exit 0
+    if ! default_ref="$(git symbolic-ref --quiet refs/remotes/origin/HEAD)"; then
         echo "post-merge: origin/HEAD is not set; settings sync skipped. Set it with: git remote set-head origin --auto" >&2
         exit 0
     fi
-    [ "$branch" = "${default#origin/}" ] || exit 0
+    # Full ref names: --short can return remotes/origin/main or heads/main when
+    # another ref has the same short name.
+    branch="${head_ref#refs/heads/}"
+    default_branch="${default_ref#refs/remotes/origin/}"
+    if [ "$branch" = "$head_ref" ] || [ "$default_branch" = "$default_ref" ]; then
+        echo "post-merge: unexpected HEAD ($head_ref) or origin/HEAD ($default_ref); settings sync skipped" >&2
+        exit 0
+    fi
+    [ "$branch" = "$default_branch" ] || exit 0
     unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX
     if ! "$sync_bin" sync --if-migrated all; then
         echo "post-merge: settings sync failed (see above); the merge itself completed. Fix and rerun: $sync_bin sync --if-migrated all" >&2
+        exit 1
     fi
-)
+) || sync_failed=1
 
 # --- agent-queue rebuild -----------------------------------------------------
 # A merge records the pre-merge HEAD in ORIG_HEAD. If it is missing anyway,
@@ -58,16 +82,16 @@ top="$(git rev-parse --show-toplevel)" || exit 0
 # leaves a stale binary.
 # The ":/" pathspec is relative to the top of the working tree, not the cwd.
 if git rev-parse -q --verify ORIG_HEAD >/dev/null; then
-    git diff --quiet ORIG_HEAD HEAD -- ":/src/agent-queue" && exit 0
+    git diff --quiet ORIG_HEAD HEAD -- ":/src/agent-queue" && exit "$sync_failed"
 else
     echo "post-merge: ORIG_HEAD not found; rebuilding agent-queue anyway" >&2
 fi
 
 # Checked before go: a merge that deletes src/agent-queue has nothing to build,
 # so it must not tell a go-less environment to run make there.
-[ -d "$top/src/agent-queue" ] || exit 0
+[ -d "$top/src/agent-queue" ] || exit "$sync_failed"
 
-command -v go >/dev/null 2>&1 || { echo "post-merge: go not on PATH; $top/bin/agent-queue was not rebuilt. Run: make -C $top/src/agent-queue build" >&2; exit 0; }
+command -v go >/dev/null 2>&1 || { echo "post-merge: go not on PATH; $top/bin/agent-queue was not rebuilt. Run: make -C $top/src/agent-queue build" >&2; exit "$sync_failed"; }
 
 # In a linked worktree git exports GIT_DIR to the hook. Left set, the
 # Makefile's `git rev-parse --show-toplevel` (run from src/agent-queue) takes
@@ -79,3 +103,5 @@ if ! make -C "$top/src/agent-queue" build; then
     echo "post-merge: the merge itself completed. Fix and rerun: make -C $top/src/agent-queue build" >&2
     exit 1
 fi
+
+exit "$sync_failed"

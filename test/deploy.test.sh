@@ -467,6 +467,7 @@ printf '%s\n' '---' 'name: schedule-session' '---' >"$arepo/dot/claude/skills/sc
 printf '# Subagent\n' >"$arepo/dot/gemini-config/agents/impl.md"
 printf '{"agent-queue":{}}\n' >"$arepo/dot/gemini-config/hooks.json"
 printf '{"permissions":{}}\n' >"$arepo/dot/agy-cli/settings.json"
+printf 'other\n' >"$arepo/dot/agy-cli/other.txt"
 cp "$src" "$arepo/bin/deploy.sh"
 cp "$here/../bin/lib/agy-rules-sync.sh" "$arepo/bin/lib/agy-rules-sync.sh"
 cp "$here/../bin/lib/agy-skills-sync.sh" "$arepo/bin/lib/agy-skills-sync.sh"
@@ -495,11 +496,18 @@ check "dot/gemini-config and dot/agy-cli merge-link without replacing runtime di
      then echo 0; else echo 1; fi)"
 # settings.json under agy-cli is the exception: it is generated, not linked
 # (Case N covers migration and sync).
-check "agy-cli/settings.json is a regular file holding the common settings, not a symlink" \
-  "$(if [ -f "$home_k/.gemini/antigravity-cli/settings.json" ] \
-       && [ ! -L "$home_k/.gemini/antigravity-cli/settings.json" ] \
-       && [ "$(jq -cS . "$home_k/.gemini/antigravity-cli/settings.json" 2>/dev/null)" = '{"permissions":{}}' ]
-     then echo 0; else echo 1; fi)"
+if command -v jq >/dev/null 2>&1 && command -v flock >/dev/null 2>&1; then
+  check "agy-cli/settings.json is a regular file holding the common settings, not a symlink" \
+    "$(if [ -f "$home_k/.gemini/antigravity-cli/settings.json" ] \
+         && [ ! -L "$home_k/.gemini/antigravity-cli/settings.json" ] \
+         && [ "$(jq -cS . "$home_k/.gemini/antigravity-cli/settings.json" 2>/dev/null)" = '{"permissions":{}}' ]
+       then echo 0; else echo 1; fi)"
+else
+  check "agy-cli/settings.json is not a symlink (jq or flock missing, so its content is not checked)" \
+    "$(if [ ! -L "$home_k/.gemini/antigravity-cli/settings.json" ]; then echo 0; else echo 1; fi)"
+fi
+check "the skip is per file: other dot/agy-cli entries are still linked" \
+  "$(if links_to "$home_k/.gemini/antigravity-cli/other.txt" "$arepo/dot/agy-cli/other.txt"; then echo 0; else echo 1; fi)"
 check "shared rules are synced to ~/.gemini/config/rules with trigger frontmatter, excluding claude-settings.md" \
   "$(if [ -f "$home_k/.gemini/config/rules/shared.md" ] \
        && grep -qxF 'trigger: always_on' "$home_k/.gemini/config/rules/shared.md" \
@@ -805,7 +813,7 @@ if command -v jq >/dev/null 2>&1 && command -v flock >/dev/null 2>&1; then
               "$(nlive "$home_n2")" >/dev/null
        then echo 0; else echo 1; fi)"
 
-  # N3: a failing dotrc-settings-sync is reported, live is left as it was, and
+  # N3: a failing dotrc-settings-sync is reported, live is not touched by the stub, and
   # the rest of deploy.sh still runs. The stub never forwards to the real script.
   nfail="$sandbox/nfail"
   mkdir -p "$nfail/bin" "$nfail/rc" "$nfail/dot/example" "$nfail/dot/agy-cli"
@@ -819,11 +827,11 @@ if command -v jq >/dev/null 2>&1 && command -v flock >/dev/null 2>&1; then
   home_n3="$sandbox/home_n3"; mkdir -p "$home_n3/.gemini/antigravity-cli"
   printf '{"example":"kept"}\n' >"$(nlive "$home_n3")"
   run_capture_stderr "$nfail/bin/deploy.sh" "$home_n3" "$sandbox/n3.err"; rc_n3=$?
-  check "a failing migrate is reported on stderr, leaves live as it was, and deploy continues" \
+  check "a failing migrate is reported on stderr, does not touch live (the stub does nothing), and deploy continues" \
     "$(if [ "$rc_n3" -eq 0 ] && [ "$(cat "$nfail/bin/sync.calls" 2>/dev/null)" = 'migrate agy' ] \
          && grep -qF 'dotrc-settings-sync migrate agy failed' "$sandbox/n3.err" \
          && is_real "$(nlive "$home_n3")" && [ "$(cat "$(nlive "$home_n3")")" = '{"example":"kept"}' ] \
-         && [ -L "$home_n3/.example" ]
+         && [ -L "$home_n3/.example" ] && [ -f "$home_n3/.config/gh/personal.env" ]
        then echo 0; else echo 1; fi)"
 
   # N4: a missing dotrc-settings-sync is reported, and settings.json is still not linked.
@@ -832,7 +840,8 @@ if command -v jq >/dev/null 2>&1 && command -v flock >/dev/null 2>&1; then
   run_capture_stderr "$nfail/bin/deploy.sh" "$home_n4" "$sandbox/n4.err"; rc_n4=$?
   check "a missing dotrc-settings-sync is reported on stderr and settings.json is not linked" \
     "$(if [ "$rc_n4" -eq 0 ] && grep -qF 'dotrc-settings-sync missing or not executable' "$sandbox/n4.err" \
-         && [ ! -e "$(nlive "$home_n4")" ] && [ ! -L "$(nlive "$home_n4")" ] && [ -L "$home_n4/.example" ]
+         && [ ! -e "$(nlive "$home_n4")" ] && [ ! -L "$(nlive "$home_n4")" ] && [ -L "$home_n4/.example" ] \
+         && [ -f "$home_n4/.config/gh/personal.env" ]
        then echo 0; else echo 1; fi)"
 
   # Control: without the skip entry, the merge-link loop links settings.json
@@ -848,14 +857,17 @@ if command -v jq >/dev/null 2>&1 && command -v flock >/dev/null 2>&1; then
   run "$nrepo/bin/deploy-linkall.sh" "$home_n5"
   check "control: without the skip entry, settings.json would be linked into the checkout" \
     "$(if links_to "$(nlive "$home_n5")" "$nrepo/dot/agy-cli/settings.json"; then echo 0; else echo 1; fi)"
+  mutate_bad_n6=0
   mutate_file "$nrepo/bin/deploy.sh" "$nrepo/bin/deploy-nomigrate.sh" \
     's|^elif ! "${REPO_DIR}/bin/dotrc-settings-sync" migrate agy; then$|elif false; then|' \
-    || { echo "  mutant deploy-nomigrate.sh: $mutate_err"; mutate_bad_n=1; }
+    || { echo "  mutant deploy-nomigrate.sh: $mutate_err"; mutate_bad_n6=1; }
   chmod +x "$nrepo/bin/deploy-nomigrate.sh"
+  check "the no-migrate control really differs from deploy.sh" "$mutate_bad_n6"
   home_n6="$sandbox/home_n6"; mkdir -p "$home_n6"
-  run "$nrepo/bin/deploy-nomigrate.sh" "$home_n6"
+  run "$nrepo/bin/deploy-nomigrate.sh" "$home_n6"; rc_n6=$?
   check "control: without the migrate call, a fresh home gets no settings.json" \
-    "$(if [ ! -e "$(nlive "$home_n6")" ] && [ ! -L "$(nlive "$home_n6")" ]; then echo 0; else echo 1; fi)"
+    "$(if [ "$rc_n6" -eq 0 ] && [ -L "$home_n6/.example" ] \
+         && [ ! -e "$(nlive "$home_n6")" ] && [ ! -L "$(nlive "$home_n6")" ]; then echo 0; else echo 1; fi)"
 else
   echo "skip: jq or flock not available; agy settings migration not exercised"
 fi
