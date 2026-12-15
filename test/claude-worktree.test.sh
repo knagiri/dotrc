@@ -1771,13 +1771,26 @@ fi
 # Both unattended (`--mode auto`) and `--tmux` (`--mode accept-edits`, inside
 # and outside tmux, with and without `--model`) must pass `--settings` before
 # `-i`, carrying a valid JSON object built with jq for the exact `-c <wt_path>`.
+#
+# The same JSON carries `permissions.allow` sandbox grants for the repo's shared
+# git dir (agy's auto-mode sandbox cannot otherwise see `<repo>/.git/`). The
+# expectation is spelled out here rather than taken from lib/agy-git-grants.sh,
+# so a change to the grant set shows up as a test failure. The sandbox HOME has
+# no agy settings.json, so no user allow entries are prepended.
+# agy_want_json <repo> <wt-name>
+agy_want_json() {
+  jq -cn --arg p "$1/.worktrees/$2" --arg c "$1/.git" --arg n "$2" \
+    '{trustedWorkspaces: [$p], permissions: {allow: [
+       "read_file(\($c))", "write_file(\($c)/objects)", "write_file(\($c)/refs)",
+       "write_file(\($c)/logs)", "write_file(\($c)/worktrees/\($n))"]}}'
+}
 for auto_case in "nomodel|" "withmodel|gemini-pro"; do
   alabel="${auto_case%%|*}"
   amodel="${auto_case#*|}"
   aname="agytrustauto${alabel}"
   alog="$tmp/agy-trust-unattended-${alabel}.log"
   want_wt="${cwdrepo}/.worktrees/${aname}"
-  want_json="$(jq -cn --arg p "$want_wt" '{trustedWorkspaces: [$p]}')"
+  want_json="$(agy_want_json "$cwdrepo" "$aname")"
   model_args=()
   [ -z "$amodel" ] || model_args=(--model "$amodel")
   out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
@@ -1805,8 +1818,8 @@ for auto_case in "nomodel|" "withmodel|gemini-pro"; do
      && [ "$mode_line" -lt "$settings_line" ] && [ "$settings_line" -lt "$prompt_flag_line" ] \
      && [ "$got_c_path" = "$want_wt" ] \
      && [ "$got_json" = "$want_json" ] \
-     && jq -e --arg p "$want_wt" '. == {trustedWorkspaces: [$p]}' >/dev/null <<<"$got_json"; then
-    echo "ok: unattended agy ($alabel) passes --settings trustedWorkspaces JSON matching -c before -i"
+     && jq -e --arg p "$want_wt" '.trustedWorkspaces == [$p]' >/dev/null <<<"$got_json"; then
+    echo "ok: unattended agy ($alabel) passes --settings trustedWorkspaces + git-dir grants JSON matching -c before -i"
   else
     echo "FAIL: unattended agy ($alabel) --settings rc=$rc mode=$mode_line($got_mode) model=$model_line($got_model) settings=$settings_line i=$prompt_flag_line got_json=$got_json want=$want_json"
     sed 's/^/  argv| /' "$alog" 2>/dev/null; fail=1
@@ -1816,7 +1829,7 @@ done
 # --agent agy --tmux outside tmux (direct agy_cmd branch, --mode accept-edits):
 agy_trust_tmux_out="$tmp/agy-trust-tmux-out.log"
 want_wt="${cwdrepo}/.worktrees/agytrusttmuxout"
-want_json="$(jq -cn --arg p "$want_wt" '{trustedWorkspaces: [$p]}')"
+want_json="$(agy_want_json "$cwdrepo" agytrusttmuxout)"
 out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
   export PATH="$stubbin:$PATH" TMUX_STUB_LOG="$agy_trust_tmux_out" CLAUDE_STUB_ROSTER="$emptyroster"
   "$wt" --agent agy --tmux agytrusttmuxout -- "work"; } 2>&1)"; rc=$?
@@ -1856,7 +1869,7 @@ for wrap_case in "nomodel|" "withmodel|gemini-pro"; do
   wlog="$tmp/agy-trust-in-${wlabel}.log"
   agy_argv_log="$tmp/agy-trust-in-${wlabel}.agy"
   want_wt="${cwdrepo}/.worktrees/${wname}"
-  want_json="$(jq -cn --arg p "$want_wt" '{trustedWorkspaces: [$p]}')"
+  want_json="$(agy_want_json "$cwdrepo" "$wname")"
   model_args=()
   [ -z "$wmodel" ] || model_args=(--model "$wmodel")
   out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
@@ -1912,7 +1925,7 @@ out="$(cd "$specialrepo" && { unset TMUX TMUX_PANE
   "$wt" --agent agy spwt -- "work"; } 2>&1)"; rc=$?
 sp_json="$(grep -A1 -Fx -- '--settings' "$sp_auto_log" | tail -n1)"
 if [ "$rc" -eq 0 ] \
-   && jq -e --arg p "$want_special_wt" '. == {trustedWorkspaces: [$p]}' >/dev/null 2>&1 <<<"$sp_json"; then
+   && jq -e --argjson w "$(agy_want_json "$specialrepo" spwt)" '. == $w' >/dev/null 2>&1 <<<"$sp_json"; then
   echo "ok: unattended agy JSON-escapes worktree paths containing quotes, backslashes, and spaces"
 else
   echo "FAIL: unattended agy special-path JSON rc=$rc sp_json=$sp_json want=$want_special_wt"; fail=1
@@ -1938,7 +1951,7 @@ if [ "$rc" -eq 0 ] && [ "$arg0" = "bash" ]; then
 fi
 sp_json2="$(grep -A1 -Fx -- '--settings' "$sp_agy_log" | tail -n1)"
 if [ "$rc" -eq 0 ] \
-   && jq -e --arg p "$want_special_wt2" '. == {trustedWorkspaces: [$p]}' >/dev/null 2>&1 <<<"$sp_json2"; then
+   && jq -e --argjson w "$(agy_want_json "$specialrepo" spwt2)" '. == $w' >/dev/null 2>&1 <<<"$sp_json2"; then
   echo "ok: --agent agy --tmux preserves JSON-escaped special-char paths through bash -c"
 else
   echo "FAIL: --agent agy --tmux special-path JSON rc=$rc sp_json=$sp_json2 want=$want_special_wt2"; fail=1
@@ -1963,6 +1976,37 @@ if [ "$rc" -ne 0 ] && grep -q 'jq is required' <<<"$err" \
   echo "ok: missing jq fails before creating worktree or branch when launching agy"
 else
   echo "FAIL: missing jq agy rc=$rc err=$err"; fail=1
+fi
+
+# `--settings`' permissions.allow replaces settings.json's allow list, so the
+# user's allow entries must ride ahead of the git-dir grants.
+agy_app="$tmp/agy-app-allow"
+mkdir -p "$agy_app"
+printf '{"permissions":{"allow":["command(git log)","command(go test)"],"deny":["command(curl)"]}}\n' >"$agy_app/settings.json"
+ua_log="$tmp/agy-user-allow.log"
+out="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
+  export PATH="$stubbin:$PATH" TMUX_STUB_LOG="$ua_log" CLAUDE_STUB_ROSTER="$emptyroster" ANTIGRAVITY_APP_DATA_DIR="$agy_app"
+  "$wt" --agent agy uawt -- "work"; } 2>&1)"; rc=$?
+ua_json="$(grep -A1 -Fx -- '--settings' "$ua_log" | tail -n1)"
+ua_want="$(agy_want_json "$cwdrepo" uawt | jq -c '.permissions.allow = ["command(git log)", "command(go test)"] + .permissions.allow')"
+if [ "$rc" -eq 0 ] && [ "$ua_json" = "$ua_want" ]; then
+  echo "ok: unattended agy prepends settings.json's allow list to the git-dir grants (deny is left to settings.json)"
+else
+  echo "FAIL: agy user allow merge rc=$rc got=$ua_json want=$ua_want"; fail=1
+fi
+
+# An unreadable settings.json must fail before creating the worktree: launching
+# with grants would silently drop the user's allow list.
+printf '{"permissions":{"allow":' >"$agy_app/settings.json"
+err="$(cd "$cwdrepo" && { unset TMUX TMUX_PANE
+  export PATH="$stubbin:$PATH" TMUX_STUB_LOG="$tmp/agy-badsettings.log" CLAUDE_STUB_ROSTER="$emptyroster" ANTIGRAVITY_APP_DATA_DIR="$agy_app"
+  "$wt" --agent agy badsetwt -- "work"; } 2>&1 >/dev/null)"; rc=$?
+if [ "$rc" -ne 0 ] && grep -q 'cannot read permissions.allow' <<<"$err" \
+   && [ ! -d "$cwdrepo/.worktrees/badsetwt" ] \
+   && ! git -C "$cwdrepo" show-ref --verify --quiet refs/heads/badsetwt; then
+  echo "ok: unreadable agy settings.json fails before creating worktree or branch"
+else
+  echo "FAIL: unreadable agy settings.json rc=$rc err=$err"; fail=1
 fi
 
 exit "$fail"

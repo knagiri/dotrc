@@ -512,6 +512,52 @@ else
   nope "second-opinion via agy failed (rc=$rc out=$out err=$err)"
 fi
 
+# Main working tree: `.git/` is inside the sandbox's workspace, so no allow list
+# is passed (it would replace settings.json's).
+if jq -e '.permissions | has("allow") | not' >/dev/null 2>&1 <<<"$(grep -A1 -Fx -- '--settings' "$tmp/so-agy.argv" | tail -n1)"; then
+  pass "second-opinion via agy in a main working tree passes no allow list"
+else
+  nope "second-opinion via agy main tree settings: $(grep -A1 -Fx -- '--settings' "$tmp/so-agy.argv" | tail -n1)"
+fi
+
+# Linked worktree: the --sandbox cannot see the shared git dir, so it is granted
+# read-only (merged with settings.json's allow list); write_file stays denied.
+so_wt="$repo/.worktrees/so"
+git -C "$repo" worktree add -q --detach "$so_wt"
+mkdir -p "$HOME/.gemini/antigravity-cli"
+printf '{"permissions":{"allow":["command(git log)"]}}\n' >"$HOME/.gemini/antigravity-cli/settings.json"
+for so_mode in second-opinion review; do
+  so_argv="$tmp/so-agy-wt-$so_mode.argv"
+  so_args=(second-opinion --model heavy "$brief"); so_stub="$so_agy_ok"
+  [ "$so_mode" = review ] && { so_args=(review --agent agy 42); so_stub="$agy_review_ok"; }
+  saved_repo="$repo"; repo="$so_wt"
+  run_once CLAUDE_CODE_SESSION_ID=c1 AGENT_STUB_ARGV="$so_argv" AGENT_STUB_OUT="$so_stub" -- "${so_args[@]}"
+  repo="$saved_repo"
+  so_settings="$(grep -A1 -Fx -- '--settings' "$so_argv" | tail -n1)"
+  if [ "$rc" -eq 0 ] \
+     && jq -e --arg c "$repo/.git" '.permissions.allow == ["command(git log)", "read_file(\($c))"] and (.permissions.deny | index("write_file(*)") != null)' >/dev/null 2>&1 <<<"$so_settings"; then
+    pass "$so_mode via agy in a linked worktree grants read-only access to the shared git dir, keeping settings.json's allow list"
+  else
+    nope "$so_mode via agy linked worktree (rc=$rc settings=$so_settings err=$err)"
+  fi
+done
+
+# Unparsable settings.json in a linked worktree: structured setup failure (exit 6),
+# agy never runs.
+printf '{"permissions":{"allow":' >"$HOME/.gemini/antigravity-cli/settings.json"
+rm -f "$tmp/so-agy-bad.argv"
+saved_repo="$repo"; repo="$so_wt"
+run_once CLAUDE_CODE_SESSION_ID=c1 AGENT_STUB_ARGV="$tmp/so-agy-bad.argv" AGENT_STUB_OUT="$so_agy_ok" -- second-opinion --model heavy "$brief"
+repo="$saved_repo"
+if [ "$rc" -eq 6 ] && [ -z "$out" ] && [ ! -e "$tmp/so-agy-bad.argv" ] \
+   && [ "$(tail -n1 <<<"$err")" = "agent-review-once: failure: setup: cannot merge git grants into agy settings (unreadable settings.json permissions.allow?)" ]; then
+  pass "agy in a linked worktree with unparsable settings.json fails with structured setup error and does not run agy"
+else
+  nope "bad settings.json rc=$rc out=$out err=$err"
+fi
+rm -f "$HOME/.gemini/antigravity-cli/settings.json"
+git -C "$repo" worktree remove --force "$so_wt"
+
 run_once \
   ANTIGRAVITY_CONVERSATION_ID=g1 \
   AGENT_STUB_ARGV="$tmp/so-claude-ultra.argv" \

@@ -741,6 +741,56 @@ else
   nope "--launch linked worktree failed (rc=$rc out=$out err=$err)"
 fi
 
+# agy launched in a linked worktree: auto mode's command sandbox cannot see the
+# shared git dir, so --settings grants it (settings.json's allow list kept
+# first, since --settings replaces it). In the main checkout (the first --launch
+# case above) no --settings is passed at all.
+printf '{"permissions":{"allow":["command(git log)"]}}\n' >"$agy_app/settings.json"
+run_handoff \
+  TMUX_STUB_HAS=1 TMUX_STUB_ARGV="$tmp/tmux-wt-agy.argv" \
+  -- --no-llm --launch --to agy "$gid"
+wt_agy_settings="$(grep -A1 -Fx -- '--settings' "$tmp/tmux-wt-agy.argv" | tail -n1)"
+want_wt_agy="$(jq -cn --arg c "$repo/.git" '{permissions: {allow: ["command(git log)",
+  "read_file(\($c))", "write_file(\($c)/objects)", "write_file(\($c)/refs)",
+  "write_file(\($c)/logs)", "write_file(\($c)/worktrees/feat-x)"]}}')"
+if [ "$rc" -eq 0 ] \
+   && grep -qx -- 'agy' "$tmp/tmux-wt-agy.argv" \
+   && [ "$wt_agy_settings" = "$want_wt_agy" ] \
+   && ! grep -qx -- '--settings' "$tmp/tmux-main.argv"; then
+  pass "--launch agy in a linked worktree grants the shared git dir via --settings (none in the main checkout)"
+else
+  nope "--launch agy linked worktree settings (rc=$rc got=$wt_agy_settings want=$want_wt_agy err=$err)"
+fi
+
+# Unparsable settings.json in a linked worktree: launching would drop the user's
+# allow list, so the launch aborts (handoff stays saved) before tmux and mark-done.
+printf '{"permissions":{"allow":' >"$agy_app/settings.json"
+aq_bad_log="$tmp/aq-bad.log"; : >"$aq_bad_log"
+rm -f "$tmp/tmux-bad.argv"
+run_handoff \
+  TMUX_STUB_HAS=1 TMUX_STUB_ARGV="$tmp/tmux-bad.argv" AQ_STUB_LOG="$aq_bad_log" \
+  -- --no-llm --launch --to agy --mark-done "$gid"
+if [ "$rc" -ne 0 ] \
+   && grep -q 'unreadable agy settings.json or failed to build --settings git grants (handoff saved at' <<<"$err" \
+   && [ ! -s "$tmp/tmux-bad.argv" ] && [ ! -s "$aq_bad_log" ]; then
+  pass "--launch agy in a linked worktree aborts on unparsable settings.json: no tmux, no mark-done"
+else
+  nope "--launch agy bad settings.json (rc=$rc err=$err tmux=$(cat "$tmp/tmux-bad.argv" 2>/dev/null) aq=$(cat "$aq_bad_log"))"
+fi
+
+# Main checkout needs no grants, so the same bad settings.json must not block it.
+rm -f "$tmp/tmux-bad-main.argv"
+run_handoff \
+  TMUX_STUB_HAS=1 TMUX_STUB_ARGV="$tmp/tmux-bad-main.argv" \
+  CLAUDE_CODE_SESSION_ID="$cid" TMUX_PANE=%3 \
+  -- --no-llm --launch --to agy "$cid"
+if [ "$rc" -eq 0 ] && grep -qx -- 'agy' "$tmp/tmux-bad-main.argv" && ! grep -qx -- '--settings' "$tmp/tmux-bad-main.argv"; then
+  pass "--launch agy in the main checkout ignores an unparsable settings.json"
+else
+  nope "--launch agy main checkout with bad settings.json (rc=$rc err=$err)"
+fi
+rm -f "$agy_app/settings.json"
+
 # Immediate pane exit must fail and MUST NOT run --mark-done.
 aq_dead_log="$tmp/aq-dead.log"; : >"$aq_dead_log"
 run_handoff \

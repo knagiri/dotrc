@@ -70,7 +70,11 @@ set -euo pipefail
 #                      the session's cwd (creating the session if absent) and
 #                      start the target agent in auto mode
 #                      (`claude --permission-mode auto` / `agy --mode auto -i`)
-#                      with a prompt to read the handoff summary
+#                      with a prompt to read the handoff summary. From a linked
+#                      worktree, agy also gets sandbox grants for the shared git
+#                      dir, passed with settings.json's permissions.allow via
+#                      --settings (lib/agy-git-grants.sh); an unreadable
+#                      settings.json aborts the launch, handoff stays saved
 #   --no-llm           skip model summarization and emit the deterministic
 #                      summary directly
 #
@@ -102,6 +106,8 @@ libdir="$script_dir/lib"
 . "$libdir/agent-env.sh"
 # shellcheck source=bin/lib/claude-queue-db.sh
 . "$libdir/claude-queue-db.sh"
+# shellcheck source=bin/lib/agy-git-grants.sh
+. "$libdir/agy-git-grants.sh"
 
 prog="$(basename "$0")"
 
@@ -1465,7 +1471,15 @@ EOF
     launch_prompt="引き継ぎサマリ ${handoff_file} を Read して文脈（最初の依頼・決定事項・実施済み変更・残タスク）を把握し、作業を引き継いでください。元 transcript は read-only ポインタとして必要時のみ参照してください。"
     local -a agent_cmd=()
     if [ "$to_agent" = agy ]; then
-      agent_cmd=(agy --mode auto -i "$launch_prompt")
+      agent_cmd=(agy --mode auto)
+      # In a linked worktree, auto mode's command sandbox cannot see the shared
+      # git dir; grant it for this launch (see lib/agy-git-grants.sh).
+      # settings.json is read only when grants are added (linked worktree).
+      local agy_settings
+      agy_settings="$(agy_settings_add_git_grants '{}' "$src_cwd" rw)" \
+        || die "cannot launch agy: unreadable agy settings.json or failed to build --settings git grants (handoff saved at $handoff_file)"
+      [ "$agy_settings" = '{}' ] || agent_cmd+=(--settings "$agy_settings")
+      agent_cmd+=(-i "$launch_prompt")
     else
       agent_cmd=(claude --permission-mode auto "$launch_prompt")
     fi
