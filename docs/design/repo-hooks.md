@@ -67,6 +67,13 @@ Git 2.43.0 は設定の hook を何も言わずに無視する（hook を登録�
   変数（`GIT_DIR` / `GIT_INDEX_FILE` 等）を外してから値を実行する。外さないと、linked worktree で
   走ったコマンドの中の git は、`git -C <別の repo>` でも hook 元の repo を見る。root への移動は git が
   起動した場合には既に済んでいるが、スクリプトを直接呼んだ場合にも同じ場所で走るように持たせている
+- pre-commit の経路（`githooks/run-pre-commit`）だけは `GIT_INDEX_FILE` を残す。`git commit -a` や
+  `git commit <paths>` の間、commit される内容は git が `GIT_INDEX_FILE` で渡す一時的な index にあり、
+  外すとコマンドは古い index を読んで、検査する内容を見ないまま通る。pre-push には対応する index が
+  無いので、すべて外す
+- 値が 2 つ以上あるキーと、空・空白だけの値は、実行せずに失敗させる。`git config --get` は複数の値の
+  最後だけを返し、空の値は `sh -c` が何もせず 0 で終わるので、どちらも設定した確認が走らないまま
+  通ってしまう
 - `.git/hooks/pre-commit` の main ガードの symlink は残す。古い Git からの commit でもガードが走る。
   ガードは 2 回走っても害が無い
 - `repo-baseline` は、PATH 上の Git で `git hook list` が使えない（129）なら設定の hook は登録せずに
