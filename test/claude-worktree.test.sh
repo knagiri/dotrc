@@ -248,9 +248,10 @@ else echo "FAIL: empty-exclude append: $(cat "$ex3" 2>/dev/null)"; fail=1; fi
 # one place: a listed path that is absent here is skipped, not fatal.
 
 # No list at all -> unchanged behavior (nothing copied, worktree still created).
-out="$(cd "$cwdrepo" && "$wt" nolist 2>/dev/null)"; rc=$?
+err="$tmp/nolist-err"
+out="$(cd "$cwdrepo" && "$wt" nolist 2>"$err")"; rc=$?
 if [ "$rc" -eq 0 ] && [ "$out" = "${cwdrepo}/.worktrees/nolist" ] \
-   && ! (cd "$cwdrepo" && "$wt" nolist2 2>&1 >/dev/null) | grep -q deprecated; then
+   && ! grep -q deprecated "$err"; then
   echo "ok: no .claude/worktree-seed is a no-op (and warns nothing)"
 else echo "FAIL: absent seed list rc=$rc out=$out"; fail=1; fi
 

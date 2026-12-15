@@ -138,8 +138,8 @@ set -euo pipefail
 #                  needs but which the branch does not carry (gitignored specs,
 #                  uncommitted notes). Must live inside cwd's checkout.
 #                  Paths the repo declares in `git config --local
-#                  dotrc.worktreeSeed` (legacy: `.claude/worktree-seed`) are
-#                  seeded on top of these, without being asked for; unlike an
+#                  dotrc.worktreeSeed` (legacy: `.claude/worktree-seed`,
+#                  `.agent/worktree-seed`) are seeded on top of these, without being asked for; unlike an
 #                  explicit --seed, a declared path that is missing is skipped
 #                  rather than fatal.
 #   name           worktree label (suffix after the underscore); also the new

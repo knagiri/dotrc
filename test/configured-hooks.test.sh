@@ -34,11 +34,16 @@ check() {  # check <description> <0-or-1>
   if [ "$2" = 0 ]; then echo "ok: $1"; else echo "FAIL: $1"; fail=1; fi
 }
 
-# `git hook list <event>` exits 1 when no hook is registered and 129 (usage)
-# on a git without the subcommand.
-hl_rc=0; git -C "$tmp" hook list pre-push >/dev/null 2>&1 || hl_rc=$?
+# `git hook list <event>` exits 0 or 1 (no hook registered) on a git that has it.
+# Probe inside a repo: outside one, an old git answers 128 whatever the
+# subcommand, and 129 (usage) only shows up inside a repo.
+git init -q "$tmp/probe"
+hl_rc=0; hl_err="$(git -C "$tmp/probe" hook list pre-push 2>&1 >/dev/null)" || hl_rc=$?
 if [ "$hl_rc" -eq 129 ]; then
   echo "FAIL: this git ($(git --version)) has no 'git hook list'; config-defined hooks cannot be tested"
+  exit 1
+elif [ "$hl_rc" -ne 0 ] && [ "$hl_rc" -ne 1 ]; then
+  echo "FAIL: 'git hook list' exited $hl_rc on this git ($(git --version)): $hl_err"
   exit 1
 fi
 
@@ -74,7 +79,7 @@ s_runs_configured_command() {
   local d; d="$(new_repo "$1")"
   git -C "$d/work" config dotrc.prePush 'touch ran'
   mkdir -p "$d/work/sub"
-  (cd "$d/work/sub" && push_ok "$d/work") && [ -f "$d/work/ran" ] && [ ! -e "$d/work/sub/ran" ]
+  push_ok "$d/work/sub" && [ -f "$d/work/ran" ] && [ ! -e "$d/work/sub/ran" ]
 }
 
 # Git already starts hooks at the worktree root, so the case above passes even
@@ -149,6 +154,50 @@ s_args_and_stdin_discarded() {
   push_ok "$d/work" && [ "$(cat "$d/argc")" = "0|" ] && [ ! -s "$d/stdin" ]
 }
 
+# `git commit -a` hands the pre-commit hook a temporary index (GIT_INDEX_FILE);
+# the check must see the staged change through it.
+s_precommit_sees_commit_a() {
+  local d; d="$(new_repo "$1")"
+  echo a >"$d/work/f"; git -C "$d/work" add f; git -C "$d/work" commit -q --no-verify -m f
+  echo b >"$d/work/f"
+  git -C "$d/work" config dotrc.preCommit "git diff --cached --name-only >'$d/seen'"
+  git -C "$d/work" commit -q -a -m change >/dev/null 2>&1 || return 1
+  [ "$(cat "$d/seen" 2>/dev/null)" = f ]
+}
+
+s_multi_value_rejected() {
+  local d; d="$(new_repo "$1")"
+  git -C "$d/work" config --add dotrc.prePush 'touch one'
+  git -C "$d/work" config --add dotrc.prePush 'touch two'
+  push_ok "$d/work" && return 1
+  [ ! -e "$d/work/one" ] && [ ! -e "$d/work/two" ]
+}
+
+s_empty_value_rejected() {
+  local d; d="$(new_repo "$1")"
+  git -C "$d/work" config dotrc.prePush '   '
+  push_ok "$d/work" && return 1
+  git -C "$d/work" config --unset dotrc.prePush
+  printf '[dotrc]\n\tprePush\n' >>"$d/work/.git/config"
+  push_ok "$d/work" && return 1
+  return 0
+}
+
+# A config git cannot read must stop the hook, not skip the check.
+s_broken_config_fails_closed() {
+  local d; d="$(new_repo "$1")"
+  printf '[broken\n' >>"$d/work/.git/config"
+  (cd "$d/work" && "$1/pre-push" origin url </dev/null >/dev/null 2>&1) && return 1
+  return 0
+}
+
+s_exit_status_and_message() {
+  local d rc=0 err; d="$(new_repo "$1")"
+  git -C "$d/work" config dotrc.prePush 'exit 42'
+  err="$(cd "$d/work" && "$1/pre-push" origin url </dev/null 2>&1 >/dev/null)" || rc=$?
+  [ "$rc" -eq 42 ] && case "$err" in *"pre-push: dotrc.prePush failed (exit 42)"*) true ;; *) false ;; esac
+}
+
 run() {  # run <description> <scenario> <hooks-dir>
   if "$2" "$3"; then check "$1" 0; else check "$1" 1; fi
 }
@@ -162,6 +211,11 @@ run "test_local_env_vars_unset" s_local_env_vars_unset "$hooks"
 run "test_global_value_ignored" s_global_value_ignored "$hooks"
 run "test_precommit_runs_and_blocks" s_precommit_runs_and_blocks "$hooks"
 run "test_args_and_stdin_discarded" s_args_and_stdin_discarded "$hooks"
+run "test_precommit_sees_commit_a_index" s_precommit_sees_commit_a "$hooks"
+run "test_multi_value_rejected" s_multi_value_rejected "$hooks"
+run "test_empty_value_rejected" s_empty_value_rejected "$hooks"
+run "test_broken_config_fails_closed" s_broken_config_fails_closed "$hooks"
+run "test_exit_status_and_message_kept" s_exit_status_and_message "$hooks"
 
 # --- discrimination: each mutant must be caught by its scenario ---------------
 
@@ -187,9 +241,15 @@ m="$(mutant nounset '/# unset-local-env@dotrc$/d')"
 caught "mutant without the unset is caught by test_local_env_vars_unset" s_local_env_vars_unset "$m"
 m="$(mutant nolocal 's/git config --local --get/git config --get/')"
 caught "mutant without --local is caught by test_global_value_ignored" s_global_value_ignored "$m"
-m="$(mutant nocd '/^  cd "\$top" || return 1$/d')"
+m="$(mutant nocd '/^    cd "\$top" || {/d')"
 caught "mutant without the cd is caught by test_direct_run_from_subdir_uses_worktree_root" s_direct_run_from_subdir "$m"
 m="$(mutant norc 's/^  return "\$rc"$/  return 0/')"
 caught "mutant that drops the exit status is caught by test_prepush_failure_blocks_push" s_failure_blocks_push "$m"
+m="$(mutant failopen 's/^       return 1 ;;$/       return 0 ;;/')"
+caught "mutant that skips on a git failure is caught by test_broken_config_fails_closed" s_broken_config_fails_closed "$m"
+m="$(mutant allvars 's/\[ "\$v" = "\$keep" \] || //')"
+caught "mutant that unsets the kept variable is caught by test_precommit_sees_commit_a_index" s_precommit_sees_commit_a "$m"
+m="$(mutant getlast 's/--get-all/--get/')"
+caught "mutant reading one value is caught by test_multi_value_rejected" s_multi_value_rejected "$m"
 
 exit "$fail"
