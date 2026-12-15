@@ -76,7 +76,7 @@ git -C "$other" worktree add -q -b o "$other/.worktrees/o"
 fake="$tmp/fake-wt"
 mkdir -p "$fake"
 printf 'gitdir: %s\n' "$other/.git/worktrees/o" >"$fake/.git"
-got="$(agy_git_grants_json "$fake" rw)"
+got="$(agy_git_grants_json "$fake" rw 2>/dev/null)"
 if [ "$got" = "[]" ]; then
   pass "gitfile pointing at another worktree's admin dir (gitdir back-pointer mismatch) gets no grants"
 else
@@ -85,7 +85,7 @@ fi
 
 cp -p "$gitdir/gitdir" "$tmp/gitdir.bak"
 printf '%s\n' "$tmp/elsewhere/.git" >"$gitdir/gitdir"
-got="$(agy_git_grants_json "$wt" rw)"
+got="$(agy_git_grants_json "$wt" rw 2>/dev/null)"
 cp -p "$tmp/gitdir.bak" "$gitdir/gitdir"
 if [ "$got" = "[]" ]; then
   pass "admin dir whose gitdir file does not point back at the worktree gets no grants"
@@ -101,7 +101,7 @@ printf '%s\n' "$common" >"$rogue/commondir"
 cp -p "$wt/.git" "$tmp/gitfile.bak"
 printf 'gitdir: %s\n' "$rogue" >"$wt/.git"
 rogue_seen="$(git -C "$wt" rev-parse --path-format=absolute --git-dir 2>/dev/null)"
-got="$(agy_git_grants_json "$wt" rw)"
+got="$(agy_git_grants_json "$wt" rw 2>/dev/null)"
 cp -p "$tmp/gitfile.bak" "$wt/.git"
 if [ "$rogue_seen" = "$rogue" ] && [ "$got" = "[]" ]; then
   pass "admin dir outside <common>/worktrees/ gets no grants"
@@ -115,11 +115,59 @@ relrepo="$tmp/relrepo"
 git init -q -b main "$relrepo"
 git -C "$relrepo" -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
 git -C "$relrepo" -c worktree.useRelativePaths=true worktree add -q -b r "$relrepo/.worktrees/r"
+# Written explicitly: git < 2.48 ignores the config and writes an absolute path.
+printf '%s\n' '../../../.worktrees/r/.git' >"$relrepo/.git/worktrees/r/gitdir"
 got="$(agy_git_grants_json "$relrepo/.worktrees/r" ro)"
-if [ "${got#\[\"read_file(}" != "$got" ]; then
+want="$(jq -cn --arg c "$relrepo/.git" '["read_file(\($c))"]')"
+if [ "$got" = "$want" ]; then
   pass "relative gitdir back-pointer (worktree.useRelativePaths) still gets grants"
 else
-  nope "relative back-pointer got=$got (gitdir file: $(cat "$relrepo/.git/worktrees/r/gitdir"))"
+  nope "relative back-pointer got=$got want=$want (gitdir file: $(cat "$relrepo/.git/worktrees/r/gitdir"))"
+fi
+
+# `.git` replaced by a symlink to another repo's worktree gitfile: the back-pointer
+# there matches the symlink target, so the layout check must reject the symlink.
+symwt="$tmp/sym-wt"
+mkdir -p "$symwt"
+ln -s "$other/.worktrees/o/.git" "$symwt/.git"
+got="$(agy_git_grants_json "$symwt" rw 2>"$tmp/err")"
+if [ "$got" = "[]" ] && grep -q 'admin layout was not recognized' "$tmp/err"; then
+  pass "symlinked .git pointing at another repo's worktree gitfile gets no grants (with a warning)"
+else
+  nope "symlinked .git got=$got err=$(cat "$tmp/err")"
+fi
+
+# Unrecognized layout in a real linked worktree warns; main tree / non-repo stay silent.
+printf '%s\n' "$tmp/elsewhere/.git" >"$gitdir/gitdir"
+got="$(agy_git_grants_json "$wt" rw 2>"$tmp/err")"; rc=$?
+cp -p "$tmp/gitdir.bak" "$gitdir/gitdir"
+if [ "$rc" -eq 0 ] && [ "$got" = "[]" ] && grep -q 'linked worktree but its admin layout was not recognized' "$tmp/err"; then
+  pass "linked worktree with unrecognized layout warns on stderr, exit 0 and []"
+else
+  nope "layout warning rc=$rc got=$got err=$(cat "$tmp/err")"
+fi
+agy_git_grants_json "$repo" rw >/dev/null 2>"$tmp/err"
+agy_git_grants_json "$tmp/plain-nonexistent-$$" rw >/dev/null 2>>"$tmp/err"
+if [ ! -s "$tmp/err" ]; then
+  pass "main working tree and non-repo stay silent"
+else
+  nope "unexpected stderr: $(cat "$tmp/err")"
+fi
+
+# Invalid mode is rejected, not treated as read-only.
+got="$(agy_git_grants_json "$wt" RW 2>"$tmp/err")"; rc=$?
+if [ "$rc" -ne 0 ] && [ -z "$got" ] && grep -q 'mode must be rw or ro' "$tmp/err"; then
+  pass "invalid mode fails instead of silently granting read-only"
+else
+  nope "invalid mode rc=$rc got=$got err=$(cat "$tmp/err")"
+fi
+
+# Ambient GIT_* env (e.g. from a hook) must not redirect the lookup.
+got="$(GIT_DIR="$other/.git" GIT_COMMON_DIR="$other/.git" GIT_WORK_TREE="$other" agy_git_grants_json "$wt" rw)"
+if [ "$got" = "$want_rw" ]; then
+  pass "GIT_DIR / GIT_COMMON_DIR / GIT_WORK_TREE in the environment are ignored"
+else
+  nope "GIT_* env got=$got want=$want_rw"
 fi
 
 mkdir -p "$tmp/plain"
@@ -158,7 +206,7 @@ fi
 
 printf '{"permissions":{"allow":' >"$app/settings.json"
 got="$(agy_user_allow_json 2>"$tmp/err")"; rc=$?
-if [ "$rc" -ne 0 ] && grep -q 'cannot read permissions.allow' "$tmp/err"; then
+if [ "$rc" -ne 0 ] && grep -q 'cannot read permissions.allow' "$tmp/err" && grep -qi 'parse\|unfinished\|syntax' "$tmp/err"; then
   pass "unparsable settings.json fails instead of dropping the user's allow list"
 else
   nope "unparsable settings.json rc=$rc got=$got err=$(cat "$tmp/err")"
@@ -184,8 +232,8 @@ fi
 
 # --- agy_settings_add_git_grants ---------------------------------------------
 base="$(jq -cn --arg p "$wt" '{trustedWorkspaces: [$p]}')"
-user='["command(git log)"]'
-got="$(agy_settings_add_git_grants "$base" "$user" "$wt" rw)"
+printf '{"permissions":{"allow":["command(git log)"]}}\n' >"$app/settings.json"
+got="$(agy_settings_add_git_grants "$base" "$wt" rw)"
 want="$(jq -cn --arg p "$wt" --argjson g "$want_rw" '{trustedWorkspaces: [$p], permissions: {allow: (["command(git log)"] + $g)}}')"
 if [ "$got" = "$want" ]; then
   pass "linked worktree: user allow list is kept ahead of the grants, other keys untouched"
@@ -194,7 +242,7 @@ else
 fi
 
 in='{"permissions":{"allow":["command(x)"],"deny":["write_file(*)"]}}'
-got="$(agy_settings_add_git_grants "$in" "$user" "$wt" ro)"
+got="$(agy_settings_add_git_grants "$in" "$wt" ro)"
 want="$(jq -cn --argjson g "$want_ro" '{permissions: {allow: (["command(git log)", "command(x)"] + $g), deny: ["write_file(*)"]}}')"
 if [ "$got" = "$want" ]; then
   pass "existing allow and deny in the input settings are preserved"
@@ -202,11 +250,27 @@ else
   nope "merge with existing allow/deny got=$got want=$want"
 fi
 
-got="$(agy_settings_add_git_grants "$base" "$user" "$repo" rw)"
+got="$(agy_settings_add_git_grants "$base" "$repo" rw)"
 if [ "$got" = "$base" ]; then
   pass "main working tree: settings unchanged (no allow list replacement)"
 else
   nope "main tree settings got=$got want=$base"
+fi
+
+# settings.json is read only when grants are added: unparsable fails for a linked
+# worktree, but a main working tree is unaffected.
+printf '{"permissions":{"allow":' >"$app/settings.json"
+got="$(agy_settings_add_git_grants "$base" "$wt" rw 2>/dev/null)"; rc=$?
+if [ "$rc" -ne 0 ]; then
+  pass "linked worktree with unparsable settings.json fails"
+else
+  nope "bad settings.json linked rc=$rc got=$got"
+fi
+got="$(agy_settings_add_git_grants "$base" "$repo" rw 2>&1)"; rc=$?
+if [ "$rc" -eq 0 ] && [ "$got" = "$base" ]; then
+  pass "main working tree does not read an unparsable settings.json"
+else
+  nope "bad settings.json main rc=$rc got=$got"
 fi
 
 exit "$fail"

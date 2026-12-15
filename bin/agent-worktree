@@ -399,7 +399,9 @@ if [ -n "$prompt" ] && { [ "$target_agent" = agy ] || [ "$use_tmux" = 1 ]; }; th
     exit 1
   fi
   if [ "$target_agent" = agy ]; then
-    agy_user_allow="$(agy_user_allow_json)" || exit 1
+    # A worktree is always linked, so settings.json must be readable; fail before
+    # creating anything.
+    agy_user_allow_json >/dev/null || exit 1
   fi
   session="$(agent_sanitize_tmux_session "$(basename "$main_top")_${name}")"
   agent_populate_strip_env
@@ -819,7 +821,8 @@ if [ "$target_agent" = agy ]; then
   # `--settings` avoids mutating `~/.gemini/antigravity-cli/settings.json`.
   agy_settings="$(jq -cn --arg p "$wt_path" '{trustedWorkspaces: [$p]}')"
   # Let the sandbox reach the shared git dir (see lib/agy-git-grants.sh).
-  agy_settings="$(agy_settings_add_git_grants "$agy_settings" "$agy_user_allow" "$wt_path" rw)"
+  agy_settings="$(agy_settings_add_git_grants "$agy_settings" "$wt_path" rw)" \
+    || { echo "$prog: failed to build agy --settings git grants for $wt_path" >&2; exit 1; }
   if [ "$use_tmux" = 1 ] && [ -n "${TMUX:-}" ]; then
     "${AGENT_STRIP_ENV[@]}" tmux new-session -d -s "$session" -c "$wt_path" \
       "${pane_env[@]}" bash -c 'if [ -n "$3" ]; then agy --mode accept-edits --model "$3" --settings "$4" -i "$1"; else agy --mode accept-edits --settings "$4" -i "$1"; fi; w=$(tmux display-message -p -t "$TMUX_PANE" "#{window_id}" 2>/dev/null) && tmux list-clients -F "#{client_name} #{window_id}" 2>/dev/null | while read -r c cw; do if [ "$cw" = "$w" ]; then tmux switch-client -c "$c" -t "$2" 2>/dev/null; fi; done' \

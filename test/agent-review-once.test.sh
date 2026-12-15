@@ -541,6 +541,20 @@ for so_mode in second-opinion review; do
     nope "$so_mode via agy linked worktree (rc=$rc settings=$so_settings err=$err)"
   fi
 done
+
+# Unparsable settings.json in a linked worktree: structured setup failure (exit 6),
+# agy never runs.
+printf '{"permissions":{"allow":' >"$HOME/.gemini/antigravity-cli/settings.json"
+rm -f "$tmp/so-agy-bad.argv"
+saved_repo="$repo"; repo="$so_wt"
+run_once CLAUDE_CODE_SESSION_ID=c1 AGENT_STUB_ARGV="$tmp/so-agy-bad.argv" AGENT_STUB_OUT="$so_agy_ok" -- second-opinion --model heavy "$brief"
+repo="$saved_repo"
+if [ "$rc" -eq 6 ] && [ -z "$out" ] && [ ! -e "$tmp/so-agy-bad.argv" ] \
+   && [ "$(tail -n1 <<<"$err")" = "agent-review-once: failure: setup: cannot merge git grants into agy settings (unreadable settings.json permissions.allow?)" ]; then
+  pass "agy in a linked worktree with unparsable settings.json fails with structured setup error and does not run agy"
+else
+  nope "bad settings.json rc=$rc out=$out err=$err"
+fi
 rm -f "$HOME/.gemini/antigravity-cli/settings.json"
 git -C "$repo" worktree remove --force "$so_wt"
 

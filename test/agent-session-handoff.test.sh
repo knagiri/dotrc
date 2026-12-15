@@ -761,6 +761,34 @@ if [ "$rc" -eq 0 ] \
 else
   nope "--launch agy linked worktree settings (rc=$rc got=$wt_agy_settings want=$want_wt_agy err=$err)"
 fi
+
+# Unparsable settings.json in a linked worktree: launching would drop the user's
+# allow list, so the launch aborts (handoff stays saved) before tmux and mark-done.
+printf '{"permissions":{"allow":' >"$agy_app/settings.json"
+aq_bad_log="$tmp/aq-bad.log"; : >"$aq_bad_log"
+rm -f "$tmp/tmux-bad.argv"
+run_handoff \
+  TMUX_STUB_HAS=1 TMUX_STUB_ARGV="$tmp/tmux-bad.argv" AQ_STUB_LOG="$aq_bad_log" \
+  -- --no-llm --launch --to agy --mark-done "$gid"
+if [ "$rc" -ne 0 ] \
+   && grep -q 'unreadable agy settings.json or failed to build --settings git grants (handoff saved at' <<<"$err" \
+   && [ ! -s "$tmp/tmux-bad.argv" ] && [ ! -s "$aq_bad_log" ]; then
+  pass "--launch agy in a linked worktree aborts on unparsable settings.json: no tmux, no mark-done"
+else
+  nope "--launch agy bad settings.json (rc=$rc err=$err tmux=$(cat "$tmp/tmux-bad.argv" 2>/dev/null) aq=$(cat "$aq_bad_log"))"
+fi
+
+# Main checkout needs no grants, so the same bad settings.json must not block it.
+rm -f "$tmp/tmux-bad-main.argv"
+run_handoff \
+  TMUX_STUB_HAS=1 TMUX_STUB_ARGV="$tmp/tmux-bad-main.argv" \
+  CLAUDE_CODE_SESSION_ID="$cid" TMUX_PANE=%3 \
+  -- --no-llm --launch --to agy "$cid"
+if [ "$rc" -eq 0 ] && grep -qx -- 'agy' "$tmp/tmux-bad-main.argv" && ! grep -qx -- '--settings' "$tmp/tmux-bad-main.argv"; then
+  pass "--launch agy in the main checkout ignores an unparsable settings.json"
+else
+  nope "--launch agy main checkout with bad settings.json (rc=$rc err=$err)"
+fi
 rm -f "$agy_app/settings.json"
 
 # Immediate pane exit must fail and MUST NOT run --mark-done.

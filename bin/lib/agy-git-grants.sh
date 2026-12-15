@@ -40,10 +40,13 @@ agy_user_allow_json() {
     echo '[]'
     return 0
   fi
-  if ! jq -ce '(.permissions.allow // []) | if type == "array" then . else error("not an array") end' "$file" 2>/dev/null; then
-    echo "agy-git-grants: cannot read permissions.allow (array) from $file" >&2
+  local out err
+  if ! out="$(jq -ce '(.permissions.allow // []) | if type == "array" then . else error("not an array") end' "$file" 2>&1)"; then
+    err="${out//$'\n'/ }"
+    echo "agy-git-grants: cannot read permissions.allow (array) from $file: $err" >&2
     return 1
   fi
+  printf '%s\n' "$out"
 }
 
 # agy_git_grants_json <dir> <rw|ro> -- prints a compact JSON array of
@@ -57,7 +60,9 @@ agy_user_allow_json() {
 # earlier sandboxed session could have rewritten. Grants are emitted only for
 # the layout `git worktree add` creates: the admin dir is
 # `<common>/worktrees/<name>` and its `gitdir` file points back at this
-# worktree's `.git`. Anything else yields `[]`.
+# worktree's `.git` (a regular file, not a symlink). Anything else yields `[]`;
+# for a linked worktree that warns on stderr. Returns 1 for a mode other than
+# rw / ro.
 #
 # The admin dir is granted whole: git replaces its files through `<file>.lock`
 # + rename, so per-file grants fail with "Unable to create .../index.lock"
@@ -65,17 +70,35 @@ agy_user_allow_json() {
 # there, but it adds no new reach: the worktree's own `.git` file is inside the
 # writable workspace, so the sandbox can already point git anywhere.
 agy_git_grants_json() {
-  local dir="$1" mode="$2" top common gitdir back
-  top="$(env -u GIT_DIR -u GIT_COMMON_DIR -u GIT_WORK_TREE git -C "$dir" rev-parse --show-toplevel 2>/dev/null)" \
-    && common="$(env -u GIT_DIR -u GIT_COMMON_DIR -u GIT_WORK_TREE git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" \
-    && gitdir="$(env -u GIT_DIR -u GIT_COMMON_DIR -u GIT_WORK_TREE git -C "$dir" rev-parse --path-format=absolute --git-dir 2>/dev/null)" \
+  local dir="$1" mode="$2" top common gitdir back g="env -u GIT_DIR -u GIT_COMMON_DIR -u GIT_WORK_TREE"
+  case "$mode" in
+    rw | ro) ;;
+    *)
+      echo "agy-git-grants: mode must be rw or ro (got: $mode)" >&2
+      return 1
+      ;;
+  esac
+  # Non-repo, or main working tree (common == gitdir): nothing to grant, silently.
+  top="$($g git -C "$dir" rev-parse --show-toplevel 2>/dev/null)" \
+    && common="$($g git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" \
+    && gitdir="$($g git -C "$dir" rev-parse --path-format=absolute --git-dir 2>/dev/null)" \
     && [ "$common" != "$gitdir" ] \
+    || { echo '[]'; return 0; }
+  # A linked worktree: from here on an unrecognized layout is reported. The
+  # worktree's `.git` must be a regular file (not a symlink, which would let the
+  # back-pointer comparison resolve into another repo).
+  if [ ! -L "$top/.git" ] && [ -f "$top/.git" ] \
     && [ "$(dirname "$gitdir")" = "$common/worktrees" ] \
     && back="$(cat "$gitdir/gitdir" 2>/dev/null)" && [ -n "$back" ] \
     && { [ "${back#/}" != "$back" ] || back="$gitdir/$back"; } \
     && back="$(realpath -e "$back" 2>/dev/null)" \
-    && [ "$back" = "$(realpath -e "$top/.git" 2>/dev/null)" ] \
-    || { echo '[]'; return 0; }
+    && [ "$back" = "$(realpath -e "$top" 2>/dev/null)/.git" ]; then
+    :
+  else
+    echo "agy-git-grants: $dir is a linked worktree but its admin layout was not recognized; no git grants" >&2
+    echo '[]'
+    return 0
+  fi
   jq -cn --arg c "$common" --arg g "$gitdir" --arg m "$mode" '
     ["read_file(\($c))"]
     + (if $m == "rw" then
@@ -84,15 +107,18 @@ agy_git_grants_json() {
        else [] end)'
 }
 
-# agy_settings_add_git_grants <settings-json> <user-allow-json> <dir> <rw|ro> --
-# prints <settings-json> with the git grants for <dir> appended to
-# `permissions.allow`. When grants are added, <user-allow-json> (from
-# agy_user_allow_json) is prepended so the user's allow list survives the
-# replacement. When <dir> needs no grants, <settings-json> is printed unchanged
-# (re-serialized compactly by jq).
+# agy_settings_add_git_grants <settings-json> <dir> <rw|ro> -- prints
+# <settings-json> with the git grants for <dir> appended to `permissions.allow`.
+# When grants are added, the user's allow list (agy_user_allow_json) is read and
+# prepended so it survives the replacement; an unreadable settings.json then
+# returns 1. When <dir> needs no grants, settings.json is not read and
+# <settings-json> is printed unchanged (re-serialized compactly by jq).
 agy_settings_add_git_grants() {
-  local settings="$1" user_allow="$2" dir="$3" mode="$4" grants
+  local settings="$1" dir="$2" mode="$3" grants user_allow='[]'
   grants="$(agy_git_grants_json "$dir" "$mode")" || return 1
+  if [ "$grants" != '[]' ]; then
+    user_allow="$(agy_user_allow_json)" || return 1
+  fi
   jq -c --argjson u "$user_allow" --argjson g "$grants" '
     if $g == [] then .
     else .permissions.allow = ($u + (.permissions.allow // []) + $g) end' <<<"$settings"

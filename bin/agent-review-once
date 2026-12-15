@@ -42,10 +42,11 @@ set -euo pipefail
 #     agy second-opinion:    --sandbox --disable-slash-commands --settings
 #                            denying write_file(*), mcp(*), and mutating or
 #                            side-effecting commands (same search_web caveat)
-#     agy (both modes), when the work dir is a linked worktree: the --settings
-#                            also allow read_file(<shared git dir>) (merged
-#                            with settings.json's allow list), since the
-#                            sandbox cannot otherwise see it and git fails
+#     agy (both modes), when the work dir is a linked worktree: the common
+#                            run_agent path adds read_file(<shared git dir>)
+#                            to the --settings allow (merged with settings.json's
+#                            allow list) so read-only git (second-opinion) can
+#                            read it; review mode still denies command(*)
 # - On any detected failure (exit 1-7), stdout is empty and stderr ends with one
 #   structured line: `agent-review-once: failure: <kind>: <message>`.
 #
@@ -401,9 +402,8 @@ run_agent() {
     fi
     # In a linked worktree the --sandbox cannot see the shared git dir; grant
     # read-only access to it (see lib/agy-git-grants.sh). write_file stays denied.
-    local agy_user_allow
-    agy_user_allow="$(agy_user_allow_json)" || fail 6 setup "cannot read agy settings.json permissions.allow"
-    agy_ro_settings="$(agy_settings_add_git_grants "$agy_ro_settings" "$agy_user_allow" "$work_dir" ro)"
+    agy_ro_settings="$(agy_settings_add_git_grants "$agy_ro_settings" "$work_dir" ro)" \
+      || fail 6 setup "cannot merge git grants into agy settings (unreadable settings.json permissions.allow?)"
     local prompt_size prompt_arg
     prompt_size="$(wc -c <"$prompt_file")"
     if [ "$prompt_size" -le "$max_arg_bytes" ]; then
