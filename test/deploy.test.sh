@@ -470,8 +470,14 @@ printf '{"permissions":{}}\n' >"$arepo/dot/agy-cli/settings.json"
 cp "$src" "$arepo/bin/deploy.sh"
 cp "$here/../bin/lib/agy-rules-sync.sh" "$arepo/bin/lib/agy-rules-sync.sh"
 cp "$here/../bin/lib/agy-skills-sync.sh" "$arepo/bin/lib/agy-skills-sync.sh"
-chmod +x "$arepo/bin/deploy.sh"
+cp "$here/../bin/dotrc-settings-sync" "$arepo/bin/dotrc-settings-sync"
+chmod +x "$arepo/bin/deploy.sh" "$arepo/bin/dotrc-settings-sync"
 arepo="$(cd "$arepo" && pwd -P)"
+# dotrc-settings-sync resolves the common file from the checkout's main working
+# tree, so the fixture is a git checkout.
+git -C "$arepo" init -q -b main
+git -C "$arepo" add -A
+git -C "$arepo" commit -q -m init
 
 home_k="$sandbox/home_k"; mkdir -p "$home_k/.gemini/antigravity-cli/brain"
 run "$arepo/bin/deploy.sh" "$home_k"
@@ -484,9 +490,15 @@ check "dot/agent/AGENTS.md links into both ~/.claude and ~/.gemini/config, with 
 check "dot/gemini-config and dot/agy-cli merge-link without replacing runtime dirs or creating dotfiles" \
   "$(if links_to "$home_k/.gemini/config/agents" "$arepo/dot/gemini-config/agents" \
        && links_to "$home_k/.gemini/config/hooks.json" "$arepo/dot/gemini-config/hooks.json" \
-       && links_to "$home_k/.gemini/antigravity-cli/settings.json" "$arepo/dot/agy-cli/settings.json" \
        && [ -d "$home_k/.gemini/antigravity-cli/brain" ] \
        && [ ! -e "$home_k/.gemini-config" ] && [ ! -e "$home_k/.agy-cli" ]
+     then echo 0; else echo 1; fi)"
+# settings.json under agy-cli is the exception: it is generated, not linked
+# (Case N covers migration and sync).
+check "agy-cli/settings.json is a regular file holding the common settings, not a symlink" \
+  "$(if [ -f "$home_k/.gemini/antigravity-cli/settings.json" ] \
+       && [ ! -L "$home_k/.gemini/antigravity-cli/settings.json" ] \
+       && [ "$(jq -cS . "$home_k/.gemini/antigravity-cli/settings.json" 2>/dev/null)" = '{"permissions":{}}' ]
      then echo 0; else echo 1; fi)"
 check "shared rules are synced to ~/.gemini/config/rules with trigger frontmatter, excluding claude-settings.md" \
   "$(if [ -f "$home_k/.gemini/config/rules/shared.md" ] \
@@ -735,5 +747,117 @@ check "a missing dotrc-config.sh helper reports the skip on stderr and exits 0" 
        && grep -qF "not found; skipped creating dotrc/config" "$stderr_m_nohelper" \
        && [ -L "$home_m_nohelper/.example" ]
      then echo 0; else echo 1; fi)"
+
+# --- Case N: agy settings.json is migrated and synced, never linked ----------
+# deploy.sh hands ~/.gemini/antigravity-cli/settings.json to
+# `dotrc-settings-sync migrate agy`. A live file left by an older deploy (a
+# symlink into the checkout) or written by agy itself (a real file with keys
+# the common file lacks) must end up a real file holding common + those keys,
+# and keep them across re-runs and common changes. All values are fixtures.
+if command -v jq >/dev/null 2>&1 && command -v flock >/dev/null 2>&1; then
+  nrepo="$sandbox/nrepo"
+  mkdir -p "$nrepo/bin" "$nrepo/rc" "$nrepo/dot/example" "$nrepo/dot/agy-cli"
+  : >"$nrepo/rc/bashrc"
+  : >"$nrepo/dot/example/file"
+  printf '{"permissions":{"allow":["Bash(example-a *)"],"deny":["Bash(example-x *)"]}}\n' \
+    >"$nrepo/dot/agy-cli/settings.json"
+  cp "$src" "$nrepo/bin/deploy.sh"
+  cp "$here/../bin/dotrc-settings-sync" "$nrepo/bin/dotrc-settings-sync"
+  chmod +x "$nrepo/bin/deploy.sh" "$nrepo/bin/dotrc-settings-sync"
+  nrepo="$(cd "$nrepo" && pwd -P)"
+  git -C "$nrepo" init -q -b main
+  git -C "$nrepo" add -A
+  git -C "$nrepo" commit -q -m init
+  nlive() { printf '%s\n' "$1/.gemini/antigravity-cli/settings.json"; }
+  is_real() { [ -f "$1" ] && [ ! -L "$1" ]; }
+
+  # N1: a symlink left by the old deploy becomes a real file with the common content.
+  home_n1="$sandbox/home_n1"; mkdir -p "$home_n1/.gemini/antigravity-cli"
+  ln -s "$nrepo/dot/agy-cli/settings.json" "$(nlive "$home_n1")"
+  run "$nrepo/bin/deploy.sh" "$home_n1"; rc_n1=$?
+  check "an old settings.json symlink is replaced by a real file with the common settings" \
+    "$(if [ "$rc_n1" -eq 0 ] && is_real "$(nlive "$home_n1")" \
+         && [ "$(jq -cS . "$(nlive "$home_n1")")" = "$(jq -cS . "$nrepo/dot/agy-cli/settings.json")" ]
+       then echo 0; else echo 1; fi)"
+
+  # N2: a real live file with a tool-written key keeps it, and the overlay is
+  # printed on stdout for review.
+  home_n2="$sandbox/home_n2"; mkdir -p "$home_n2/.gemini/antigravity-cli"
+  printf '{"permissions":{"allow":["Bash(example-a *)"],"deny":["Bash(example-x *)"]},"trustedWorkspaces":["/example/ws"]}\n' \
+    >"$(nlive "$home_n2")"
+  sandboxed "$home_n2" "$nrepo/bin/deploy.sh" >"$sandbox/n2.out" 2>"$sandbox/n2.err"; rc_n2=$?
+  check "a real live file keeps its tool-written key after migration, and the overlay is shown on stdout" \
+    "$(if [ "$rc_n2" -eq 0 ] && is_real "$(nlive "$home_n2")" \
+         && jq -e '.trustedWorkspaces == ["/example/ws"] and .permissions.allow == ["Bash(example-a *)"]' \
+              "$(nlive "$home_n2")" >/dev/null \
+         && grep -qF '/example/ws' "$sandbox/n2.out"
+       then echo 0; else echo 1; fi)"
+
+  # A common change reaches live on the next deploy (sync path), and the
+  # tool-written key survives it.
+  printf '{"permissions":{"allow":["Bash(example-a *)","Bash(example-b *)"],"deny":["Bash(example-x *)"]}}\n' \
+    >"$nrepo/dot/agy-cli/settings.json"
+  git -C "$nrepo" commit -q -am common-change
+  run "$nrepo/bin/deploy.sh" "$home_n2"; rc_n2b=$?
+  check "a re-run brings a common change into live and keeps the tool-written key" \
+    "$(if [ "$rc_n2b" -eq 0 ] && is_real "$(nlive "$home_n2")" \
+         && jq -e '.trustedWorkspaces == ["/example/ws"] and (.permissions.allow | index("Bash(example-b *)"))' \
+              "$(nlive "$home_n2")" >/dev/null
+       then echo 0; else echo 1; fi)"
+
+  # N3: a failing dotrc-settings-sync is reported, live is left as it was, and
+  # the rest of deploy.sh still runs. The stub never forwards to the real script.
+  nfail="$sandbox/nfail"
+  mkdir -p "$nfail/bin" "$nfail/rc" "$nfail/dot/example" "$nfail/dot/agy-cli"
+  : >"$nfail/rc/bashrc"
+  : >"$nfail/dot/example/file"
+  printf '{"permissions":{}}\n' >"$nfail/dot/agy-cli/settings.json"
+  cp "$src" "$nfail/bin/deploy.sh"
+  printf '#!/bin/sh\necho "$*" >>"$(dirname "$0")/sync.calls"\nexit 1\n' >"$nfail/bin/dotrc-settings-sync"
+  chmod +x "$nfail/bin/deploy.sh" "$nfail/bin/dotrc-settings-sync"
+  nfail="$(cd "$nfail" && pwd -P)"
+  home_n3="$sandbox/home_n3"; mkdir -p "$home_n3/.gemini/antigravity-cli"
+  printf '{"example":"kept"}\n' >"$(nlive "$home_n3")"
+  run_capture_stderr "$nfail/bin/deploy.sh" "$home_n3" "$sandbox/n3.err"; rc_n3=$?
+  check "a failing migrate is reported on stderr, leaves live as it was, and deploy continues" \
+    "$(if [ "$rc_n3" -eq 0 ] && [ "$(cat "$nfail/bin/sync.calls" 2>/dev/null)" = 'migrate agy' ] \
+         && grep -qF 'dotrc-settings-sync migrate agy failed' "$sandbox/n3.err" \
+         && is_real "$(nlive "$home_n3")" && [ "$(cat "$(nlive "$home_n3")")" = '{"example":"kept"}' ] \
+         && [ -L "$home_n3/.example" ]
+       then echo 0; else echo 1; fi)"
+
+  # N4: a missing dotrc-settings-sync is reported, and settings.json is still not linked.
+  rm -f "$nfail/bin/dotrc-settings-sync"
+  home_n4="$sandbox/home_n4"; mkdir -p "$home_n4"
+  run_capture_stderr "$nfail/bin/deploy.sh" "$home_n4" "$sandbox/n4.err"; rc_n4=$?
+  check "a missing dotrc-settings-sync is reported on stderr and settings.json is not linked" \
+    "$(if [ "$rc_n4" -eq 0 ] && grep -qF 'dotrc-settings-sync missing or not executable' "$sandbox/n4.err" \
+         && [ ! -e "$(nlive "$home_n4")" ] && [ ! -L "$(nlive "$home_n4")" ] && [ -L "$home_n4/.example" ]
+       then echo 0; else echo 1; fi)"
+
+  # Control: without the skip entry, the merge-link loop links settings.json
+  # (the migrate that follows then turns that symlink into a real file, so the
+  # control removes the migrate call too and looks at the link alone).
+  mutate_bad_n=0
+  mutate_file "$nrepo/bin/deploy.sh" "$nrepo/bin/deploy-linkall.sh" \
+    '/^MergeLinkSkip\["agy-cli\/settings.json"\]=1$/d; s|^elif ! "${REPO_DIR}/bin/dotrc-settings-sync" migrate agy; then$|elif false; then|' \
+    || { echo "  mutant deploy-linkall.sh: $mutate_err"; mutate_bad_n=1; }
+  chmod +x "$nrepo/bin/deploy-linkall.sh"
+  check "the link-all control really differs from deploy.sh" "$mutate_bad_n"
+  home_n5="$sandbox/home_n5"; mkdir -p "$home_n5"
+  run "$nrepo/bin/deploy-linkall.sh" "$home_n5"
+  check "control: without the skip entry, settings.json would be linked into the checkout" \
+    "$(if links_to "$(nlive "$home_n5")" "$nrepo/dot/agy-cli/settings.json"; then echo 0; else echo 1; fi)"
+  mutate_file "$nrepo/bin/deploy.sh" "$nrepo/bin/deploy-nomigrate.sh" \
+    's|^elif ! "${REPO_DIR}/bin/dotrc-settings-sync" migrate agy; then$|elif false; then|' \
+    || { echo "  mutant deploy-nomigrate.sh: $mutate_err"; mutate_bad_n=1; }
+  chmod +x "$nrepo/bin/deploy-nomigrate.sh"
+  home_n6="$sandbox/home_n6"; mkdir -p "$home_n6"
+  run "$nrepo/bin/deploy-nomigrate.sh" "$home_n6"
+  check "control: without the migrate call, a fresh home gets no settings.json" \
+    "$(if [ ! -e "$(nlive "$home_n6")" ] && [ ! -L "$(nlive "$home_n6")" ]; then echo 0; else echo 1; fi)"
+else
+  echo "skip: jq or flock not available; agy settings migration not exercised"
+fi
 
 exit "$fail"

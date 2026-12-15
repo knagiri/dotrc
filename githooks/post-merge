@@ -1,5 +1,16 @@
 #!/bin/sh
-# post-merge: rebuild bin/agent-queue when the merge changed src/agent-queue.
+# post-merge: sync tool-writable settings, then rebuild bin/agent-queue when
+# the merge changed src/agent-queue.
+#
+# Settings sync: runs `bin/dotrc-settings-sync sync --if-migrated all` so a
+# change to the tracked common settings reaches the live files. It runs only in
+# the main working tree (--git-dir equals --git-common-dir) while the current
+# branch is the default branch (origin/HEAD); a merge in a linked worktree or on
+# another branch runs nothing. Targets that are not migrated yet are skipped by
+# --if-migrated (migration is deploy.sh's job). Skipped silently where
+# bin/dotrc-settings-sync does not exist; when origin/HEAD is not set it says so
+# on stderr. A failed sync is reported on stderr and the agent-queue part below
+# still runs.
 #
 # bin/agent-queue is a gitignored build of src/agent-queue (and bin/claude-queue
 # is its compat symlink created by `make build`), so a merge (and so
@@ -21,6 +32,27 @@ set -u
 
 top="$(git rev-parse --show-toplevel)" || exit 0
 
+# --- settings sync -----------------------------------------------------------
+# Run in a subshell so its unset of git env vars and its early exits stay local.
+(
+    git_dir="$(git rev-parse --path-format=absolute --git-dir)" || exit 0
+    common_dir="$(git rev-parse --path-format=absolute --git-common-dir)" || exit 0
+    [ "$git_dir" = "$common_dir" ] || exit 0
+    sync_bin="$top/bin/dotrc-settings-sync"
+    [ -x "$sync_bin" ] || exit 0
+    branch="$(git symbolic-ref --quiet --short HEAD)" || exit 0
+    if ! default="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD)"; then
+        echo "post-merge: origin/HEAD is not set; settings sync skipped. Set it with: git remote set-head origin --auto" >&2
+        exit 0
+    fi
+    [ "$branch" = "${default#origin/}" ] || exit 0
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX
+    if ! "$sync_bin" sync --if-migrated all; then
+        echo "post-merge: settings sync failed (see above); the merge itself completed. Fix and rerun: $sync_bin sync --if-migrated all" >&2
+    fi
+)
+
+# --- agent-queue rebuild -----------------------------------------------------
 # A merge records the pre-merge HEAD in ORIG_HEAD. If it is missing anyway,
 # rebuilding is the safe side: an unneeded build costs time, a skipped one
 # leaves a stale binary.

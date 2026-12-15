@@ -57,8 +57,11 @@ grep -v '^\[ -d "\$top/src/agent-queue" \] || exit 0$' "$hook" >"$mut/nosrcdir"
 # Range mutants: only the last commit, and the wrong merge parent.
 sed 's|git diff --quiet ORIG_HEAD HEAD |git diff --quiet HEAD~1 HEAD |' "$hook" >"$mut/lastcommit"
 sed 's|git diff --quiet ORIG_HEAD HEAD |git diff --quiet HEAD^2 HEAD |' "$hook" >"$mut/wrongparent"
+# Settings-sync guards: the main-working-tree check and the default-branch check.
+grep -v '^    \[ "\$git_dir" = "\$common_dir" \] || exit 0$' "$hook" >"$mut/nowtguard"
+grep -v '^    \[ "\$branch" = "\${default#origin/}" \] || exit 0$' "$hook" >"$mut/nobranchguard"
 chmod +x "$mut"/*
-for m in nodiff nogo nounset nosrcdir lastcommit wrongparent; do
+for m in nodiff nogo nounset nosrcdir lastcommit wrongparent nowtguard nobranchguard; do
   check "mutant '$m' really differs from the hook" \
     "$(if ! cmp -s "$hook" "$mut/$m"; then echo 0; else echo 1; fi)"
 done
@@ -190,7 +193,96 @@ s_worktree() {
   [ "$top" = "$wt" ] && echo yes || echo "no: top=$top"
 }
 
+# --- settings sync scenarios ---------------------------------------------------
+# new_sync_case is new_case plus a committed bin/dotrc-settings-sync stub. The
+# stub only appends its arguments to $SYNC_LOG and exits $SYNC_RC; it never
+# forwards to the real script, so no live settings file is touched. The
+# positive case below shows the hook's call lands in the stub.
+new_sync_case() {
+  local pair seed
+  pair="$(new_case "$1" "$2")"
+  seed="${pair% *}"
+  mkdir -p "$seed/bin"
+  printf '#!/bin/sh\necho "$*" >>"$SYNC_LOG"\nexit "${SYNC_RC:-0}"\n' >"$seed/bin/dotrc-settings-sync"
+  chmod +x "$seed/bin/dotrc-settings-sync"
+  git -C "$seed" add bin/dotrc-settings-sync
+  git -C "$seed" commit -q -m sync-stub
+  git -C "$seed" push -q origin HEAD:main
+  git -C "${pair#* }" pull -q --no-edit >/dev/null 2>&1
+  rm -f "${pair#* }.sync.log"
+  printf '%s' "$pair"
+}
+sync_log() { if [ -f "$1.sync.log" ]; then cat "$1.sync.log"; else echo none; fi; }
+
+# Main working tree on the default branch: one sync call with --if-migrated.
+s_sync_main() {
+  read -r seed work < <(new_sync_case "sync-main-$1" "$2")
+  push_change "$seed" docs/readme.md
+  pull_in "$work" "$stubs:$PATH" SYNC_LOG="$work.sync.log"
+  sync_log "$work"
+}
+
+# Main working tree on a branch other than the default: no sync.
+s_sync_side_branch() {
+  read -r seed work < <(new_sync_case "sync-side-$1" "$2")
+  git -C "$work" switch -q -c side
+  push_change "$seed" docs/readme.md
+  git -C "$work" fetch -q origin
+  env SYNC_LOG="$work.sync.log" PATH="$stubs:$PATH" "$git_bin" -C "$work" merge -q --no-edit origin/main \
+    >/dev/null 2>&1
+  sync_log "$work"
+}
+
+# A linked worktree with the default branch checked out (the main working tree
+# is moved to another branch to free it): no sync. Only the main-working-tree
+# guard can stop this one, since the branch guard passes.
+s_sync_linked() {
+  read -r seed work < <(new_sync_case "sync-wt-$1" "$2")
+  git -C "$work" switch -q -c side
+  local wt="$tmp/sync-wt-$1/linked"
+  git -C "$work" worktree add -q "$wt" main
+  push_change "$seed" docs/readme.md
+  git -C "$work" fetch -q origin
+  env SYNC_LOG="$wt.sync.log" PATH="$stubs:$PATH" "$git_bin" -C "$wt" merge -q --no-edit origin/main \
+    >/dev/null 2>&1
+  [ "$(git -C "$wt" rev-parse HEAD)" = "$(git -C "$seed" rev-parse HEAD)" ] || { echo "merge did not land"; return; }
+  sync_log "$wt"
+}
+
 # --- the hook under test -----------------------------------------------------
+r="$(s_sync_main real "$hook")"
+check "on the default branch of the main working tree, the hook runs sync --if-migrated all once ($r)" \
+  "$(if [ "$r" = "sync --if-migrated all" ]; then echo 0; else echo 1; fi)"
+r="$(s_sync_side_branch real "$hook")"
+check "on another branch of the main working tree, sync is not called ($r)" \
+  "$(if [ "$r" = none ]; then echo 0; else echo 1; fi)"
+r="$(s_sync_linked real "$hook")"
+check "in a linked worktree on the default branch, sync is not called ($r)" \
+  "$(if [ "$r" = none ]; then echo 0; else echo 1; fi)"
+
+# A failing sync: the merge lands, stderr says so, and the agent-queue rebuild
+# still runs.
+read -r seed work < <(new_sync_case sync-fail "$hook")
+push_change "$seed" src/agent-queue/main.go
+pull_in "$work" "$stubs:$PATH" SYNC_LOG="$work.sync.log" SYNC_RC=1
+check "a failed sync leaves the merge in place, is reported on stderr, and make still runs" \
+  "$(if [ "$(git -C "$work" rev-parse HEAD)" = "$(git -C "$seed" rev-parse HEAD)" ] \
+       && [ "$(sync_log "$work")" = "sync --if-migrated all" ] \
+       && grep -qF 'post-merge: settings sync failed' "$work.err" \
+       && [ "$(calls "$work")" = 1 ]
+     then echo 0; else echo 1; fi)"
+
+# origin/HEAD unset: the default branch is unknown, so no sync, with a note.
+read -r seed work < <(new_sync_case sync-nohead "$hook")
+# followRemoteHEAD=never: otherwise git 2.48+ fetch recreates origin/HEAD.
+git -C "$work" config remote.origin.followRemoteHEAD never
+git -C "$work" remote set-head origin -d
+push_change "$seed" docs/readme.md
+pull_in "$work" "$stubs:$PATH" SYNC_LOG="$work.sync.log"
+check "without origin/HEAD, sync is not called and stderr says so" \
+  "$(if [ "$(sync_log "$work")" = none ] && grep -qF 'origin/HEAD is not set' "$work.err"
+     then echo 0; else echo 1; fi)"
+
 check "docs-only pull does not call make" \
   "$(if [ "$(s_docs_only real "$hook")" = 0 ]; then echo 0; else echo 1; fi)"
 r="$(s_src_ff real "$hook")"
@@ -253,5 +345,11 @@ check "control: diffing against the wrong merge parent calls make for a local-on
 check "control: without unsetting GIT_DIR, the worktree build sees the wrong top" \
   "$(if [ "$(s_worktree nounset "$mut/nounset")" = "no: top=$tmp/wt-nounset/linked/src/agent-queue" ]
      then echo 0; else echo 1; fi)"
+r="$(s_sync_linked nowtguard "$mut/nowtguard")"
+check "control: without the main-working-tree guard, a linked worktree merge calls sync ($r)" \
+  "$(if [ "$r" = "sync --if-migrated all" ]; then echo 0; else echo 1; fi)"
+r="$(s_sync_side_branch nobranchguard "$mut/nobranchguard")"
+check "control: without the default-branch guard, a merge on another branch calls sync ($r)" \
+  "$(if [ "$r" = "sync --if-migrated all" ]; then echo 0; else echo 1; fi)"
 
 exit "$fail"
