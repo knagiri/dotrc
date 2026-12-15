@@ -107,7 +107,7 @@ expect "branch: submodule checkout -> ask" ask "$bm/smod" "git switch -c foo"
 reason="$(jq -n --arg c "git switch -c foo" --arg d "$bm" '{tool_name:"Bash",tool_input:{command:$c},cwd:$d}' \
   | "$src" | jq -r '.hookSpecificOutput.permissionDecisionReason')"
 case "$reason" in
-  *"main working tree"*"一手の修正"*delegate-to-worktree*claude-worktree*"main checkout での作業を名指ししたときだけ"*"この場で"*"場所の許可ではない"*"worktree へ移らせる"*) echo "ok: branch: ask reason names delegation and main-only approval" ;;
+  *"main working tree"*"一手の修正"*"会話として詰め"*delegate-to-worktree*"担い手に明示指定されたときだけ claude-worktree"*"main checkout での作業を名指ししたときだけ"*"この場で"*"場所の許可ではない"*"worktree へ移らせる"*) echo "ok: branch: ask reason names delegation and main-only approval" ;;
   *) echo "FAIL: branch: ask reason: $reason"; fail=1 ;;
 esac
 
