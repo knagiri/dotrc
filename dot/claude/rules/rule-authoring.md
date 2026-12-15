@@ -149,7 +149,8 @@ test / hook / allowlist である。harness を足す PR では、題材にな�
 
 ### 常時ロードの rule や SKILL.md を肥大化させない
 
-`doc-authoring.md` の文体制限（太字・箇条書きの抑制等）は agent 向け指示文書には当てないが、
+`doc-authoring.md` の文体制限（太字・箇条書きの抑制等）は agent 向け指示文書には当てないが
+（`japanese-writing.md` は当てる）、
 **コンテキスト固定費の観点で「書きすぎ」は抑える**。`paths` 無しの常時ロード rule は全セッション・
 全 subagent の毎リクエストに乗算され、頻繁に呼ばれる SKILL.md の肥大化は読込一発でコンテキストを
 200k tokens 超へ押し上げる。
