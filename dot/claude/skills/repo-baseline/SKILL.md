@@ -36,10 +36,7 @@ doc の役割分担は `~/.claude/rules/repo-docs.md` が正典で、この skil
 | bot approve（任意） | 入れるかはユーザーが選ぶ | 入れない repo では agent の PR は auto-merge 待ちのまま止まり、人間が approve か bypass merge で merge する。入れるなら GitHub App・approve 用 Environment と secret・`workflow_dispatch` の approve workflow・`gh-request-approval` の設定ファイルを人間が手作業で用意する（agent は設定しない）。仕組みと前提は `bin/gh-request-approval` のヘッダ、dotrc の実例は `.github/workflows/approve-agent-pr.yml`、設計は `docs/design/gh-wrappers.md`「`gh-request-approval`」（パスは dotrc の checkout 内） |
 | CI | 言語に合わせた lint + test の GitHub Actions。テスト対象が無くても空に近い workflow を置く | |
 | CD | deploy 先があれば方針を design doc に書く（実装はしない）。無ければ「CD 無し」と書く | 決めた結果として残すため |
-| main への直接 commit の早期検出 | dotrc の `githooks/pre-commit` を設定の hook（`hook.dotrc-main-guard.*`）で入れ、`.git/hooks/pre-commit` の symlink も残す | ruleset はサーバー側で塞ぐが、agent が気づくのは push で弾かれた時点になる。手元の hook なら commit した時点で気づかせられる。symlink は設定の hook を無視する古い Git からの commit のため |
-| push 前の確認 | `dotrc.prePush` に repo が決めたコマンドを書き、設定の hook（`hook.dotrc-pre-push.*`）で push 前に実行する。`dotrc.preCommit` は任意 | 何を通すかは repo の取り決めで、skill にテスト等を列挙しないため。repo の hook が同じ確認を既に回しているなら書かない |
-| worktree の seed | 委譲先が無いと動けない gitignore 済みのパスを `dotrc.worktreeSeed` に書く | `agent-worktree` が新しい worktree へコピーする |
-| thread の resolve 必須（推奨） | ruleset の `required_review_thread_resolution: true` | 未対応の review thread を残したまま merge されるのを GitHub 側でも止める。必須にはしない |
+| main への直接 commit の早期検出 | その clone の `.git/hooks/pre-commit` に dotrc の `githooks/pre-commit` を symlink する | ruleset はサーバー側で塞ぐが、agent が気づくのは push で弾かれた時点になる。手元の hook なら commit した時点で気づかせられる |
 
 ## 手順
 
@@ -140,63 +137,19 @@ repo の言語に合わせた lint と test の workflow を `.github/workflows/
 無ければ、checkout だけの空に近い workflow でよい。CD は baseline の表のとおり design doc に
 方針か「CD 無し」を書く。
 
-### 6. hook と dotrc 設定
+### 6. pre-commit hook
 
-`.git/` は git 管理外なので、GitHub 側の設定とは別に clone ごとに入れる。設定は共有の git dir の
-`.git/config` に入り、main checkout と全 worktree に効く。人の push・commit でも走るので、他の項目と
-同じく差分（書くキーと値）を提示し、承認された項目だけを書く。`dotrc.*` と `hook.dotrc-*` を書くのは
-この手順だけにしておくと、委譲先が書き換えて人の push まで変えることを防げる。仕組みと Git の
-バージョンの前提は dotrc の `docs/design/repo-hooks.md`。
-
-```
-dotrc="$(dirname "$(dirname "$(dirname "$(readlink -f ~/.claude/skills)")")")"
-git hook list pre-commit; echo "rc=$?"   # 129 なら設定の hook に未対応の Git
-git hook list pre-push                    # 既にある hook（hookdir・hook manager）を見る
-git config --local --get-regexp '^(dotrc|hook)\.'
-git symbolic-ref -q refs/remotes/origin/HEAD || git remote set-head origin --auto
-```
-
-1. **Git の対応を確かめる**: `git hook list pre-commit` の終了コードが 129（`unknown subcommand`）なら、
-   PATH 上の Git は設定の hook を何も言わずに無視する。この手順は適用せず、その旨を報告する
-   （0 は hook あり、1 は hook なしで、どちらも対応している）
-2. **設定の hook を登録する**:
-   ```
-   git config --local hook.dotrc-main-guard.event pre-commit
-   git config --local hook.dotrc-main-guard.command "$dotrc/githooks/pre-commit"
-   git config --local hook.dotrc-pre-push.event pre-push
-   git config --local hook.dotrc-pre-push.command "$dotrc/githooks/pre-push"
-   ```
-   `dotrc.preCommit` を書くときだけ、`hook.dotrc-pre-commit.event pre-commit` と
-   `hook.dotrc-pre-commit.command "$dotrc/githooks/run-pre-commit"` も登録する
-3. **今の symlink は外さない**: `.git/hooks/pre-commit` にある main ガードの symlink は残す。
-   `/usr/bin/git` を直接呼ぶ道具などから古い Git が走ると、設定の hook は実行されないため。
-   ガードは 2 回走っても害が無い。symlink が無い clone には下の「hookdir の symlink」で入れる
-4. **`dotrc.prePush` は差分を示して承認を得てから書く**: `git hook list pre-push` に
-   `hook from hookdir` が出るなら hookdir の `pre-push` を、hook manager（lefthook・pre-commit
-   等）があればその設定を読み、push 前に既に回っている確認と、`dotrc.prePush` に書く候補
-   （repo の task runner・Makefile・CI の lint と test から選ぶ）の差分を人に示す。既に同じ確認が
-   回っているなら書かない。書くときは `git config --local dotrc.prePush '<command>'`
-5. **`dotrc.worktreeSeed` を書く**: 委譲先が無いと動けない gitignore 済みのパス（token を供給する
-   設定ファイル、ローカルの `.env` 等）を、repo root からの相対パスで 1 値ずつ足す
-   （`git config --local --add dotrc.worktreeSeed <path>`）。旧来の `.claude/worktree-seed` /
-   `.agent/worktree-seed` があれば、その中身を移す候補として示す
-6. **thread の resolve 必須を提案する**: ruleset の `pull_request` rule の
-   `required_review_thread_resolution` を `true` にすることを推奨項目として示す（手順 4 の ruleset の
-   更新で入れる）。必須の項目ではない
-
-`git hook list` で `dotrc-main-guard` と `dotrc-pre-push` が出れば入っている。
-
-#### hookdir の symlink
+`.git/hooks/` は git 管理外なので、GitHub 側の設定とは別に clone ごとに入れる。手元の変更で外からは
+見えないが、他の項目と同じく差分（置き先と参照先）を提示し、承認された場合だけ入れる。
 
 ```
 hooks="$(git rev-parse --path-format=absolute --git-path hooks)"
+dotrc="$(dirname "$(dirname "$(dirname "$(readlink -f ~/.claude/skills)")")")"
 git config --show-origin core.hooksPath   # 設定されていれば symlink しない（下記）
+git symbolic-ref -q refs/remotes/origin/HEAD || git remote set-head origin --auto
 ls -l "$hooks/pre-commit"   # 既にあるかを確かめる
 mkdir -p "$hooks" && ln -s "$dotrc/githooks/pre-commit" "$hooks/pre-commit"
 ```
-
-下の `core.hooksPath` による skip と、`pre-commit` が既にあるときの skip は、この hookdir の symlink に
-だけ掛かる。設定の hook は hookdir の hook とは別に先に走るので、どちらの場合も上の 1〜6 は進めてよい。
 
 - 置き先は `--git-path hooks` で解決する。linked worktree から実行しても共有の hooks dir を指す
 - `git config --show-origin core.hooksPath` が値を返す（設定されている）なら symlink せず、設定元と
