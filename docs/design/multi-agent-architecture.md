@@ -241,6 +241,16 @@ worktree 作成（`<main-top>/.worktrees/<name>`）・`git fetch`・base 解決�
 
 `agent-worktree` が `agy` を起動する両経路（無人・`--tmux`）では、`--settings '{"trustedWorkspaces":["<wt_path>"]}'` を渡して worktree をその起動に限って信頼済み workspace とする。親リポジトリが `~/.gemini/antigravity-cli/settings.json` の `trustedWorkspaces` に入っていても配下の `.worktrees/<name>` は未信頼扱いになり、未信頼ディレクトリで `agy -i` を起動すると確認画面が出て、初回ターンの全 hook payload で `cwd` が `""`（`workspacePaths` が `[]`）になる（実測: 確認画面が出る起動では初回ターンの `cwd` が空、同じ起動に `--settings` で当該 worktree を渡すと確認画面が出ず初回ターンの `SessionStart` から `cwd` が worktree パスになる）。委譲は初回ターンで作業を完結するため `agent-queue` の DB で `cwd` が NULL のまま残り、`--repo-scope` picker（`C-q q`）から委譲先が消える。`--settings` は 1 回の起動だけに効いて `~/.gemini/antigravity-cli/settings.json` へ保存しないため、毎回新しく作られる worktree を永続設定ファイルを書き換えずに信頼できる。
 
+同じ `--settings` に、本体 repo の共有 git dir（`git rev-parse --git-common-dir`、以下 `<common>`）へのサンドボックス grant も `permissions.allow` として載せる。`agy` の auto mode はコマンドをサンドボックス内で実行し、そこから見えるのは workspace（worktree）などに限られる。worktree の `.git` ファイルが指す `<common>/worktrees/<name>` はその外にあるため、grant が無いと worktree 内の git はすべて `fatal: gitfile does not point to a valid repository` で失敗する。`permissions.allow` の `read_file(<path>)` / `write_file(<path>)` はサンドボックスのファイル grant に変換される（glob の対象は無視される）。grant は `bin/lib/agy-git-grants.sh` が組み、linked worktree で起動する他の経路（`agent-session` の handoff `--launch`、`agent-review-once`）も同じものを使う。
+
+- 読み取りは `<common>` 全体に与える。
+- 書き込みは commit・fetch・push が書く `<common>/objects`・`<common>/refs`・`<common>/logs` と worktree 自身の admin dir に限る。`<common>/config` と `<common>/hooks` へは書かせない。どちらもサンドボックスの外で後から解釈・実行される（hook、`core.hooksPath`、`core.fsmonitor` 等）ため、ここに書けるとサンドボックスを越えたコード実行になる。admin dir はファイル単位でなくディレクトリごと与える。git は `index.lock` 等を作って rename で置き換えるため、ファイル単位の grant では書けない。admin dir の `commondir` を書き換えられることになるが、worktree の `.git` ファイル自体が書き込み可能な workspace 内にあり、git の向き先は元から変えられるので、新しい到達先は増えない。`git push -u` は push 自体は成功するが upstream を記録できず、packed ref の削除（`git fetch --prune` 等）は `<common>/packed-refs` を書き換えられずに失敗する。
+- read-only の経路（`agent-review-once`）には読み取りだけを与える。
+- grant の対象パスは worktree の `.git` ファイルと admin dir から引くので、前の session が書き換えた値で別の場所を開けないよう、`git worktree add` が作る形（admin dir が `<common>/worktrees/<name>` にあり、その `gitdir` ファイルがこの worktree の `.git` を指し返す）のときだけ grant を出す。
+- `--settings` の `permissions.allow` は settings.json の allow を置き換える（`deny` だけを渡したときは allow が、`allow` だけを渡したときは deny が settings.json のまま残る）。そのため settings.json の allow を読んで先頭に連結して渡す。settings.json が読めないときは、ユーザーの allow を黙って落とさないよう起動前に失敗させる。
+
+経緯と実測: [agy-sandbox-worktree-git-common-dir.md](../incidents/agy-sandbox-worktree-git-common-dir.md)
+
 完了報告は Claude 同士の委譲では引き続き `SendMessage` も併用しつつ、`agy` 委譲および異種エージェント委譲（Claude ↔ `agy`）の無人委譲（既定、`--tmux` 無し）では `.delegate/report.md`（構造化報告）＋ `agent-queue memo`（要約・PR URL）を共通プロトコルとし、親への完了・質問・中断の通知と親の自動起床は統一受信トレイ（`agent-queue send` / `inbox` / `wait` と `agent-queue watch` の自動配送）が担う（[agent-queue-inbox.md](agent-queue-inbox.md)）。`--tmux` の人間同席セッションでは、誤って無人完了・自動停止（`agent-stop-bg`）の対象にならないよう `## 委譲元` の報告先メタデータのみを残し、`.delegate/report.md`・`agent-queue memo`・`agent-queue send` 指示は注入しない。
 
 ### クロスレビュー・セカンドオピニオン（`bin/agent-review-once`）
