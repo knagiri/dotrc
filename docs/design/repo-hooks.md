@@ -82,10 +82,10 @@ repo の pre-push hook が同じ確認を既に回しているなら、`dotrc.pr
 ## push 前の確認が無い repo
 
 `git hook list pre-push` が空の repo でも、push は止めない。止めると、baseline を当てるまでその repo
-では委譲が 1 件も完了しなくなる。push 前の確認が無い分は CI と review で補う。push する側の道具が
-この状態を報告するなら、「push 前のチェック無し」を載せて baseline の適用を促し、Git が
-`git hook list` に対応していないときは hookdir の pre-push の有無だけを見て「設定の hook は
-実行されない」を載せる、という要件を満たす。
+では委譲が 1 件も完了しなくなる。push 前の確認が無い分は CI と review で補う。push する側の道具がこの
+状態を報告する場合は、「push 前のチェック無し」を載せて baseline の適用を促すことを要件とする。
+Git が `git hook list` に対応していないときは、hookdir の pre-push の有無だけを見て「設定の hook は
+実行されない」を載せる。
 
 ## worktree の seed
 
