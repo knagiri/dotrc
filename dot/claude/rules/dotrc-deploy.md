@@ -34,7 +34,7 @@ paths:
 
 実例: dotrc/docs/incidents/agy-skills-symlink-read-denied.md
 
-### 3. 帰結 — 何が自動反映され、何が反映されないか
+### 3. 結果 — 何が自動反映され、何が反映されないか
 
 - **既に linked なディレクトリの中へのファイル追加・編集は自動反映される。** 例: `dot/claude/skills/`
   や `dot/claude/rules/` にファイルを足す・直す場合、Claude Code 側（`~/.claude/skills` / `~/.claude/rules`）は
