@@ -137,9 +137,10 @@ set -euo pipefail
 #                  the new worktree (repeatable). For files the delegated session
 #                  needs but which the branch does not carry (gitignored specs,
 #                  uncommitted notes). Must live inside cwd's checkout.
-#                  Paths listed in the checkout's `.claude/worktree-seed` are
+#                  Paths the repo declares in `git config --local
+#                  dotrc.worktreeSeed` (legacy: `.claude/worktree-seed`) are
 #                  seeded on top of these, without being asked for; unlike an
-#                  explicit --seed, a listed path that is missing is skipped
+#                  explicit --seed, a declared path that is missing is skipped
 #                  rather than fatal.
 #   name           worktree label (suffix after the underscore); also the new
 #                  branch name when -b is omitted
@@ -309,49 +310,79 @@ if [ "${#seeds[@]}" -gt 0 ]; then
   done
 fi
 
-# Default seeds, declared by the repo rather than guessed by this script.
-# `.claude/worktree-seed` lists one path per line (relative to the checkout root;
-# blank lines and lines starting with `#` are ignored) that should follow the
-# checkout into every new worktree. That is where a repo names the gitignored
-# config a delegate cannot work without -- the file supplying its GitHub token,
-# a local .env -- without every such filename having to be hardcoded here.
+# Default seeds, declared by the repo rather than guessed by this script: the
+# gitignored config a delegate cannot work without -- the file supplying its
+# GitHub token, a local .env -- named once per repo instead of hardcoded here.
 #
-# Terms differ from an explicit --seed in exactly one place: a listed path that
-# does not exist is skipped rather than fatal, because the list is written once
-# for the repo while any given checkout may not have every entry. A malformed
-# entry (absolute, or escaping the checkout) still fails loudly -- the list is
-# committed and reviewed, so a bad line is a bug to surface, not to tolerate.
-# Entries also passed as --seed are skipped, so nothing is copied or logged twice.
+# The repo declares them as values of `git config --local dotrc.worktreeSeed`
+# (multi-valued; one path relative to the checkout root per value). --local
+# only: a global value or a `git -c` override would seed paths no one set for
+# this repo. When no value is set, the legacy lists `.claude/worktree-seed` and
+# `.agent/worktree-seed` (one path per line; blank lines and `#` comments
+# ignored) are read instead, with a one-line warning to move them into the
+# config. Once the config has a value the legacy files are not read at all.
 #
-# The list is read from cwd's checkout, which is always the repo the worktree is
-# anchored to (main_top is derived from cwd above), so a repo's list only ever
-# seeds that repo's own worktrees -- including when cwd is a linked worktree of
-# it. Keep it that way: anchoring elsewhere would copy an unrelated repo's listed
+# Terms differ from an explicit --seed in exactly one place: a declared path that
+# does not exist is skipped rather than fatal, because the declaration is made
+# once for the repo while any given checkout may not have every entry. A
+# malformed entry (absolute, or escaping the checkout) still fails loudly -- a
+# bad declaration is a bug to surface, not to tolerate. Entries also passed as
+# --seed are skipped, so nothing is copied or logged twice.
+#
+# Both sources are read from cwd's checkout, which is always the repo the
+# worktree is anchored to (main_top is derived from cwd above), so a repo's
+# declaration only ever seeds that repo's own worktrees -- including when cwd is
+# a linked worktree of it (the local config is shared by all its worktrees).
+# Keep it that way: anchoring elsewhere would copy an unrelated repo's declared
 # secrets into a foreign worktree with no explicit request from the caller.
-if [ -n "$seed_top" ]; then
-  for seed_list in "$seed_top/.claude/worktree-seed" "$seed_top/.agent/worktree-seed"; do
-    [ -f "$seed_list" ] || continue
-    while IFS= read -r line || [ -n "$line" ]; do
-      line="${line#"${line%%[![:space:]]*}"}"   # ltrim
-      line="${line%"${line##*[![:space:]]}"}"   # rtrim
-      case "$line" in
-        ""|"#"*) continue ;;
-        /*) echo "$prog: worktree-seed entry must be relative: $line" >&2; exit 1 ;;
-      esac
-      entry_abs="$(realpath -m -- "$seed_top/$line")"
-      case "$entry_abs" in
-        "$seed_top"/*) ;;
-        *) echo "$prog: worktree-seed entry is outside $seed_top: $line" >&2; exit 1 ;;
-      esac
-      [ -e "$entry_abs" ] || continue
-      entry_rel="${entry_abs#"$seed_top"/}"
-      dup=0
-      for rel in ${seed_rels[@]+"${seed_rels[@]}"}; do
-        if [ "$rel" = "$entry_rel" ]; then dup=1; break; fi
-      done
-      [ "$dup" = 1 ] || seed_rels+=("$entry_rel")
-    done <"$seed_list"
+add_default_seed() { # <entry> <source label for messages>
+  local line="$1" src="$2" entry_abs entry_rel rel
+  line="${line#"${line%%[![:space:]]*}"}"   # ltrim
+  line="${line%"${line##*[![:space:]]}"}"   # rtrim
+  case "$line" in
+    "") return 0 ;;
+    /*) echo "$prog: $src entry must be relative: $line" >&2; exit 1 ;;
+  esac
+  entry_abs="$(realpath -m -- "$seed_top/$line")"
+  case "$entry_abs" in
+    "$seed_top"/*) ;;
+    *) echo "$prog: $src entry is outside $seed_top: $line" >&2; exit 1 ;;
+  esac
+  [ -e "$entry_abs" ] || return 0
+  entry_rel="${entry_abs#"$seed_top"/}"
+  for rel in ${seed_rels[@]+"${seed_rels[@]}"}; do
+    [ "$rel" != "$entry_rel" ] || return 0
   done
+  seed_rels+=("$entry_rel")
+}
+
+if [ -n "$seed_top" ]; then
+  cfg_seeds=()
+  cfg_rc=0
+  # One value per line (a path holding a newline is not supported).
+  cfg_out="$(git -C "$seed_top" config --local --get-all dotrc.worktreeSeed)" || cfg_rc=$?
+  case "$cfg_rc" in
+    0) mapfile -t cfg_seeds <<<"$cfg_out" ;;
+    1) ;;  # unset
+    *) echo "$prog: git config --local --get-all dotrc.worktreeSeed failed (rc=$cfg_rc)" >&2; exit 1 ;;
+  esac
+  if [ "${#cfg_seeds[@]}" -gt 0 ]; then
+    for v in "${cfg_seeds[@]}"; do add_default_seed "$v" "dotrc.worktreeSeed"; done
+  else
+    warned=0
+    for seed_list in "$seed_top/.claude/worktree-seed" "$seed_top/.agent/worktree-seed"; do
+      [ -f "$seed_list" ] || continue
+      if [ "$warned" = 0 ]; then
+        echo "$prog: warning: ${seed_list#"$seed_top"/} is deprecated; declare seeds with \`git config --local --add dotrc.worktreeSeed <path>\` (repo-baseline)" >&2
+        warned=1
+      fi
+      while IFS= read -r line || [ -n "$line" ]; do
+        line="${line#"${line%%[![:space:]]*}"}"   # ltrim, so an indented `#` is a comment too
+        case "$line" in "#"*) continue ;; esac
+        add_default_seed "$line" "worktree-seed"
+      done <"$seed_list"
+    done
+  fi
 fi
 
 # Both launch modes prefix claude with `mise exec -C <worktree> --`, which reads

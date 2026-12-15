@@ -249,8 +249,9 @@ else echo "FAIL: empty-exclude append: $(cat "$ex3" 2>/dev/null)"; fail=1; fi
 
 # No list at all -> unchanged behavior (nothing copied, worktree still created).
 out="$(cd "$cwdrepo" && "$wt" nolist 2>/dev/null)"; rc=$?
-if [ "$rc" -eq 0 ] && [ "$out" = "${cwdrepo}/.worktrees/nolist" ]; then
-  echo "ok: no .claude/worktree-seed is a no-op"
+if [ "$rc" -eq 0 ] && [ "$out" = "${cwdrepo}/.worktrees/nolist" ] \
+   && ! (cd "$cwdrepo" && "$wt" nolist2 2>&1 >/dev/null) | grep -q deprecated; then
+  echo "ok: no .claude/worktree-seed is a no-op (and warns nothing)"
 else echo "FAIL: absent seed list rc=$rc out=$out"; fail=1; fi
 
 mkdir -p "$cwdrepo/.claude"
@@ -266,14 +267,22 @@ does/not/exist.env
 LIST
 printf '[env]\n_.file = "~/.config/gh/personal.env"\n' >"$cwdrepo/mise.local.toml"
 
+# Both legacy lists present: still one warning line (checked below).
+mkdir -p "$cwdrepo/.agent"; printf '# nothing\n' >"$cwdrepo/.agent/worktree-seed"
 err="$tmp/list-default-err"
 out="$(cd "$cwdrepo" && "$wt" listdefault 2>"$err")"; rc=$?
+rm -f "$cwdrepo/.agent/worktree-seed"
 if [ "$rc" -eq 0 ] \
    && grep -Fq '_.file' "${cwdrepo}/.worktrees/listdefault/mise.local.toml" 2>/dev/null \
    && [ "$(grep -c 'seeded mise.local.toml' "$err")" = 1 ] \
    && [ ! -e "${cwdrepo}/.worktrees/listdefault/does" ]; then
   echo "ok: listed paths are seeded, missing ones skipped, comments ignored"
 else echo "FAIL: seed list rc=$rc seeded=$(grep -c 'seeded mise.local.toml' "$err")"; fail=1; fi
+# legacy_file_warns: with no dotrc.worktreeSeed, reading the legacy lists says so
+# once on stderr, however many of them there are.
+if [ "$(grep -c 'worktree-seed is deprecated' "$err")" = 1 ]; then
+  echo "ok: legacy_file_warns (one warning line when the legacy list is read)"
+else echo "FAIL: legacy_file_warns: $(cat "$err")"; fail=1; fi
 
 # Naming a listed path explicitly as well must not copy or log it twice.
 err="$tmp/list-explicit-err"
@@ -321,8 +330,72 @@ if [ "$rc" -eq 0 ] && [ "$out" = "${cwdrepo}/.worktrees/fromlwdefault" ] \
   echo "ok: default seed list is honored when cwd is a linked worktree of the anchor repo"
 else echo "FAIL: linked-worktree default seed rc=$rc out=$out"; fail=1; fi
 
+# --- default seeds declared in git config (dotrc.worktreeSeed) ----------------
+# The config replaces the legacy list: --local only, and once it has a value the
+# legacy files are not read. The legacy list's terms carry over (missing path
+# skipped, absolute / escaping entry fatal before the worktree exists, --seed
+# overlap deduplicated).
+printf 'legacy-only.env\n' >"$cwdrepo/.claude/worktree-seed"
+printf 'legacy\n' >"$cwdrepo/legacy-only.env"
+printf 'local\n' >"$cwdrepo/.env.local"
+printf '[env]\n_.file = "~/.config/gh/personal.env"\n' >"$cwdrepo/mise.local.toml"
+git -C "$cwdrepo" config --local --add dotrc.worktreeSeed .env.local
+git -C "$cwdrepo" config --local --add dotrc.worktreeSeed does/not/exist.env
+
+# seed_from_git_config + config_wins_over_legacy_file + missing path skipped.
+err="$tmp/cfg-seed-err"
+out="$(cd "$cwdrepo" && "$wt" cfgseed 2>"$err")"; rc=$?
+if [ "$rc" -eq 0 ] && [ "$(cat "${cwdrepo}/.worktrees/cfgseed/.env.local" 2>/dev/null)" = "local" ] \
+   && [ ! -e "${cwdrepo}/.worktrees/cfgseed/does" ]; then
+  echo "ok: seed_from_git_config (declared paths copied, missing ones skipped)"
+else echo "FAIL: seed_from_git_config rc=$rc out=$out err=$(cat "$err")"; fail=1; fi
+if [ "$rc" -eq 0 ] && [ ! -e "${cwdrepo}/.worktrees/cfgseed/legacy-only.env" ] \
+   && ! grep -q deprecated "$err"; then
+  echo "ok: config_wins_over_legacy_file (legacy list not read, no warning)"
+else echo "FAIL: config_wins_over_legacy_file: legacy copied or warned: $(cat "$err")"; fail=1; fi
+
+# Overlap with an explicit --seed: copied and logged once.
+err="$tmp/cfg-explicit-err"
+out="$(cd "$cwdrepo" && "$wt" --seed .env.local cfgexplicit 2>"$err")"; rc=$?
+if [ "$rc" -eq 0 ] && [ "$(grep -c 'seeded .env.local' "$err")" = 1 ]; then
+  echo "ok: a configured path also passed as --seed is not seeded twice"
+else echo "FAIL: config/--seed overlap rc=$rc seeded=$(grep -c 'seeded .env.local' "$err")"; fail=1; fi
+
+# A global value is not read (HOME is the sandbox's).
+git -C "$cwdrepo" config --local --unset-all dotrc.worktreeSeed
+git config --global --add dotrc.worktreeSeed .env.local
+err="$tmp/cfg-global-err"
+out="$(cd "$cwdrepo" && "$wt" cfgglobal 2>"$err")"; rc=$?
+if [ "$rc" -eq 0 ] && [ ! -e "${cwdrepo}/.worktrees/cfgglobal/.env.local" ] \
+   && [ -e "${cwdrepo}/.worktrees/cfgglobal/legacy-only.env" ]; then
+  echo "ok: a global dotrc.worktreeSeed is ignored (legacy list read instead)"
+else echo "FAIL: global dotrc.worktreeSeed honored rc=$rc"; fail=1; fi
+git config --global --unset-all dotrc.worktreeSeed
+
+# config_absolute_path_rejected / outside: same exit code as a bad legacy line.
+printf '/etc/passwd\n' >"$cwdrepo/.claude/worktree-seed"
+(cd "$cwdrepo" && "$wt" legacyabs) >/dev/null 2>&1; legacy_rc=$?
+printf 'legacy-only.env\n' >"$cwdrepo/.claude/worktree-seed"
+for bad in /etc/passwd ../outside.md; do
+  git -C "$cwdrepo" config --local --replace-all dotrc.worktreeSeed "$bad"
+  label="cfgbad$(printf '%s' "$bad" | tr -cd 'a-z')"
+  (cd "$cwdrepo" && "$wt" "$label") >/dev/null 2>&1; rc=$?
+  if [ "$rc" -ne 0 ] && [ "$rc" -eq "$legacy_rc" ] && [ ! -d "${cwdrepo}/.worktrees/$label" ]; then
+    echo "ok: config_absolute_path_rejected: '$bad' fails (rc=$rc, as a bad legacy line) before the worktree exists"
+  else echo "FAIL: config entry '$bad' rc=$rc legacy_rc=$legacy_rc worktree?=$([ -d "${cwdrepo}/.worktrees/$label" ] && echo yes || echo no)"; fail=1; fi
+done
+
+# From a linked worktree: the shared local config applies there too.
+git -C "$cwdrepo" config --local --replace-all dotrc.worktreeSeed .env.local
+printf 'lw-local\n' >"$lwdefault/.env.local"
+out="$(cd "$lwdefault" && "$wt" cfgfromlw 2>/dev/null)"; rc=$?
+if [ "$rc" -eq 0 ] && [ "$(cat "${cwdrepo}/.worktrees/cfgfromlw/.env.local" 2>/dev/null)" = "lw-local" ]; then
+  echo "ok: dotrc.worktreeSeed is honored when cwd is a linked worktree (source is cwd's checkout)"
+else echo "FAIL: config seed from linked worktree rc=$rc out=$out"; fail=1; fi
+git -C "$cwdrepo" config --local --unset-all dotrc.worktreeSeed
+
 # Removed again so the launch-mode tests below are unaffected by either.
-rm -rf "$cwdrepo/.claude" "$cwdrepo/mise.local.toml"
+rm -rf "$cwdrepo/.claude" "$cwdrepo/mise.local.toml" "$cwdrepo/.env.local" "$cwdrepo/legacy-only.env"
 
 # --- session-launch mode (with a prompt) --------------------------------------
 # We can't reproduce real tmux/claude behavior, so we stub `tmux` on PATH: it
