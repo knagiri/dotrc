@@ -86,8 +86,6 @@ schema を正とする。実装前で説明に具体が要るときは、「最�
 - repo に status の運用や索引の仕組みがあれば、それを使う。入口になる doc が無ければ、判断の
   記録の一覧を入口にする。
 
-実例: dotrc/docs/incidents/doc-guidance-in-local-instructions.md
-
 ### 観点 1: 作成過程の痕跡を消す
 
 doc は「最終形の記述」であって「そこへたどり着くまでの記録」ではない。過程が残った箇所を
