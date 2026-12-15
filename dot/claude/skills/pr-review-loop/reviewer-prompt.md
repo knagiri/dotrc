@@ -251,10 +251,9 @@ bot の指摘で `issue-workflow.md` §5 の粒度を満たすなら `defer` で
    実例: dotrc/docs/incidents/review-judge-gates-valid-findings.md
 5.5. **bot の指摘への処置**: PR 上の bot の指摘すべてに、次のいずれか 1 つの処置を割り当てる。
    対象は (a) 未解決 thread のうち起点コメントの `author.__typename` が `Bot` のもの、(b)
-   `gh-pr-comments` の review 本文・standalone コメントのうち author が bot のもの（login で判断する。
-   `__typename` は返らず、login に `[bot]` は付かないので、既知の review bot の login
-   （`copilot-pull-request-reviewer`、`coderabbitai` 等）で見分ける）に含まれる個々の指摘。
-   bot と判別できない author は 5.5 の対象外で、人間側として手順 5 のバケットだけで扱う。
+   `gh-pr-comments` の review 本文・standalone コメントのうち `author.type` が `Bot` のもの
+   （login では見分けない）に含まれる個々の指摘。
+   `author.type` が `Bot` でない author は 5.5 の対象外で、人間側として手順 5 のバケットだけで扱う。
    人間の thread・コメントと、あなた自身・専門レビュー agent の指摘も対象外（同じく手順 5 のバケットだけ）。
 
    | 処置 | 意味 | 載せる場所 |

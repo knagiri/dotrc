@@ -502,16 +502,91 @@ PATH="$stubdir:$PATH" "$bindir/gh-list-threads" >/dev/null 2>&1; [ $? -ne 0 ] \
 PATH="$stubdir:$PATH" "$bindir/gh-list-threads" x9 >/dev/null 2>&1; [ $? -ne 0 ] \
   && echo "ok: gh-list-threads non-numeric fails" || { echo "FAIL: gh-list-threads non-numeric"; fail=1; }
 
-# gh-pr-comments: numeric PR issues `gh pr view <PR> --json reviews,comments` with a --jq reshape.
-GH_ARGS_FILE="$stubdir/args" PATH="$stubdir:$PATH" "$bindir/gh-pr-comments" 42 >/dev/null 2>&1; rc=$?
-if [ "$rc" -eq 0 ] \
-  && grep -qxF '[pr]' "$stubdir/args" && grep -qxF '[view]' "$stubdir/args" \
-  && grep -qxF '[42]' "$stubdir/args" \
-  && grep -qxF '[--json]' "$stubdir/args" && grep -qxF '[reviews,comments]' "$stubdir/args" \
-  && grep -qxF '[--jq]' "$stubdir/args" \
-  && grep -q 'submittedAt' "$stubdir/args" && grep -q 'createdAt' "$stubdir/args"; then
-  echo "ok: gh-pr-comments issues gh pr view <PR> --json reviews,comments"
-else echo "FAIL: gh-pr-comments rc=$rc args=$(cat "$stubdir/args" 2>/dev/null)"; fail=1; fi
+# gh-pr-comments reads reviews and comments with two paginated GraphQL queries.
+# The stub answers each query with the raw GraphQL pages from $PC_DIR
+# (reviews-<n>.json / comments-<n>.json) and, like gh, applies the wrapper's
+# --jq to each page separately, so the reshape under test is the wrapper's own.
+# It only hands out page 2.. when --paginate was passed, as gh does.
+pcdir="$stubdir/pc"; mkdir -p "$pcdir/bin"
+cat >"$pcdir/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+printf '[%s]\n' "$@" >>"$PC_DIR/args"
+jqexpr="" prev="" paginate=0 query=""
+for a in "$@"; do
+  [ "$prev" = "--jq" ] && jqexpr="$a"
+  [ "$a" = "--paginate" ] && paginate=1
+  case "$a" in query=*) query="$a" ;; esac
+  prev="$a"
+done
+case "$query" in
+  *"reviews(first"*) kind=reviews ;;
+  *"comments(first"*) kind=comments ;;
+  *) echo "unexpected gh call: $*" >&2; exit 1 ;;
+esac
+for f in $(ls "$PC_DIR" | grep -E "^$kind-[0-9]+\.json$" | sort -t- -k2 -n); do
+  jq -c "$jqexpr" "$PC_DIR/$f"
+  [ "$paginate" -eq 1 ] || break
+done
+STUB
+chmod +x "$pcdir/bin/gh"
+install_mise_stub "$pcdir/bin"
+pc_page() {  # pc_page <kind> <nodes-json> -> a GraphQL response page
+  jq -n --arg k "$1" --argjson n "$2" \
+    '{data: {repository: {pullRequest: {($k): {pageInfo: {hasNextPage: false, endCursor: null}, nodes: $n}}}}}'
+}
+pc_run() {  # pc_run <bindir>
+  : >"$pcdir/args"
+  PC_DIR="$pcdir" PATH="$pcdir/bin:$PATH" "$1/gh-pr-comments" 42 2>/dev/null
+}
+rm -f "$pcdir"/*.json
+pc_page reviews '[{"id":"PRR_1","author":{"login":"example-bot","__typename":"Bot"},"state":"COMMENTED","body":"r","commit":{"oid":"aaa"},"submittedAt":"2020-01-01T00:00:00Z","updatedAt":"2020-01-01T00:01:00Z"},
+                  {"id":"PRR_2","author":null,"state":"APPROVED","body":"","commit":null,"submittedAt":"2020-01-01T00:02:00Z","updatedAt":"2020-01-01T00:02:00Z"}]' >"$pcdir/reviews-1.json"
+pc_page comments '[{"id":"IC_1","author":{"login":"alice","__typename":"User"},"body":"c","createdAt":"2020-01-01T00:03:00Z","updatedAt":"2020-01-01T00:04:00Z"}]' >"$pcdir/comments-1.json"
+out="$(pc_run "$bindir")"; rc=$?
+# pr_comments_graphql_shape
+if [ "$rc" -eq 0 ] && printf '%s' "$out" | jq -e '
+    (keys == ["comments", "reviews"])
+    and (.reviews | map(keys) | all(. == ["author", "body", "commit", "id", "state", "submittedAt", "updatedAt"]))
+    and (.comments | map(keys) | all(. == ["author", "body", "createdAt", "id", "updatedAt"]))
+    and ([.reviews[], .comments[]] | map(.author | keys) | all(. == ["login", "type"]))
+    and .reviews[0] == {id: "PRR_1", author: {login: "example-bot", type: "Bot"}, state: "COMMENTED", body: "r",
+                        commit: "aaa", submittedAt: "2020-01-01T00:00:00Z", updatedAt: "2020-01-01T00:01:00Z"}
+    and .reviews[1].author == {login: null, type: null} and .reviews[1].commit == null
+    and .comments[0] == {id: "IC_1", author: {login: "alice", type: "User"}, body: "c",
+                         createdAt: "2020-01-01T00:03:00Z", updatedAt: "2020-01-01T00:04:00Z"}' >/dev/null; then
+  echo "ok: gh-pr-comments prints {reviews, comments} in the GraphQL shape"
+else echo "FAIL: gh-pr-comments shape rc=$rc out=$out"; fail=1; fi
+# pr_comments_bot_type
+if printf '%s' "$out" | jq -e '.reviews[0].author.type == "Bot" and .comments[0].author.type == "User"' >/dev/null 2>&1; then
+  echo "ok: gh-pr-comments reports the author's __typename as author.type"
+else echo "FAIL: gh-pr-comments author type out=$out"; fail=1; fi
+# The query asks for what the reshape reads, and follows gh-commands.md §2's
+# argument order: endpoint, fields, --paginate, then --jq.
+if grep -qxF '[graphql]' "$pcdir/args" && grep -q '__typename' "$pcdir/args" \
+  && grep -q 'updatedAt' "$pcdir/args" && grep -q 'commit{oid}' "$pcdir/args" \
+  && [ "$(grep -cxF '[--paginate]' "$pcdir/args")" = 2 ] \
+  && awk '/^\[graphql\]$/{g=NR} /^\[--paginate\]$/{p=NR; if (!(g && g < p)) bad=1}
+          /^\[--jq\]$/{if (!(p && p < NR)) bad=1} END{exit bad}' "$pcdir/args"; then
+  echo "ok: gh-pr-comments queries both connections with --paginate in gh-commands.md §2 order"
+else echo "FAIL: gh-pr-comments query args=$(cat "$pcdir/args")"; fail=1; fi
+
+# pr_comments_paginates: 101 reviews over two pages all come back.
+rm -f "$pcdir"/*.json
+pc_page reviews "$(jq -nc '[range(100) | {id: "PRR_\(.)", author: {login: "u", __typename: "User"}, state: "COMMENTED", body: "", commit: {oid: "aaa"}, submittedAt: "2020-01-01T00:00:00Z", updatedAt: "2020-01-01T00:00:00Z"}]')" >"$pcdir/reviews-1.json"
+pc_page reviews '[{"id":"PRR_100","author":{"login":"u","__typename":"User"},"state":"COMMENTED","body":"","commit":{"oid":"aaa"},"submittedAt":"2020-01-01T00:00:00Z","updatedAt":"2020-01-01T00:00:00Z"}]' >"$pcdir/reviews-2.json"
+pc_page comments '[]' >"$pcdir/comments-1.json"
+out="$(pc_run "$bindir")"; rc=$?
+if [ "$rc" -eq 0 ] && printf '%s' "$out" | jq -e '(.reviews | length) == 101 and .reviews[100].id == "PRR_100" and .comments == []' >/dev/null; then
+  echo "ok: gh-pr-comments returns every review across pages"
+else echo "FAIL: gh-pr-comments paginate rc=$rc out=${out:0:300}"; fail=1; fi
+# Mutant: without --paginate only the first page comes back.
+pcmut="$stubdir/pcmutant"; rm -rf "$pcmut"; mkdir -p "$pcmut"; cp -a "$bindir/." "$pcmut/"
+mutate_file "$bindir/gh-pr-comments" "$pcmut/gh-pr-comments" '/^  --paginate \\$/d' \
+  || { echo "FAIL: gh-pr-comments mutant 'nopaginate': $mutate_err"; fail=1; }
+out="$(pc_run "$pcmut")"
+if ! printf '%s' "$out" | jq -e '(.reviews | length) == 101' >/dev/null 2>&1; then
+  echo "ok: mutant 'nopaginate' loses the second page (the paginate case is discriminating)"
+else echo "FAIL: gh-pr-comments mutant 'nopaginate' still returned 101 reviews"; fail=1; fi
 
 # gh-pr-comments: missing / non-numeric / extra-flag arg fail (no flag passthrough).
 PATH="$stubdir:$PATH" "$bindir/gh-pr-comments" >/dev/null 2>&1; [ $? -ne 0 ] \
@@ -1312,7 +1387,7 @@ mk_mutant() {  # mk_mutant <name> <sed expression applied to gh-mise.sh>
 # reason other than the prefix.
 mk_mutant nomise 's|command -v mise >/dev/null 2>&1|false|'
 mise_run "$mutantdir/nomise" gh-pr-comments
-if ! went_through_mise && grep -qxF '[pr]' "$stubdir/args"; then
+if ! went_through_mise && grep -qxF '[graphql]' "$stubdir/args"; then
   echo "ok: forcing gh-mise.sh down its fallback branch loses the mise prefix (the sweep above is discriminating)"
 else echo "FAIL: nomise mutant still recorded a mise prefix: $(cat "$miseargs" 2>/dev/null)"; fail=1; fi
 
@@ -1336,7 +1411,7 @@ else echo "FAIL: no-mise PATH still resolves mise; the fallback cases would pass
 # repo toplevel, so which repo a wrapper targets does not depend on whether
 # mise happens to be installed.
 mise_run "$bindir" gh-pr-comments "$nomise_path"
-if grep -qxF '[pr]' "$stubdir/args" && [ ! -s "$miseargs" ] \
+if grep -qxF '[graphql]' "$stubdir/args" && [ ! -s "$miseargs" ] \
   && [ "$(cat "$stubdir/pwd" 2>/dev/null)" = "$miserepo_real" ]; then
   echo "ok: with no mise on PATH the wrapper calls gh directly, still in the repo toplevel"
 else echo "FAIL: no-mise fallback args=$(cat "$stubdir/args" 2>/dev/null) pwd=$(cat "$stubdir/pwd" 2>/dev/null)"; fail=1; fi
@@ -1399,13 +1474,13 @@ else
   else echo "FAIL: plain mise env=$plain_env"; fail=1; fi
 
   realmise_run "$bindir"
-  if grep -qxF '[pr]' "$stubdir/args" \
+  if grep -qxF '[graphql]' "$stubdir/args" \
     && [ "$(cat "$stubdir/token")" = "tok-from-gh-env" ]; then
     echo "ok: gh_mise hands gh the GH_TOKEN from mise.gh.local.toml (real mise)"
   else echo "FAIL: real mise gh_mise args=$(cat "$stubdir/args" 2>/dev/null) token=$(cat "$stubdir/token" 2>/dev/null)"; fail=1; fi
 
   realmise_run "$mutantdir/nomiseenv"
-  if grep -qxF '[pr]' "$stubdir/args" && [ -z "$(cat "$stubdir/token")" ]; then
+  if grep -qxF '[graphql]' "$stubdir/args" && [ -z "$(cat "$stubdir/token")" ]; then
     echo "ok: without MISE_ENV=gh the real mise gives gh no token (the case above is discriminating)"
   else echo "FAIL: nomiseenv mutant under real mise args=$(cat "$stubdir/args" 2>/dev/null) token=$(cat "$stubdir/token" 2>/dev/null)"; fail=1; fi
 fi

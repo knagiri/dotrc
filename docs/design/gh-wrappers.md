@@ -190,6 +190,8 @@ Read）は通る。
 - `gh pr view <N>` / `gh pr view <N> --comments` も内部クエリに statusCheckRollup を含むので、同じ
   token では失敗しうる（`--comments` ではコメント本文が一切返らないことがある。実測は別 repo・別
   token での事例）。`gh pr view` は `--json title,body` のように必要フィールドだけ指定すると rollup を
-  引かない。`gh-pr-comments` は read-only な `gh pr view --json reviews,comments` の薄いラッパーで、
-  `--json comments` だけでは standalone comments しか返らず review body（Copilot の review サマリ等）
-  を落とすため、両方を引く
+  引かない。`gh-pr-comments` は rollup を引かない read-only な GraphQL query で、PR の reviews と
+  standalone comments の両方を引く（standalone comments だけでは review body を落とす）。
+  `gh pr view --json reviews,comments` を使わないのは、author の type（`Bot` / `User` 等）と
+  更新時刻を返さないためである。bot と人間は author の type で見分け、login では見分けない
+  （GraphQL の bot の login には `[bot]` が付かず、bot の名前の一覧は古くなる）

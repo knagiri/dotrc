@@ -4,12 +4,33 @@ set -euo pipefail
 # gh-pr-comments <PR#> -- print the PR's review bodies and standalone comments as JSON.
 #
 # `gh-list-threads` only returns inline reviewThreads, so a reviewer never sees a
-# Copilot review summary, a CodeRabbit walkthrough, or a standalone bot comment.
-# This wrapper fills that gap. It is read-only and it does NOT wait.
+# review summary, a walkthrough comment, or any other standalone comment. This
+# wrapper fills that gap. It is read-only and it does NOT wait.
+#
+# Output (a fixed shape):
+#   {reviews:  [{id, author: {login, type}, state, body, commit, submittedAt, updatedAt}],
+#    comments: [{id, author: {login, type}, body, createdAt, updatedAt}]}
+# - id is the GraphQL node id.
+# - author.type is the author's GraphQL __typename (`Bot`, `User`, ...). Tell a
+#   bot from a person by `type == "Bot"`, never by the login: GraphQL logins of
+#   bots carry no `[bot]` suffix, and login lists go stale. author.login is the
+#   GraphQL login as is. A deleted account gives {login: null, type: null}.
+# - commit is the oid of the commit the review was made on (null if GitHub has
+#   none).
+# - updatedAt moves when a body is edited (a walkthrough rewritten on each push),
+#   so "newer than T" questions should use it, not createdAt / submittedAt alone.
+#
+# Why GraphQL and not `gh pr view --json reviews,comments`: the latter returns
+# neither the author's type nor updatedAt.
+#
+# Each connection is read with `gh api graphql --paginate`, which needs exactly
+# one `$endCursor` per query -- so reviews and comments are two queries. --jq
+# turns each page into one JSON array and system jq concatenates the pages.
 #
 # The argument is a PR number and nothing else: no flag passthrough, so the shape
-# of the output is fixed and an agent cannot silently narrow --json and lose data.
-# Allowlist as `Bash(gh-pr-comments *)`. Uses gh's built-in --jq (no system jq).
+# of the output is fixed and an agent cannot silently narrow the query and lose
+# data. Allowlist as `Bash(gh-pr-comments *)`. Requires jq (see
+# bin/list-install.sh).
 #
 # Resolvable inline threads stay with `gh-list-threads`; this prints the bodies
 # that cannot be resolved.
@@ -31,7 +52,34 @@ fi
 . "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/gh-mise.sh"
 gh_mise_use "$(gh_mise_repo_root)"
 
-gh_mise pr view "$pr" --json reviews,comments --jq '{
-  reviews:  [.reviews[]?  | {author: .author.login, state: .state, body: .body, submittedAt: .submittedAt}],
-  comments: [.comments[]? | {author: .author.login, body: .body, createdAt: .createdAt}]
-}'
+# `-F owner='{owner}'` is filled in by gh from the repository of its cwd (the
+# repo root, set by gh_mise_use), so no separate `gh repo view` is needed.
+reviews="$(gh_mise api graphql \
+  -f query='query($owner:String!,$repo:String!,$pr:Int!,$endCursor:String){
+    repository(owner:$owner,name:$repo){ pullRequest(number:$pr){
+      reviews(first:100, after:$endCursor){
+        pageInfo{ hasNextPage endCursor }
+        nodes{ id author{login __typename} state body commit{oid} submittedAt updatedAt } } } } }' \
+  -F owner='{owner}' -F repo='{repo}' -F pr="$pr" \
+  --paginate \
+  --jq '[.data.repository.pullRequest.reviews.nodes[]
+         | {id, author: {login: (.author.login // null), type: (.author.__typename // null)},
+            state, body, commit: (.commit.oid // null), submittedAt, updatedAt}]')"
+
+comments="$(gh_mise api graphql \
+  -f query='query($owner:String!,$repo:String!,$pr:Int!,$endCursor:String){
+    repository(owner:$owner,name:$repo){ pullRequest(number:$pr){
+      comments(first:100, after:$endCursor){
+        pageInfo{ hasNextPage endCursor }
+        nodes{ id author{login __typename} body createdAt updatedAt } } } } }' \
+  -F owner='{owner}' -F repo='{repo}' -F pr="$pr" \
+  --paginate \
+  --jq '[.data.repository.pullRequest.comments.nodes[]
+         | {id, author: {login: (.author.login // null), type: (.author.__typename // null)},
+            body, createdAt, updatedAt}]')"
+
+# One array per page in each variable. The payloads reach jq on stdin, not argv:
+# a single argv element is capped at 128 KiB (see bin/gh-pr-checks).
+{ printf '%s\n' "$reviews" | jq -cs 'add // []'
+  printf '%s\n' "$comments" | jq -cs 'add // []'
+} | jq -s '{reviews: .[0], comments: .[1]}'
