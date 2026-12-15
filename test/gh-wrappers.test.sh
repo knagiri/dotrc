@@ -954,6 +954,21 @@ if [ "$rc" -eq 0 ] \
   echo "ok: gh-pr-checks does not let a same-named different-workflow_id run supersede a real cancellation"
 else echo "FAIL: gh-pr-checks same-name distinct-workflow_id rc=$rc out=$out"; fail=1; fi
 
+# pr_checks_includes_run_id: each Actions run carries its run id (a caller opens
+# the run with it), and a commit status, which has no run, carries null. The
+# stub ignores --jq, so the projection is checked through the args it was sent.
+fx="$checksstub/runid"
+checksfx "$fx" \
+  '{"workflow_runs":[{"id":101,"name":"CI","status":"completed","conclusion":"cancelled","run_number":3,"workflow_id":950}]}' \
+  '{"statuses":[{"context":"ci/external","state":"success"}]}'
+out=$(checksenv "$fx" 537 2>/dev/null); rc=$?
+if [ "$rc" -eq 0 ] \
+  && printf '%s' "$out" | jq -e '[.checks[] | select(.source == "actions")][0].id == 101' >/dev/null \
+  && printf '%s' "$out" | jq -e '[.checks[] | select(.source == "status")][0].id == null' >/dev/null \
+  && grep -q '{id, name, status' "$fx/args"; then
+  echo "ok: gh-pr-checks includes each Actions run's id"
+else echo "FAIL: gh-pr-checks run id rc=$rc out=$out"; fail=1; fi
+
 # gh-pr-checks: missing / non-numeric / extra-flag arg fail (no flag passthrough).
 PATH="$checksstub:$PATH" "$bindir/gh-pr-checks" >/dev/null 2>&1; [ $? -ne 0 ] \
   && echo "ok: gh-pr-checks missing arg fails" || { echo "FAIL: gh-pr-checks missing arg"; fail=1; }

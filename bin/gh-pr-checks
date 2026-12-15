@@ -116,9 +116,10 @@ fi
 # because it is the ordering key the superseded-run rule above needs, and
 # workflow_id because it is that rule's grouping key -- without both, a
 # projected run carries no way to tell which of two runs of the same workflow
-# is newer.
+# is newer. id is kept so a caller can open the run (`gh run view <id>`), e.g.
+# to tell a cancelled run apart.
 runs=$(gh_mise api "repos/$repo/actions/runs?head_sha=$sha&per_page=100" \
-  --jq '{workflow_runs: [(.workflow_runs // [])[] | {name, status, conclusion, run_number, workflow_id}]}')
+  --jq '{workflow_runs: [(.workflow_runs // [])[] | {id, name, status, conclusion, run_number, workflow_id}]}')
 # Commit statuses catch external CI that never creates an Actions run.
 statuses=$(gh_mise api "repos/$repo/commits/$sha/status" \
   --jq '{statuses: [(.statuses // [])[] | {context, state}]}')
@@ -173,12 +174,12 @@ printf '%s\n%s\n' "$runs" "$statuses" | jq -n --argjson pr "$pr" --arg sha "$sha
   | (input) as $statuses
   | [ ($runs.workflow_runs // [])[]
     | {name: .name, source: "actions", status: .status, conclusion: .conclusion,
-       run_number: .run_number, workflow_id: .workflow_id} ]
+       run_number: .run_number, workflow_id: .workflow_id, id: .id} ]
   + [ ($statuses.statuses // [])[]
     | {name: .context, source: "status",
        status: (if .state == "pending" then "pending" else "completed" end),
        conclusion: (if .state == "pending" then null else .state end),
-       run_number: null, workflow_id: null} ]
+       run_number: null, workflow_id: null, id: null} ]
   | . as $raw
   | (($raw | newest_completed) as $newest
      | [ $raw[] | . + {superseded: is_superseded($newest)} ]) as $checks
@@ -187,7 +188,8 @@ printf '%s\n%s\n' "$runs" "$statuses" | jq -n --argjson pr "$pr" --arg sha "$sha
   | ($checks | map(select(is_pending)) | length) as $pending
   # The output shape is a fixed contract: pr, sha, has_failure, pending_count,
   # summary, and checks[] with source, status, conclusion, superseded, name,
-  # workflow_id and run_number per entry. Superseded runs are still listed and
+  # workflow_id, run_number and id (the Actions run id; null for a commit
+  # status) per entry. Superseded runs are still listed and
   # counted in $total so that a reader can reconcile them with the summary via
   # the per-check `superseded` flag; the summary buckets them with the successes.
   | {pr: $pr,
