@@ -42,6 +42,10 @@ set -euo pipefail
 #     agy second-opinion:    --sandbox --disable-slash-commands --settings
 #                            denying write_file(*), mcp(*), and mutating or
 #                            side-effecting commands (same search_web caveat)
+#     agy (both modes), when the work dir is a linked worktree: the --settings
+#                            also allow read_file(<shared git dir>) (merged
+#                            with settings.json's allow list), since the
+#                            sandbox cannot otherwise see it and git fails
 # - On any detected failure (exit 1-7), stdout is empty and stderr ends with one
 #   structured line: `agent-review-once: failure: <kind>: <message>`.
 #
@@ -113,6 +117,8 @@ libdir="$script_dir/lib"
 . "$libdir/agent-role.sh"
 # shellcheck source=bin/lib/agent-env.sh
 . "$libdir/agent-env.sh"
+# shellcheck source=bin/lib/agy-git-grants.sh
+. "$libdir/agy-git-grants.sh"
 
 # under_temp_root <path>: true iff <path> resolves under /tmp or $HOME/.claude/jobs.
 under_temp_root() {
@@ -393,6 +399,11 @@ run_agent() {
     else
       agy_ro_settings='{"permissions":{"deny":["write_file(*)","mcp(*)","command(sed)","command(awk)","command(cp)","command(touch)","command(mkdir)","command(mktemp)","command(xargs)","command(gofmt)","command(uv run ruff format)","command(git add)","command(git commit)","command(git push)","command(git checkout)","command(git switch)","command(git reset)","command(git clean)","command(git rm)","command(git fetch)","command(git merge)","command(git rebase)","command(git branch)","command(git tag)","command(git stash)","command(git-reap-gone)","command(git-wt-stash)","command(gh pr create)","command(gh pr merge)","command(gh pr comment)","command(gh pr review)","command(gh api)","command(gh-pr-create)","command(gh-pr-edit-body)","command(gh-resolve-thread)","command(gh-reply-thread)","command(gh-automerge)","command(gh-request-approval)","command(gh-issue-file)","command(gh-issue-mark-delegated)","command(gh-issue-group)","command(agent-worktree)","command(agent-stop-bg)","command(agent-spinoff)","command(agent-session)","command(agent-queue)","command(agent-review)","command(agent-review-once)","command(claude-worktree)","command(claude-stop-bg)","command(claude-spinoff)","command(claude-session)","command(claude-queue)","command(claude-review)","command(codex-review)","command(db-query)"]}}'
     fi
+    # In a linked worktree the --sandbox cannot see the shared git dir; grant
+    # read-only access to it (see lib/agy-git-grants.sh). write_file stays denied.
+    local agy_user_allow
+    agy_user_allow="$(agy_user_allow_json)" || fail 6 setup "cannot read agy settings.json permissions.allow"
+    agy_ro_settings="$(agy_settings_add_git_grants "$agy_ro_settings" "$agy_user_allow" "$work_dir" ro)"
     local prompt_size prompt_arg
     prompt_size="$(wc -c <"$prompt_file")"
     if [ "$prompt_size" -le "$max_arg_bytes" ]; then

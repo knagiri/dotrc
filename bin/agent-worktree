@@ -93,6 +93,12 @@ set -euo pipefail
 #                  whose first turn emits empty `cwd`/`workspacePaths` in hook payloads
 #                  (leaving `agent-queue` with NULL cwd so `--repo-scope` hides the session).
 #                  `--settings` applies to this launch only without touching settings.json.
+#                  The same JSON also carries `permissions.allow` sandbox grants for the
+#                  repo's shared git dir (see lib/agy-git-grants.sh): agy's auto-mode
+#                  sandbox otherwise cannot see `<repo>/.git/`, and every git command in
+#                  the worktree fails with exit 128. The user's settings.json allow list
+#                  is prepended, since `--settings` replaces it; an unreadable
+#                  settings.json fails the launch before the worktree is created.
 #
 #   --global, --self
 #                  removed; rejected with exit 1 before anything is created.
@@ -159,6 +165,8 @@ script_dir="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 . "$script_dir/lib/agent-role.sh"
 # shellcheck source=bin/lib/agent-env.sh
 . "$script_dir/lib/agent-env.sh"
+# shellcheck source=bin/lib/agy-git-grants.sh
+. "$script_dir/lib/agy-git-grants.sh"
 
 prog="$(basename "$0")"
 
@@ -389,6 +397,9 @@ if [ -n "$prompt" ] && { [ "$target_agent" = agy ] || [ "$use_tmux" = 1 ]; }; th
   if [ "$target_agent" = agy ] && ! command -v jq >/dev/null 2>&1; then
     echo "$prog: jq is required to launch agy (to build --settings JSON)" >&2
     exit 1
+  fi
+  if [ "$target_agent" = agy ]; then
+    agy_user_allow="$(agy_user_allow_json)" || exit 1
   fi
   session="$(agent_sanitize_tmux_session "$(basename "$main_top")_${name}")"
   agent_populate_strip_env
@@ -807,6 +818,8 @@ if [ "$target_agent" = agy ]; then
   # of the initial turn (leaving `agent-queue` with NULL cwd). Passing via
   # `--settings` avoids mutating `~/.gemini/antigravity-cli/settings.json`.
   agy_settings="$(jq -cn --arg p "$wt_path" '{trustedWorkspaces: [$p]}')"
+  # Let the sandbox reach the shared git dir (see lib/agy-git-grants.sh).
+  agy_settings="$(agy_settings_add_git_grants "$agy_settings" "$agy_user_allow" "$wt_path" rw)"
   if [ "$use_tmux" = 1 ] && [ -n "${TMUX:-}" ]; then
     "${AGENT_STRIP_ENV[@]}" tmux new-session -d -s "$session" -c "$wt_path" \
       "${pane_env[@]}" bash -c 'if [ -n "$3" ]; then agy --mode accept-edits --model "$3" --settings "$4" -i "$1"; else agy --mode accept-edits --settings "$4" -i "$1"; fi; w=$(tmux display-message -p -t "$TMUX_PANE" "#{window_id}" 2>/dev/null) && tmux list-clients -F "#{client_name} #{window_id}" 2>/dev/null | while read -r c cw; do if [ "$cw" = "$w" ]; then tmux switch-client -c "$c" -t "$2" 2>/dev/null; fi; done' \

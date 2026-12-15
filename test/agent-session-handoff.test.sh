@@ -741,6 +741,28 @@ else
   nope "--launch linked worktree failed (rc=$rc out=$out err=$err)"
 fi
 
+# agy launched in a linked worktree: auto mode's command sandbox cannot see the
+# shared git dir, so --settings grants it (settings.json's allow list kept
+# first, since --settings replaces it). In the main checkout (the first --launch
+# case above) no --settings is passed at all.
+printf '{"permissions":{"allow":["command(git log)"]}}\n' >"$agy_app/settings.json"
+run_handoff \
+  TMUX_STUB_HAS=1 TMUX_STUB_ARGV="$tmp/tmux-wt-agy.argv" \
+  -- --no-llm --launch --to agy "$gid"
+wt_agy_settings="$(grep -A1 -Fx -- '--settings' "$tmp/tmux-wt-agy.argv" | tail -n1)"
+want_wt_agy="$(jq -cn --arg c "$repo/.git" '{permissions: {allow: ["command(git log)",
+  "read_file(\($c))", "write_file(\($c)/objects)", "write_file(\($c)/refs)",
+  "write_file(\($c)/logs)", "write_file(\($c)/worktrees/feat-x)"]}}')"
+if [ "$rc" -eq 0 ] \
+   && grep -qx -- 'agy' "$tmp/tmux-wt-agy.argv" \
+   && [ "$wt_agy_settings" = "$want_wt_agy" ] \
+   && ! grep -qx -- '--settings' "$tmp/tmux-main.argv"; then
+  pass "--launch agy in a linked worktree grants the shared git dir via --settings (none in the main checkout)"
+else
+  nope "--launch agy linked worktree settings (rc=$rc got=$wt_agy_settings want=$want_wt_agy err=$err)"
+fi
+rm -f "$agy_app/settings.json"
+
 # Immediate pane exit must fail and MUST NOT run --mark-done.
 aq_dead_log="$tmp/aq-dead.log"; : >"$aq_dead_log"
 run_handoff \

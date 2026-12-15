@@ -102,6 +102,8 @@ libdir="$script_dir/lib"
 . "$libdir/agent-env.sh"
 # shellcheck source=bin/lib/claude-queue-db.sh
 . "$libdir/claude-queue-db.sh"
+# shellcheck source=bin/lib/agy-git-grants.sh
+. "$libdir/agy-git-grants.sh"
 
 prog="$(basename "$0")"
 
@@ -1465,7 +1467,15 @@ EOF
     launch_prompt="引き継ぎサマリ ${handoff_file} を Read して文脈（最初の依頼・決定事項・実施済み変更・残タスク）を把握し、作業を引き継いでください。元 transcript は read-only ポインタとして必要時のみ参照してください。"
     local -a agent_cmd=()
     if [ "$to_agent" = agy ]; then
-      agent_cmd=(agy --mode auto -i "$launch_prompt")
+      agent_cmd=(agy --mode auto)
+      # In a linked worktree, auto mode's command sandbox cannot see the shared
+      # git dir; grant it for this launch (see lib/agy-git-grants.sh).
+      local agy_user_allow agy_settings
+      agy_user_allow="$(agy_user_allow_json)" \
+        || die "cannot launch agy: unreadable agy settings.json (handoff saved at $handoff_file)"
+      agy_settings="$(agy_settings_add_git_grants '{}' "$agy_user_allow" "$src_cwd" rw)"
+      [ "$agy_settings" = '{}' ] || agent_cmd+=(--settings "$agy_settings")
+      agent_cmd+=(-i "$launch_prompt")
     else
       agent_cmd=(claude --permission-mode auto "$launch_prompt")
     fi
