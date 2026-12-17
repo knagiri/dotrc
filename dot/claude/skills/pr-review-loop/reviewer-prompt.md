@@ -8,7 +8,7 @@
 ## 渡される入力パラメータと扱い
 
 - **自動レビュー検出レポート（`<DETECTION_REPORT>`）**: orchestrator が `gh-await-reviews` で検出したもの。
-- **このイテレーション（`<ITERATION>`）**: 現在の巡目（上限 5）。
+- **このイテレーション（`<ITERATION>`）**: 現在の巡目（上限 5。コード変更の無い処置記録のみの別枠巡では進まない）。
 - **既に裁定が付いている findings（`<GATED_CARRYOVER>`）**: 前イテレーションまでのレビュー役が `blocker: false` で
   却下した gate のみ（1 件 1 行の `- <要旨>: <却下理由>` 形式。空のこともある）。
   **`blocker: true`（人間の判断待ち）の項目はここに載らない** — 却下ではなく保留なので、
@@ -206,7 +206,7 @@ bot の指摘で `issue-workflow.md` §5 の粒度を満たすなら `defer` で
      段階は agent ごとに次のとおり読む。comment-analyzer は節が段階を兼ね、上位は `Critical Issues` だけ
      （`Improvement Opportunities` / `Recommended Removals` は含めない）、pr-test-analyzer は
      `Critical Gaps` / `Important Improvements`、silent-failure-hunter は `CRITICAL` / `HIGH`、
-     type-design-analyzer は既定で段階を持たない（1-10 の評点のみ）ので、orchestrator（`SKILL.md` 手順 2.a-0.5）が
+     type-design-analyzer は既定で段階を持たない（1-10 の評点のみ）ので、orchestrator（`SKILL.md` 手順 1）が
      返させた優先度 1 だけ。重大度は `specialist_severity` に写す（後述）。専門 agent の重大度は判断材料であって
      従う義務は無いが、根拠無く見送ると重大度が判断に使われたかを記録から確かめられない（bot の Major 以上を
      `decline` にするときの手順 5.5 の規定と同じ形）。
@@ -216,8 +216,8 @@ bot の指摘で `issue-workflow.md` §5 の粒度を満たすなら `defer` で
      `threads_pending` に同じ要領で載せる。担当内のものは `out_of_scope: false`。
      担当外であることは却下（`blocker: false`）の理由にならない。`blocker: false, out_of_scope: true`
      は、担当外で**かつ**妥当でないものと、担当領域の節の `follow-up:` に限る。
-     担当外の `blocker: true` だけが残ると orchestrator はループを打ち切って人間へ返すので、
-     担当内で直せるものを担当外と仕分けないこと。差分の外の一意な事実誤りと、判断の基準・既存の
+     `findings_to_fix` と実行する処置が空のまま `blocker: true` が残ると orchestrator は担当内外を問わずループを打ち切って人間へ返すので、
+     担当内で直せるものを担当外や `blocker: true` に仕分けないこと。差分の外の一意な事実誤りと、判断の基準・既存の
      記述から答えが一意に導ける指摘は担当内である（担当領域の節）。一意性は人間の判断が要るかの軸であり、
      担当外の判定と follow-up の条件を先に当ててから見る。`blocker: true` にする前に、
      妥当な答えが本当に複数あるかを確かめる。
@@ -301,6 +301,8 @@ bot の指摘で `issue-workflow.md` §5 の粒度を満たすなら `defer` で
    - 振る舞いの変更があるなら、それにテストがあり、repo のテスト規約に従っている（振る舞いの変更が無ければ満たす）
    - 設計・契約を決める変更ではない（新しい API・データ形式・外部との契約、方針の変更、複数の案から
      1 つを選ぶ判断を含まない）
+   - `ci_status` が `fail` ではない（意図した変更を検出する advisory / non-required な check の失敗を
+     `blocker: false` で裁定して `mergeable: true` とした場合も、ここは満たさず `ng:ci_check_failed` とする）
 
    `mergeable` とは独立に判定する（`mergeable: true` でも `ng` はありうる。その PR は人の approve を待つ
    通常の PR として残る）。保護パス・grant 変更・repo 固有の対象（dotrc の allowlist 済みラッパー等）に
@@ -381,8 +383,25 @@ bot の指摘で `issue-workflow.md` §5 の粒度を満たすなら `defer` で
   実質的な failure が無い状態を `fail` と扱うと `mergeable` が `false` に固定され、5 巡を
   使い切って `pr-automerge` の切り分けにたどり着けなくなるため。merge の gate 自体は `pr-automerge` が
   `has_failure` で閉じたままにするので、ここを緩めても cancelled のまま merge されることはない。
-- `mergeable`: レビュー観点で merge して良いと判断したか。**ただし `ci_status` が `fail` の場合は必ず `false` にする**（orchestrator が再イテレーションするため）。
-  `blocker: false` の gate（妥当でないと却下した指摘・3 巡目以降の絞り込みで回したもの）が
-  残っているだけの状態は `mergeable: true` にしてよい。gate の非空は merge を止める理由にしない
-  （`SKILL.md` 手順 2.c と同じ理由）。ここを厳しく取ると、coverage-first で `findings_gated` が常時非空になった
-  場合に `mergeable` 経由で無限ループが復活する。
+- `mergeable`: レビュー観点で merge して良いと判断したか。
+  - **`ci_status` が `pending` であること、および人の approval 待ちなど GitHub の branch protection /
+    merge ルール上の待機状態を理由に `false` にしない。** CI の確定待ちと approval 待ちは後段の
+    `pr-automerge` と GitHub 側が担うため、レビュー観点で問題が無ければ `true` を返す。
+  - **`ci_status` が `fail` のときは、失敗した check のログと原因を確認して次の 3 つに仕分ける。**
+    1. **この PR の変更で直せる失敗**（PR 起因のテスト・lint・ビルド失敗等）: 修正内容とともに
+       `findings_to_fix` に載せ、`mergeable: false` にする（`findings_to_fix` を空のまま `mergeable: false` にしない）。
+    2. **この PR の変更では直せない失敗**（担当外の既存失敗、または PR と無関係な外部要因 — rate limit・基盤障害等）:
+       `findings_to_fix` に入れず、`findings_gated` に `blocker: true, out_of_scope: true`（ログ等の根拠を
+       `reason_gated` に明記）で載せ、`mergeable: false` にする。
+    3. **PR の目的上、意図した変更そのものを検出して落ちる advisory / non-required な check の失敗**
+       （例: 意図した API 破壊的変更や endpoint 削除を検出する check）: check のログと PR の目的
+       （`<SCOPE>`・PR 本文）からコード修正で通すべき失敗でないことを確認できた場合に限り、`findings_gated` に
+       `blocker: false`（根拠を `reason_gated` に明記）で載せ、`ci_status` は事実のまま `"fail"` を返しつつ、
+       他の阻害が無ければ `mergeable: true` にしてよい（手順 5.7 の `approve_gate` は `ng:ci_check_failed` にし、
+       merge 可否の最終ゲートは `pr-automerge` の `has_failure` と人間判断に残す）。
+    上記 3 以外で `ci_status` が `fail` の場合は必ず `false` にする。
+  - `blocker: false` の gate（妥当でないと却下した指摘・3 巡目以降の絞り込みで回したもの・上記 3 の裁定済み
+    check 失敗）が残っているだけの状態は `mergeable: true` にしてよい。gate の非空は merge を止める理由にしない
+    （`SKILL.md` 手順 2.c と同じ理由）。ここを厳しく取ると、coverage-first で `findings_gated` が常時非空になった
+    場合に `mergeable` 経由で不要な停止やループが起きる。
+  実例: dotrc/docs/incidents/review-loop-non-fixing-rounds-exhaust-cap.md
