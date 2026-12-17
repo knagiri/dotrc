@@ -80,11 +80,13 @@ rl_local_record_path() { local d; d="$(rl_dir)" || return 1; printf '%s\n' "$d/l
 rl_pr_record_path()    { local d; d="$(rl_dir)" || return 1; printf '%s\n' "$d/pr-record.json"; }
 rl_waited_head_path()  { local d; d="$(rl_dir)" || return 1; printf '%s\n' "$d/waited-head"; }
 
-# rl_write <path> -- replace <path> with stdin, which must be JSON, atomically.
+# rl_write <path> -- replace <path> with stdin, which must be exactly one JSON
+# value, atomically. An empty stdin is refused: jq exits 0 on empty input, which
+# would otherwise leave a 0-byte file in place of the list.
 rl_write() {
   local tmp
   tmp="$(mktemp "$1.XXXXXX")" || { rl_err "mktemp next to $1 failed"; return 1; }
-  if ! jq . >"$tmp"; then
+  if ! jq -s 'if length == 1 then .[0] else error("expected one JSON value") end' >"$tmp"; then
     rm -f "$tmp"; rl_err "refusing to write non-JSON to $1"; return 1
   fi
   mv -f "$tmp" "$1" || { rm -f "$tmp"; rl_err "cannot write $1"; return 1; }
@@ -166,7 +168,9 @@ rl_add_items() {
 # - the item is `human` and the change moves it elsewhere without a reason:
 #   a person's question is closed only with the grounds written down;
 # - it rejects or defers a high-severity item without a reason;
-# - it moves an item back to `unsorted` (only a bot's edit does that).
+# - it moves an item back to `unsorted` (only a bot's edit does that);
+# - the item is in a final state and the change alters any field of it (a change
+#   that alters nothing is applied and changes nothing).
 # `fix` is never cleared: a fixed item keeps the instruction it was fixed by.
 # changed_at_review is set to <N> on every applied change of state.
 # Exit 1 (nothing written) only when <json> itself is malformed.
@@ -183,11 +187,15 @@ rl_apply() {
         | ($c.state // ($it.state // null)) as $to
         | (if $it == null then "no such item"
            elif (states | index($to)) == null then "unknown state \($to)"
+           elif (final_states | index($it.state)) != null then
+             (if $to != $it.state then "\($it.state) is final; not reopened"
+              elif ($c | del(.id, .state) | to_entries | any(.value != $it[.key] and (.key != "fix" or (.value | blank | not)))) then "\($it.state) is final; its fields are not changed"
+              else null end)
            elif $to == $it.state then null
-           elif (final_states | index($it.state)) != null then "\($it.state) is final; not reopened"
            elif $to == "unsorted" then "an item is not moved back to unsorted"
            elif $it.state == "human" and ($c.reason | blank) then "leaving human needs a reason"
-           elif ($to == "rejected" or $to == "deferred") and (($c.severity // $it.severity) == "high") and ($c.reason | blank)
+           elif ($to == "rejected" or $to == "deferred") and (($c.severity // $it.severity) == "high")
+                and ((if $c | has("reason") then $c.reason else $it.reason end) | blank)
              then "rejecting or deferring a high-severity item needs a reason"
            else null end) as $why
         | if $why != null then .refused += [{id: $c.id, reason: $why}]
@@ -218,7 +226,7 @@ rl_reopen_if_updated() {
     (try ($t | ep) catch error("rl_reopen_if_updated: bad time \($t)")) as $new
     | ($cur.items | map(.pr != null and .pr.id == $id) | index(true)) as $i
     | if $i == null then {list: $cur, result: "absent"}
-      elif ($cur.items[$i].pr.updatedAt == null) or (($cur.items[$i].pr.updatedAt | ep) < $new) then
+      elif (try ($cur.items[$i].pr.updatedAt | ep) catch null) as $old | ($old == null) or ($old < $new) then
         {list: ($cur | .items[$i].state = "unsorted" | .items[$i].pr.updatedAt = $t
                      | .items[$i].pr.progress = {issue: .items[$i].pr.progress.issue, reply: false, resolve: false, body: false}),
          result: "reopened"}
@@ -233,13 +241,14 @@ rl_reopen_if_updated() {
 # item's pr.progress (e.g. '{"reply": true}') and write the list at once, so a
 # step done on the PR is on disk before the next one is tried.
 rl_set_progress() {
-  local p cur
+  local p cur out
   p="$(rl_list_path)" || return 1
   cur="$(rl_list)" || return 1
-  jq --arg id "$1" --argjson pg "$2" '
+  out="$(jq --arg id "$1" --argjson pg "$2" '
     (.items | map(.id) | index($id)) as $i
     | if $i == null or .items[$i].pr == null then error("rl_set_progress: \($id) is not a PR item") else . end
-    | .items[$i].pr.progress += $pg' <<<"$cur" | rl_write "$p"
+    | .items[$i].pr.progress += $pg' <<<"$cur")" || { rl_err "rl_set_progress: $1 is not a PR item or bad progress"; return 1; }
+  printf '%s\n' "$out" | rl_write "$p"
 }
 
 # rl_base_name <ref> -- print the branch name a base ref stands for, with

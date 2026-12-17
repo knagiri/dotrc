@@ -145,6 +145,43 @@ else
   nope "bot_item_reopens_on_update: r1=$r1 s1=$s1 r2=$r2 state=$(state_of F3) progress=$pg r3=$r3"
 fi
 
+# --- progress.issue survives a reopen; an empty/non-ISO stored time reopens ----
+rl "$repo" rl_add_items '[{"sources":["bot:example-bot"],"pr":{"id":"PRRT_2","kind":"thread","updatedAt":"2026-12-01T00:00:00Z","progress":{"issue":"https://example.com/issues/9"}}},
+  {"sources":["bot:example-bot"],"pr":{"id":"PRC_3","kind":"comment","updatedAt":""}}]' >/dev/null
+rl "$repo" rl_apply '{"review":1,"changes":[{"id":"F5","state":"deferred","reason":"later"}]}' >/dev/null
+rr="$(rl "$repo" rl_reopen_if_updated PRRT_2 2026-12-05T00:00:00Z)"
+if [ "$rr" = reopened ] && [ "$(rl "$repo" rl_list | jq -r '.items[] | select(.id == "F5") | .pr.progress.issue')" = "https://example.com/issues/9" ]; then
+  pass reopen_keeps_progress_issue
+else
+  nope "reopen_keeps_progress_issue: $rr"
+fi
+rr="$(rl "$repo" rl_reopen_if_updated PRC_3 2026-12-05T00:00:00Z 2>&1)"
+if [ "$rr" = reopened ] && [ "$(state_of F6)" = unsorted ]; then pass reopen_with_empty_stored_time; else nope "reopen_with_empty_stored_time: $rr"; fi
+for st in deferred stale not_finding; do
+  rl "$repo" rl_add_items '[{"sources":["x"],"state":"'"$st"'","reason":"r"}]' >/dev/null
+done
+rl "$repo" rl_apply '{"review":4,"changes":[{"id":"F7","state":"deferred","reason":"r"},{"id":"F8","state":"stale","reason":"r"},{"id":"F9","state":"not_finding","reason":"r"}]}' >/dev/null
+if [ "$(state_of F7)$(state_of F8)$(state_of F9)" = deferredstalenot_finding ]; then pass final_states_stay_final; else nope "final_states_stay_final"; fi
+
+# --- a no-op change cannot rewrite a final item ---------------------------------
+rl "$repo" rl_apply '{"review":1,"changes":[{"id":"F4","state":"rejected","reason":"x"}]}' >/dev/null
+rl "$repo" rl_add_items '[{"sources":["x"],"severity":"high","state":"rejected","reason":"kept"}]' >/dev/null
+out="$(rl "$repo" rl_apply '{"review":5,"changes":[{"id":"F10","reason":null},{"id":"F10","state":"rejected","reason":"kept"}]}')"
+if [ "$(field_of F10 reason)" = kept ] && [ "$(jq '.refused | length' <<<"$out")" = 1 ] && [ "$(jq '.applied | length' <<<"$out")" = 1 ]; then
+  pass final_item_fields_not_rewritten
+else
+  nope "final_item_fields_not_rewritten: reason=$(field_of F10 reason) out=$out"
+fi
+
+# --- a failed jq upstream or an empty stdin leaves list.json as it was ----------
+lp="$(rl "$repo" rl_list_path)"
+before="$(cat "$lp")"
+rl "$repo" rl_set_progress F99 '{"reply":true}' >/dev/null 2>&1; a=$?
+rl "$repo" rl_set_progress F1 '{"reply":true}' >/dev/null 2>&1; b=$?   # F1 is not a PR item
+if [ "$a" != 0 ] && [ "$b" != 0 ] && [ -s "$lp" ] && [ "$(cat "$lp")" = "$before" ]; then pass set_progress_failure_keeps_list; else nope "set_progress_failure_keeps_list: $a $b"; fi
+if rl "$repo" rl_write "$lp" </dev/null >/dev/null 2>&1; then nope write_empty_refused; elif [ -s "$lp" ] && [ "$(cat "$lp")" = "$before" ]; then pass write_empty_refused; else nope "write_empty_refused: file changed"; fi
+if printf '1 2' | rl "$repo" rl_write "$lp" >/dev/null 2>&1; then nope write_two_values_refused; else pass write_two_values_refused; fi
+
 # --- a failed write leaves the list as it was --------------------------------
 before="$(rl "$repo" rl_list)"
 rl "$repo" rl_add_items 'not json' >/dev/null 2>&1
