@@ -114,6 +114,7 @@ jobs:
             test/claude-review.test.sh \
             test/claude-schedule.test.sh \
             test/claude-session.test.sh \
+            test/claude-settings-env.test.sh \
             test/claude-spinoff.test.sh \
             test/claude-stop-bg.test.sh \
             test/claude-token-analyze.test.sh \
