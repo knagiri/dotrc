@@ -171,8 +171,13 @@ mkdir -p "$hooks" && ln -s "$dotrc/githooks/pre-commit" "$hooks/pre-commit"
 - **新規 repo**: `README.md` / `CLAUDE.md` / `docs/design/` / `docs/incidents/` を短い雛形で作り、
   `docs/superpowers/`（作業中の spec / plan）を `.gitignore` に入れる。各 doc の中身は
   `repo-docs.md` の役割に従う。雛形は見出しと 1〜2 行に留め、書くことの無い節を埋めない
+  - 加えて `docs/decisions/`（方向の決定）を作る。判断した時点の記録として書き換えないので、
+    書き換えて追随する `docs/design/` と寿命が違う
+  - 要求と振る舞いの記述には専用ディレクトリを作らず、置き先は repo に任せる
 - **既存 repo**: 配置は動かさない。`repo-docs.md` の役割とずれている箇所（README に設計判断や
   経緯が入っている等）を指摘し、移す先の候補を示す。移すかどうかはユーザーが決める
+- repo に doc の定義（テンプレート等）が無ければ、`doc-template <role> <path>` で dotrc の
+  役割ごとのテンプレート（`doc-authoring.md` 観点 0）を写せると案内する
 
 ### 8. 委譲先用の allow
 

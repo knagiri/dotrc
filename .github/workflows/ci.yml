@@ -58,7 +58,9 @@ jobs:
             bin/codex-review \
             bin/codex-review-tally \
             bin/db-query \
+            bin/doc-template \
             bin/dotrc-config-template \
+            bin/dotrc-settings-sync \
             bin/gh-automerge \
             bin/gh-await-reviews \
             bin/gh-issue-file \
@@ -115,8 +117,10 @@ jobs:
             test/context-size-limits.test.sh \
             test/db-query.test.sh \
             test/deploy.test.sh \
+            test/doc-template.test.sh \
             test/dotrc-config-template.test.sh \
             test/dotrc-config.test.sh \
+            test/dotrc-settings-sync.test.sh \
             test/gh-automerge.test.sh \
             test/gh-issue-file.test.sh \
             test/gh-issue-group.test.sh \
