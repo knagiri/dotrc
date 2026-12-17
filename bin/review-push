@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# review-push [git push arguments...] -- push, and remember when and what was
+# pushed so the wait for reviews can start from the push.
+#
+# Runs `git push <arguments>` as given. When it succeeds, writes
+#   {time, head}
+# to push.json in the branch's review state directory (bin/lib/review-list.sh,
+# rl_dir): time is the moment the push returned, ISO-8601 UTC with second
+# precision (what gh-await-reviews --since takes), head is the HEAD that was
+# pushed. bin/review-pr-state hands `time` to gh-await-reviews --since when
+# `head` is the PR's head; without it gh-await-reviews would measure from the
+# moment it is called and wait its full search time on every call. A failed
+# push (a pre-push hook that refused it, a rejected ref, no network) reached no
+# remote, so nothing is recorded and the previous record stays.
+#
+# Whether anything checks the push before it leaves is reported, never
+# enforced. Before pushing it asks `git hook list pre-push`:
+# - no hook at all: prints the line
+#     push 前のチェック無し。repo-baseline の適用を提案
+#   and pushes anyway. Stopping here would leave a repo without a baseline
+#   unable to finish any delegated task; CI and review make up for the check.
+# - a Git without `git hook list` (it ignores hooks defined in the config
+#   without a word): prints
+#     設定の hook は実行されない
+#   and, when the hooks directory (`git rev-parse --git-path hooks`, which
+#   follows core.hooksPath) has no executable pre-push either, the line above.
+# These lines go to stdout; git's own output goes where git puts it (stderr).
+#
+# Nor does it stop a HEAD that the local review has not converged on: the
+# review flow refuses to converge and to merge such a HEAD instead, so a person
+# pushing by hand meets no extra rule.
+#
+# Exit code: that of git push. 1 also when the review state directory cannot
+# be written after a successful push (the push itself has happened; stderr
+# says so).
+#
+# Usage: review-push [git push arguments...]
+
+case "${1:-}" in -h|--help) sed -n '4,40p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
+
+# shellcheck source=bin/lib/review-list.sh
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/review-list.sh"
+
+no_check="push 前のチェック無し。repo-baseline の適用を提案"
+rc=0
+git hook list pre-push >/dev/null 2>&1 || rc=$?
+case "$rc" in
+  0) ;;
+  1) echo "$no_check" ;;   # `warning: no hooks found for event 'pre-push'`
+  *)
+    echo "設定の hook は実行されない"
+    hooks="$(git rev-parse --path-format=absolute --git-path hooks)"
+    [ -x "$hooks/pre-push" ] || echo "$no_check"
+    ;;
+esac
+
+head="$(git rev-parse HEAD)"
+rc=0
+git push "$@" || rc=$?
+[ "$rc" -eq 0 ] || exit "$rc"
+
+dir="$(rl_dir)" || { echo "review-push: pushed, but the push time could not be recorded" >&2; exit 1; }
+jq -n --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg h "$head" '{time: $t, head: $h}' \
+  | rl_write "$dir/push.json" \
+  || { echo "review-push: pushed, but the push time could not be recorded" >&2; exit 1; }
