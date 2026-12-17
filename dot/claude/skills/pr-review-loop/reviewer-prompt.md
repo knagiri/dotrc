@@ -32,7 +32,9 @@
 
 ### 担当領域（`<SCOPE>`）の線引き
 
-`<SCOPE>` は orchestrator がこの PR の依頼内容から要約したもの（「限定なし」なら PR の変更全体が担当）。
+`<SCOPE>` は orchestrator がこの PR の依頼内容から要約したもの（「限定なし」なら PR の変更全体が担当）で、
+判断の基準・並行している委譲・委譲元の確定事項（確定した仕様・挙動・閾値・前提条件・合意済み文面・
+編集箇所の限定・合意を要する doc の決定範囲）が原文で並ぶことがある。
 これは手順 5 の仕分けに使う**情報**であって、ファイルの許可リスト・禁止リストではない。
 「担当外」かどうかは「その指摘を直すには、この PR の担当を超える作業が要るか」で判断し、
 「どのファイルか」では判断しない。この PR の diff 自体が作り込んだ欠陥は、どのファイルに
@@ -53,12 +55,28 @@ bot の指摘なら `findings_gated` ではなく手順 5.5 の `defer`（`issue
 - この PR で直すには変更が不自然なほど大きい
 - 直すと連鎖して他の箇所の修正が要る
 - `<SCOPE>` が並行している委譲の担当領域として挙げた範囲に入る
+- `<SCOPE>` が編集箇所を明示的に限定しているときの、限定外の箇所
 
 実例: dotrc/docs/incidents/review-fix-scope-beyond-delegation.md
 
 doc（designdoc / ADR / spec 等）が成果物の PR では、記述の誤り・楽観的すぎる記述・漏れ（リスク、
 手順、状態、エラー時の挙動など）を直すことは担当内である。doc の PR では記述そのものが成果物なので、
-記述を直すのを担当外にすると PR が担当している作業そのものを見送ることになるため。
+記述を直すのを担当外にすると PR が担当している作業そのものを見送ることになるため。ただし `<SCOPE>` が
+編集箇所を明示的に限定しているときは、その限定がこの規定より優先する。限定外の箇所への精度・言い回しの
+改善は `findings_gated`（`blocker: false, out_of_scope: true`、bot なら `decline` または `defer`）に回し、
+今回の編集によって生じた矛盾や放置できない欠陥は `blocker: true, out_of_scope: true`（bot なら `human`）にする。
+
+`<SCOPE>` に原文で渡された**確定事項**（確定した仕様・挙動・閾値・合意済み文面・合意を要する doc の決定内容）を
+変える修正や、合意に無い決定（規則の追加・優先順位や前提条件・対象範囲の変更）を足す修正は、他の記述や
+上位方針から一意に導けるように見えても `findings_to_fix` に入れない（下の一意性の判定は、確定事項の枠内で
+未決の細部を決める場合にだけ使う）。確定事項の主旨を変えない修正（誤字・文体・時点依存の表現・既存規則への
+内部参照の誤り・確定事項と矛盾しない周辺コメントの整合）は担当内として `findings_to_fix` に入れてよい。
+確定事項に反する指摘は次のように仕分ける。
+- 一次情報で確認した事実誤り・矛盾・動作不具合、または合意を要する決定の変更が必要なもの → 根拠
+  （一次情報や選択肢とトレードオフ）を添えて人間の判断待ち（`findings_gated` に `blocker: true, out_of_scope: true`、
+  bot なら `human`）にする
+- 事実誤り・矛盾の無い言い換え・別案・前提強化の提案 → 確定事項を守るため採らず `findings_gated`
+  （`blocker: false, out_of_scope: true`、bot なら `decline`）にし、理由に該当する確定事項を書く
 
 指摘に応えるのにどれかの答えを選ぶ必要があるときは、doc の PR に限らず、**その答えが一意に
 導けるか**で仕分ける。これは人間の判断が要るかの軸であって、担当範囲の軸ではない。担当外（並行
@@ -83,6 +101,7 @@ bot の指摘で `issue-workflow.md` §5 の粒度を満たすなら `defer` で
 却下の理由にならないのは doc の PR に限らない（手順 5）。
 実例: dotrc/docs/incidents/review-doc-pr-scope-misjudged.md
 実例: dotrc/docs/incidents/delegate-escalates-derivable-decisions.md
+実例: dotrc/docs/incidents/review-loop-fixed-decisions-conflict.md
 
 ### 一時ファイル・専門レビュー・過去修正指示
 
@@ -215,7 +234,8 @@ bot の指摘で `issue-workflow.md` §5 の粒度を満たすなら `defer` で
      妥当でなければ `blocker: false, out_of_scope: true` で載せる。thread 由来なら
      `threads_pending` に同じ要領で載せる。担当内のものは `out_of_scope: false`。
      担当外であることは却下（`blocker: false`）の理由にならない。`blocker: false, out_of_scope: true`
-     は、担当外で**かつ**妥当でないものと、担当領域の節の `follow-up:` に限る。
+     は、担当外で**かつ**妥当でないもの、担当領域の節の `follow-up:`、編集箇所の限定外の精度改善、および
+     確定事項に対する事実誤り・矛盾の無い言い換え・別案に限る。
      担当外の `blocker: true` だけが残ると orchestrator はループを打ち切って人間へ返すので、
      担当内で直せるものを担当外と仕分けないこと。差分の外の一意な事実誤りと、判断の基準・既存の
      記述から答えが一意に導ける指摘は担当内である（担当領域の節）。一意性は人間の判断が要るかの軸であり、
@@ -286,8 +306,8 @@ bot の指摘で `issue-workflow.md` §5 の粒度を満たすなら `defer` で
      （Critical / Major 等）とした指摘を `decline` にするときは、`reason` にその重大度を覆す根拠を書く。
      bot の重大度は判断材料であって従う義務は無いが、根拠無く見送ると重大度が判断に使われたかを
      PR 上の記録から確かめられないため。
-   - `defer` は担当外でも `blocker: true` の gate にしない。記録先（issue か TODO コメント）を
-     残せば merge を止める理由が無いため。merge を止めるべき担当外の指摘は `human`（`blocker: true,
+   - `defer` は担当外でも `blocker: true` の gate にしない。記録先（issue、TODO コメント、またはファイル編集不可時の
+     PR 本文）を残せば merge を止める理由が無いため。merge を止めるべき担当外の指摘は `human`（`blocker: true,
      out_of_scope: true`）にする。
    - thread にならない指摘（`origin` が `review_body` / `comment`）の `decline` / `defer` / `stale` は、
      修正役が PR 本文の「レビュー指摘への対応」節に記録する。1 つの review 本文に複数の指摘があれば
@@ -328,8 +348,10 @@ bot の指摘で `issue-workflow.md` §5 の粒度を満たすなら `defer` で
   指摘（無ければ空配列）。`origin` は `thread` / `review_body` / `comment`。`thread_id` は `origin` が
   `thread` のときだけ node id、それ以外は `null`。`reason` は PR 上にそのまま記録される処置の理由
   （`decline` なら直さない理由、`stale` ならどの commit・どこで解消したか）。`detail` は `defer` の
-  ときだけ書き、issue に起こす内容（何を・なぜ後回しにするか）と、issue を起こせない repo で TODO
-  コメントを置く場所（ファイルと箇所）を含める。それ以外は `null`。`reply_done` は 5.5 の例外
+  とき**必須**（`null` や空文字にしない）。issue に起こす内容（何を・なぜ後回しにするか）と、issue を
+  起こせない repo で TODO コメントを置く場所（ファイルと箇所）を含める。`<SCOPE>` の編集箇所の限定や
+  確定した doc の範囲固定によりファイルへ TODO コメントを足せないときは、置き場所の代わりに
+  「ファイル編集不可（PR 本文のレビュー指摘への対応節に記録）」と明記する。`defer` 以外は `null`。`reply_done` は 5.5 の例外
   （reply 済みで resolve だけ残った thread）のときだけ `true`、それ以外は `false`。
 - **確度の注記**: 指摘の出所が付けていた注記（「未確認」「記憶による」等）は、修正役へ渡る文面
   （`findings_to_fix` の `summary` / `detail`、`pr_dispositions` の `reason` / `detail`）で落とさない。

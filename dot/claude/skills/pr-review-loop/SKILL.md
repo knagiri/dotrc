@@ -15,9 +15,8 @@ review と merge を別 skill に分けているのは、merge を見送る理�
 あっても review は回すためである。merge を見送るときもこの skill は呼ぶ。
 
 1 イテレーションは **レビュー役 → 修正役** の 2 役に分かれる。レビューと修正では求められる能力が違うので
-役を分け、dispatch 時のモデル tier を固定する（レビュー役=上位 tier `heavy`: Claude=`opus` / agy=`pro`、
-修正役=標準 tier `standard`: Claude=`sonnet` / agy=`flash`。手順 2.a-1 / 2.a-2）。両役とも同一 agent の
-fresh subagent（Claude: `Task(subagent_type: "general-purpose", ...)`、agy: `invoke_subagent(TypeName: "self", ...)`）で、
+役を分け、dispatch 時のモデル tier を固定する（レビュー役=上位 tier `heavy`、修正役=標準 tier `standard`。
+具体的な呼び出し形は後述「subagent への受け渡し形」）。両役とも同一 agent の fresh subagent で、
 詳細な指示書は同ディレクトリの `reviewer-prompt.md` / `fixer-prompt.md` に外出ししている。orchestrator は
 可変パラメータと該当ファイルを最初に `Read` する指示だけを渡し、長文プロンプトを親のコンテキスト・output に抱えない。
 レビュー役は**コードを触らない**ので、「直すと決めた」判断と「直した」実作業が別文脈に分かれ、
@@ -181,24 +180,22 @@ thread の resolve は reply コメントの投稿とは別物で、`gh-commands
       `<SPECIALIST_FINDINGS>` には落ちた観点を「（失敗: <観点名>）」と書き、全滅・skip のときは
       「なし（専門レビューは skip / 全失敗）」とする。
 
-   a-1. **レビュー**: 同一 agent の上位 tier fresh subagent（`heavy`: Claude=`Task(subagent_type: "general-purpose", model: "opus")` /
-      agy=`invoke_subagent(TypeName: "self", Model: "pro")`）を 1 つ dispatch する。
-      後述「subagent への受け渡し形（プロンプト外出し）」の「レビュー役」に従い、**最初にこの skill が配置されて
-      いるディレクトリ配下の `reviewer-prompt.md`（Claude Code では `~/.claude/skills/pr-review-loop/reviewer-prompt.md`、
-      `agy` では `~/.gemini/config/skills/pr-review-loop/reviewer-prompt.md`）を `Read` して手順どおり実行する指示**と、
-      可変パラメータ（`<PR>` / `<owner>` / `<repo>` / `<ITERATION>` /
-      `<DETECTION_REPORT>`（イテレーション 1 は手順 0、2 以降は a-0 の値） / `<GATED_CARRYOVER>`（イテレーション 1 は空） /
-      `<OPEN_BLOCKERS>`（空なら「なし」） / `<SCOPE>` / `<SPECIALIST_FINDINGS>`（2 巡目以降は
-      「なし（1 巡目のみ実施）」） / `<PRIOR_FIXES>`（1 巡目や修正未実施時は「なし」、前巡までに修正役へ渡した
-      `findings_to_fix` があれば累積全文））だけを埋めて渡す。**`reviewer-prompt.md` の本文を `Task` の `prompt` へ
-      書き写さない。** レビュー役は最終メッセージにレビュー verdict JSON だけを返す。a-1 の再 dispatch では
-      a-0.5 をやり直さず、同じ `<SPECIALIST_FINDINGS>`・`<OPEN_BLOCKERS>`・`<PRIOR_FIXES>` を渡す。
+   a-1. **レビュー**: 後述「subagent への受け渡し形」の「レビュー役」に従い、上位 tier `heavy` の fresh subagent を
+      1 つ dispatch する（`<DETECTION_REPORT>` は 1 巡目が手順 0・2 巡目以降が a-0、`<GATED_CARRYOVER>` は 1 巡目空、
+      `<OPEN_BLOCKERS>` は空なら「なし」、`<SPECIALIST_FINDINGS>` は 2 巡目以降「なし（1 巡目のみ実施）」、
+      `<PRIOR_FIXES>` は 1 巡目や修正未実施時は「なし」で、あれば前巡までに修正役へ渡した `findings_to_fix` の累積全文）。
+      **`reviewer-prompt.md` の本文を `Task` の `prompt` へ書き写さない。** レビュー役は最終メッセージに
+      レビュー verdict JSON だけを返す。a-1 の再 dispatch では a-0.5 をやり直さず、同じ `<SPECIALIST_FINDINGS>`・
+      `<OPEN_BLOCKERS>`・`<PRIOR_FIXES>` を渡す。
 
       **`<SCOPE>` の埋め方**: orchestrator が自分の文脈（委譲プロンプトの WHAT / HOW 等）から「この PR が
       何を担当しているか」を数行で要約して埋める。全イテレーションで同じ値を使う。**空にしない**（限定が無い
-      手動起動等は「限定なし（PR の変更全体が担当）」と明記）。呼び出し元から判断の基準や並行している委譲の
-      担当領域を渡されていれば、要約と並べて原文のまま含める。渡すのは担当領域という**情報**であって、
-      触ってよいファイルの許可リスト・禁止リストではない。
+      手動起動等は「限定なし（PR の変更全体が担当）」と明記）。呼び出し元から判断の基準・並行している委譲の
+      担当領域・**確定事項**（HOW / WHAT で確定した仕様・挙動・閾値・前提条件・合意済み文面・編集箇所の限定・
+      合意を要する doc の決定範囲）を渡されていれば、要約で落とさず原文のまま並べて含める。渡すのは
+      「何が決まっていて変えないか」と担当領域の情報だけで、「なぜそう実装したか」という author の実装意図や
+      経緯は渡さない（不変条件の独立性を保つ）。触ってよいファイルの許可リスト・禁止リストではない。
+      実例: dotrc/docs/incidents/review-loop-fixed-decisions-conflict.md
 
       **API / tool 由来の失敗は再 dispatch する（イテレーションを消費しない）**: 次のいずれかに当たったら、
       レビュー役はレビューを 1 巡も終えていない。
@@ -234,18 +231,20 @@ thread の resolve は reply コメントの投稿とは別物で、`gh-commands
          `out_of_scope` は最後に確認した値を使う。**2.c ではこの項目を、その verdict に `blocker: true`
          （記録している `out_of_scope`）で載っているものとして扱う。**
       4. `blocker: true` で `blocker_id` が `null`、または `OPEN_BLOCKERS` に無い ID の項目 → 新規として採番し追加する。
+      5. **確定事項との衝突照合（修正役 dispatch 前）**: `findings_to_fix` に `<SCOPE>` の確定事項・編集箇所の
+         限定と衝突する項目があれば、修正役へ渡さず（`detail` の即興書き換えもしない）、`findings_to_fix` から
+         外して `OPEN_BLOCKERS` に `out_of_scope: true` で登録する（既存 `blocker_id` があればその ID を維持し
+         `out_of_scope: true` に更新、無ければ新規採番。`thread_id`・`specialist_severity` があれば写し、理由に
+         衝突した確定事項と指摘要旨を書く）。他の担当内修正があれば次巡のレビュー役が `<OPEN_BLOCKERS>` で
+         独立に再判定し、無ければ手順 2.c で停止して委譲元へ返す。
 
       実例: dotrc/docs/incidents/review-loop-blocker-dropped-between-rounds.md
+      実例: dotrc/docs/incidents/review-loop-fixed-decisions-conflict.md
 
-   a-2. **修正**: レビュー verdict の `findings_to_fix` か、`pr_dispositions` のうち `action` が `decline` / `defer` /
-      `stale` のもの（以下「実行する処置」）が**非空のときだけ**、同一 agent の標準 tier fresh subagent
-      （`standard`: Claude=`Task(subagent_type: "general-purpose", model: "sonnet")` /
-      agy=`invoke_subagent(TypeName: "self", Model: "flash")`）を 1 つ dispatch する。後述「subagent への受け渡し形（プロンプト外出し）」の「修正役」に従い、
-      **最初にこの skill が配置されているディレクトリ配下の `fixer-prompt.md`（Claude Code では
-      `~/.claude/skills/pr-review-loop/fixer-prompt.md`、`agy` では `~/.gemini/config/skills/pr-review-loop/fixer-prompt.md`）を
-      `Read` して手順どおり実行する指示**と、`<PR>`・
-      **`findings_to_fix`・実行する処置だけ**を埋めて渡す。**`findings_gated` は渡さない**
-      （人間の議論待ち等を勝手に直させないため）。`not_a_finding` も渡さない。修正役は修正 verdict JSON だけを返す。
+   a-2. **修正**: レビュー verdict の `findings_to_fix`（a-1.5 の照合 5 で外した項目を除く）か、`pr_dispositions` のうち `action` が `decline` / `defer` /
+      `stale` のもの（以下「実行する処置」）が**非空のときだけ**、後述「subagent への受け渡し形」の「修正役」に従い、
+      標準 tier `standard` の fresh subagent へ `<PR>`・**`findings_to_fix`・実行する処置だけ**を渡す。
+      **`findings_gated` は渡さない**（人間の議論待ち等を勝手に直させないため）。`not_a_finding` も渡さない。修正役は修正 verdict JSON だけを返す。
       どちらも空ならこの手順はスキップし、`made_changes` は `false`、`dispositions_done` は空として扱う。
 
       **次巡の一次情報検証のための記録（`PRIOR_FIXES`）**: 修正役を dispatch したら、渡した `findings_to_fix` を
@@ -271,7 +270,8 @@ thread の resolve は reply コメントの投稿とは別物で、`gh-commands
       resolve 失敗の thread も `reviewer-prompt.md` 手順 5.5 の例外で `reply_done: true` として再試行される）。
 
    b. 返ってきた JSON を parse する（レビュー verdict と、修正役を走らせたならその修正 verdict の両方）。
-      JSON の parse に失敗した場合（verdict を返そうとした最終メッセージが壊れている・スキーマを満たさない）は
+      JSON の parse に失敗した場合（verdict を返そうとした最終メッセージが壊れている・スキーマを満たさない。
+      `pr_dispositions` で `action: "defer"` なのに `detail` が `null` または空文字の場合も含む）は
       当イテレーションを失敗扱いとし、次イテレーションへ進む（5 回上限を 1 消費する）。verdict の体を成していない
       エラー通知は parse 失敗ではなく、レビュー役なら a-1、修正役なら a-2 の「API / tool 由来の失敗」の対象。
 
