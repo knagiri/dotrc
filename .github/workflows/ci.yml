@@ -92,6 +92,7 @@ jobs:
             bin/lib/gh-request-approval.sh \
             bin/lib/grant-gate.sh \
             bin/lib/issue-repo.sh \
+            bin/lib/review-list.sh \
             bin/lib/wt-stash-lock.sh \
             githooks/lib/run-configured.sh \
             githooks/post-merge \
@@ -140,6 +141,7 @@ jobs:
             test/git-wt-stash.test.sh \
             test/post-merge-hook.test.sh \
             test/pre-commit-hook.test.sh \
+            test/review-list.test.sh \
             test/lib/mutate.sh \
             test/lib/sandbox.sh \
             test/sandbox-usage.test.sh \
