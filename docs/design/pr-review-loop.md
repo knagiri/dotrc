@@ -83,3 +83,31 @@ Bug Detection / Code Quality）を `reviewer-prompt.md` の手順 3 に統合し
 - 機械的に縛るなら `PreToolUse` hook（レビュー役からの commit / push / resolve を deny）への昇格になるが、
   両役が同じ `general-purpose` のため hook 側で agent 種別から見分けられない。誤動作が未観測である間は、
   散文の不変条件と役割分離（commit / push / resolve を実行するのは修正役だけ）で運用する。
+
+## 修正役が動かない巡の即時終端と `mergeable` / `ci_status` の責務分離
+
+`findings_to_fix` と実行する処置がともに空の巡（修正役が動かない巡）は、次のイテレーションへ進めず、
+その巡で収束（手順 3）または停止・報告（手順 4）へ終端する。あわせて、`mergeable` はレビュー観点の
+判定に限定し、CI の `pending` 待ちや人の approval 待ちは `pr-automerge` と GitHub 側へ委ねる。
+
+理由:
+
+- 修正役が動かない巡では HEAD・PR 本文・thread のいずれも変わらないため、次巡のレビュー役を回しても
+  同じ verdict が再生産されるだけで、最大 5 回の上限とコストだけが消費される。
+- `ci_status: pending` や人の approval 待ちは後段の `pr-automerge`（auto-merge と branch protection）が
+  待つ責務であり、レビューの合否（`mergeable`）へ混ぜると、CI の所要時間が長い repo や人間承認前提の
+  PR で空回りが起きる。
+- `ci_status: fail` には「PR 起因で直すもの」「担当外・外部要因で直せないもの」「意図した変更を検出する
+  advisory / non-required な check の失敗」の 3 種が混ざる。前二者は `findings_to_fix` または
+  `findings_gated`（`blocker: true, out_of_scope: true`）へ仕分けて前者は修正・後者は即停止へ流し、
+  3 つ目だけは根拠付きで `findings_gated`（`blocker: false`）として `mergeable: true`・
+  `approve_gate: ng:ci_check_failed` で収束させる。`pr-automerge` の `has_failure` ゲートは維持されるため、
+  誤マージは起きず、レビュー完了の事実だけを正確に残せる。
+- bot 指摘への処置（reply / resolve / PR 本文追記）だけでコードを変えなかった巡は、記録の残存を
+  fresh なレビュー役で検証する保証を保ちつつ、コード修正の往復上限 5 とは別枠（ループ全体最大 2 回）で
+  数える。
+- 1 巡目のみの専門レビュー（手順 1）は diff しか読まないため、`gh-await-reviews`（手順 2.a-0）より前に
+  実行し、全巡でレビュー役 dispatch の直前に `LAST_SEEN` を確定する。専門レビューの実行中に届いた
+  コメントで `LAST_SEEN` が古くなり、手順 3.a が既読コメントを遅着と誤認する構造を断つためである。
+
+実例: `docs/incidents/review-loop-non-fixing-rounds-exhaust-cap.md`
