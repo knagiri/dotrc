@@ -57,6 +57,9 @@ set -euo pipefail
 #   Then, in this order:
 #     to_fix left -> run_fixer, unless this is review 5 or --sort-only: stop
 #     human left  -> stop (waits for a person, including out-of-scope items)
+#     HEAD is not the HEAD the reviewer was started on (reviewer_head, kept in
+#                    the state) -> the next review, or stop at review 5: the
+#                    commit that arrived meanwhile was not reviewed
 #     otherwise   -> converged; writes the local record {head, base,
 #                    approve_gate} to rl_local_record_path
 #
@@ -79,11 +82,15 @@ set -euo pipefail
 # order (no loop started, the loop is not waiting for this subagent, or
 # <output-file> is not the path handed out); 3 git / environment failure
 # (not on a branch, base not found, state not writable). On a non-0 exit
-# nothing is printed on stdout and the state is unchanged.
+# nothing is printed on stdout and local-state.json is unchanged. Two things
+# can still have been written: fixer-done may exit 3 after it wrote the fixer's
+# result into the findings list (running it again changes nothing more), and
+# start removes the local record just before it saves the state (so only a
+# failure of that save leaves the record gone).
 #
 # State: <rl_dir>/local-state.json (see bin/lib/review-list.sh for rl_dir),
 # one loop at a time per branch and worktree:
-#   {review, restarts, fixer_failures, fixer_head, base, base_ref, pr, draft,
+#   {review, restarts, fixer_failures, fixer_head, reviewer_head, base, base_ref, pr, draft,
 #    narrow_flag, sort_only, io_dir, phase: "reviewer"|"fixer"|"done",
 #    input, output, last_error, approve_gate}
 
@@ -143,6 +150,9 @@ emit() {
       output="$(jq -n --arg p "$(sget .output)" '$p')" ;;
     *) sset '.phase = "done" | .input = null | .output = null' ;;
   esac
+  if [ "${drop_local_record:-0}" = 1 ]; then
+    rm -f "$(rl_local_record_path)" || die 3 "cannot remove the local record"
+  fi
   save_state
   jq -cn --arg a "$1" --argjson r "$(sget .review)" --argjson n "$narrow" \
     --argjson i "$input" --argjson o "$output" --arg why "$2" \
@@ -170,7 +180,8 @@ run_reviewer() { # <reason>
      retry: (if $st.restarts > 0
              then {attempt: $st.restarts, max: $maxrs, previous_error: $st.last_error}
              else null end)}' | rl_write "$in" || die 3 "cannot write $in"
-  sset --arg in "$in" --arg out "$out" '.phase = "reviewer" | .input = $in | .output = $out'
+  sset --arg in "$in" --arg out "$out" --arg h "$head" \
+    '.phase = "reviewer" | .input = $in | .output = $out | .reviewer_head = $h'
   emit run_reviewer "$1"
 }
 
@@ -248,11 +259,11 @@ cmd_start() {
     cp -- "$draft" "$io/pr-draft.md" || die 3 "cannot copy $draft"
     draft="$io/pr-draft.md"
   fi
-  d="$(rl_local_record_path)" || die 3 "no state dir"
-  rm -f "$d"
+  rl_local_record_path >/dev/null || die 3 "no state dir"
+  drop_local_record=1   # emit removes the record when everything that can fail has passed
   st="$(jq -cn --arg br "$base_ref" --arg b "$(rl_base_name "$base_ref")" --argjson pr "$pr" \
     --arg draft "$draft" --argjson nf "$narrow" --argjson so "$sort_only" --arg io "$io" '
-    {review: 1, restarts: 0, fixer_failures: 0, fixer_head: null, base: $b, base_ref: $br,
+    {review: 1, restarts: 0, fixer_failures: 0, fixer_head: null, reviewer_head: null, base: $b, base_ref: $br,
      pr: $pr, draft: (if $draft == "" then null else $draft end), narrow_flag: $nf,
      sort_only: $so, io_dir: $io, phase: "reviewer", input: null, output: null,
      last_error: null, approve_gate: null}')"
@@ -265,6 +276,8 @@ cmd_start() {
 reviewer_shape_error='
   def blank: . == null or (tostring | test("^\\s*$"));
   def str_or_null: . == null or type == "string";
+  def issue_ok: . == null or (type == "object" and (.title | type) == "string" and (.title | blank | not)
+                              and (.body | type) == "string" and (.body | blank | not));
   def in_set($s): . as $v | $s | index([$v]) != null;
   ["high","medium","low"] as $sev
   | ["correctness","security","other"] as $cat
@@ -276,13 +289,16 @@ reviewer_shape_error='
              or (has("state") and (.state | type) != "string")
              or (has("severity") and (.severity | in_set($sev) | not))
              or (has("category") and (.category | in_set($cat) | not))
-             or ((.reason | str_or_null) | not) or ((.fix | str_or_null) | not))
-      then "changes の項目の形が違う（id は文字列、severity / category は決まった値）"
+             or ((.reason | str_or_null) | not) or ((.fix | str_or_null) | not)
+             or ((.location | str_or_null) | not) or ((.summary | str_or_null) | not)
+             or ((.issue | issue_ok) | not))
+      then "changes の項目の形が違う（id は文字列、severity / category は決まった値、location / summary は文字列、issue は null か空でない title と body の object）"
     elif any(.new_items[]?; type != "object" or (.summary | type) != "string" or (.summary | blank)
              or (.state | in_set($new_states) | not) or (.severity | in_set($sev) | not)
              or (.category | in_set($cat) | not) or ((.location | str_or_null) | not)
-             or (.fix | type) != "string" or ((.reason | str_or_null) | not))
-      then "new_items の項目の形が違う（summary・fix は文字列、state は unsorted と fixed 以外、severity / category は決まった値）"
+             or (.fix | type) != "string" or ((.reason | str_or_null) | not)
+             or ((.issue | issue_ok) | not))
+      then "new_items の項目の形が違う（issue は null か空でない title と body の object、summary・fix は文字列、state は unsorted と fixed 以外、severity / category は決まった値）"
     elif any(.new_items[]?; (.state == "rejected" or .state == "deferred") and .severity == "high" and (.reason | blank))
       then "重大度 high の new_items を却下・後回しにするには reason が要る"
     else "" end'
@@ -358,7 +374,15 @@ cmd_reviewer_done() {
   if jq -e 'any(.items[]; .state == "human")' <<<"$list" >/dev/null; then
     emit stop "人間の判断待ちの項目が残った（担当外を含む）"
   fi
-  local rp
+  local rp rh
+  rh="$(sget '.reviewer_head // ""')"
+  if [ -n "$rh" ] && [ "$rh" != "$(head_now)" ]; then
+    # A commit landed while the reviewer ran: HEAD is not what it reviewed.
+    if [ "$n" -ge "$MAX_REVIEWS" ]; then
+      emit stop "レビュー $MAX_REVIEWS 回の上限に達したが、レビュー役の起動後に HEAD が動いた（レビューしていない commit がある）"
+    fi
+    next_review "レビュー役の起動後に HEAD が動いた（$rh から $(head_now)）ので、動いた HEAD をレビュー $((n + 1)) 回目で確かめる"
+  fi
   rp="$(rl_local_record_path)" || die 3 "no state dir"
   jq -n --arg h "$(head_now)" --arg b "$(sget .base)" --arg g "$gate" \
     '{head: $h, base: $b, approve_gate: $g}' | rl_write "$rp" || die 3 "cannot write $rp"

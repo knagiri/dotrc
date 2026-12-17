@@ -90,4 +90,19 @@ git -C "$repo" commit -q --allow-empty -m change4
 out="$(cd "$repo" && PATH="$stub:$PATH" "$bin" -q origin feature/foo 2>/dev/null)"
 if [ "$out" = "設定の hook は実行されない" ]; then pass old_git_with_hookdir_hook; else nope "old_git_with_hookdir_hook: $out"; fi
 
+# --- `git hook list` failing in another way is reported, not read as an old Git ---------
+cat >"$stub/git" <<STUB
+#!/usr/bin/env bash
+if [ "\${1:-}" = hook ] && [ "\${2:-}" = list ]; then echo "fatal: broken" >&2; exit 128; fi
+exec "$real_git" "\$@"
+STUB
+git -C "$repo" commit -q --allow-empty -m change5
+out="$(cd "$repo" && PATH="$stub:$PATH" "$bin" -q origin feature/foo 2>"$tmp/err")"; rc=$?
+if [ "$rc" -eq 0 ] && [ -z "$out" ] && grep -qF 'review-push: git hook list failed (exit 128)' "$tmp/err" \
+  && [ "$(remote_head)" = "$(git -C "$repo" rev-parse HEAD)" ]; then
+  pass hook_list_other_failure_reported
+else
+  nope "hook_list_other_failure_reported: rc=$rc out=$out err=$(cat "$tmp/err")"
+fi
+
 exit "$fail"

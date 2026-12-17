@@ -308,6 +308,74 @@ else
   nope "input_file_has_no_bot_body: act=$act fixer_input=$(cat "$fin" 2>/dev/null) stub_log=$(cat "$tmp/stub.log" 2>/dev/null)"
 fi
 
+# --- the shape of `issue` in changes and new_items --------------------------------
+new_repo issue-shape
+rl rl_add_items '[{"sources":["specialist:pr-test-analyzer"],"location":"bin/x:3","summary":"no test","severity":"low","category":"other"}]' >/dev/null
+before="$(rl rl_list)"
+is_ok=1
+for bad in '"follow up"' '{"title":"t"}' '{"title":"","body":"b"}' '{"title":"t","body":7}'; do
+  act="$(rls start --base main)"
+  rev '{"approve_gate":"ok","changes":[{"id":"F1","state":"deferred","reason":"later","issue":'"$bad"'}]}'
+  if [ "$(f .action)/$(f .review)" != run_reviewer/1 ] || [ "$(rl rl_list)" != "$before" ]; then nope "issue_shape_change ($bad): $act"; is_ok=0; fi
+  act="$(rls start --base main)"
+  rev '{"approve_gate":"ok","changes":[{"id":"F1","state":"rejected","reason":"r"}],"new_items":[{"location":"a:1","summary":"s","fix":"f","severity":"low","category":"other","state":"deferred","reason":"r","issue":'"$bad"'}]}'
+  if [ "$(f .action)/$(f .review)" != run_reviewer/1 ] || [ "$(rl rl_list)" != "$before" ]; then nope "issue_shape_new_item ($bad): $act"; is_ok=0; fi
+done
+act="$(rls start --base main)"
+rev '{"approve_gate":"ok","changes":[{"id":"F1","state":"deferred","reason":"later","location":7}]}'
+[ "$(f .action)/$(f .review)" = run_reviewer/1 ] || { nope "location_not_string: $act"; is_ok=0; }
+act="$(rls start --base main)"
+rev '{"approve_gate":"ok","changes":[{"id":"F1","state":"deferred","reason":"later","issue":{"title":"t","body":"b"}}],"new_items":[{"location":"a:1","summary":"s","fix":"f","severity":"low","category":"other","state":"deferred","reason":"r","issue":{"title":"t2","body":"b2"}}]}'
+if [ "$(f .action)" = converged ] && [ "$(rl rl_list | jq -c '[.items[].issue.title]')" = '["t","t2"]' ]; then :; else nope "issue_shape_valid: $act"; is_ok=0; fi
+[ "$is_ok" = 1 ] && pass issue_shape_validated
+
+# --- HEAD moved while the reviewer ran ---------------------------------------------
+new_repo head-moved
+act="$(rls start --base main)"
+git -C "$repo" commit -q --allow-empty -m "landed during the review"
+rev "$NOTHING"
+if is head_moved_runs_next_review run_reviewer 2 && [ ! -e "$(rl rl_local_record_path)" ]; then
+  git -C "$repo" commit -q --allow-empty -m second
+  head2="$(git -C "$repo" rev-parse HEAD)"
+  rev "$NOTHING"
+  [ "$(f .action)/$(f .review)" = run_reviewer/3 ] || nope "head_moved_again: $act"
+  rev "$NOTHING"
+  if is head_moved_then_converges converged 3 && [ "$(jq -r .head "$(rl rl_local_record_path)")" = "$(git -C "$repo" rev-parse HEAD)" ] && [ "$head2" != "" ]; then
+    pass head_moved_during_review_not_converged
+  fi
+fi
+new_repo head-moved-5
+act="$(rls start --base main)"
+if advance_to_5; then
+  git -C "$repo" commit -q --allow-empty -m late
+  rev "$NOTHING"
+  if is head_moved_at_5_stops stop 5 && [ ! -e "$(rl rl_local_record_path)" ]; then pass head_moved_at_review_5_stops; fi
+fi
+
+# --- start keeps the record when it fails before the new loop is saved ---------------
+new_repo start-fails
+act="$(rls start --base main)"; rev "$NOTHING"
+rec="$(rl rl_local_record_path)"
+printf 'not json' >"$(rl rl_list_path)"
+rc=0; out="$(rls start --base main 2>/dev/null)" || rc=$?
+if [ "$rc" = 3 ] && [ -z "$out" ] && [ -f "$rec" ]; then pass start_failure_keeps_local_record; else nope "start_failure_keeps_local_record: rc=$rc out=$out"; fi
+
+# --- the fixer's output boundary ------------------------------------------------------
+fb=0
+for bad in 'not json' '{"fixed":"F1"}' '{"fixed":["F1"],"unfixed":[{"id":"F1"}]}' '{"fixed":["F1"],"unfixed":{"id":"F1","reason":"r"}}' '[1]'; do
+  fb=$((fb + 1)); new_repo "fixer-bad$fb"
+  act="$(rls start --base main)"; rev "$NEW_FIX"
+  fixer "$bad" commit
+  if [ "$(f .action)/$(f .review)" != run_reviewer/2 ] || [ "$(state_of F1)" != to_fix ]; then nope "fixer_bad_output ($bad): $act state=$(state_of F1)"; fi
+done
+new_repo fixer-ids
+act="$(rls start --base main)"
+rev "$(out_with "$(new_item to_fix high correctness)" "$(new_item rejected low other "not needed")")"
+fixer '{"fixed":["F1","F2","F9"],"unfixed":[{"id":"F1","reason":"x"},{"id":"F2","reason":"y"}]}' commit
+if [ "$(state_of F1)" = fixed ] && [ "$(state_of F2)" = rejected ] && [ "$(rl rl_list | jq '.items | length')" = 2 ] && [ "$(f .action)" = run_reviewer ]; then
+  pass fixer_ids_fixed_wins_and_foreign_ignored
+else nope "fixer_ids_fixed_wins_and_foreign_ignored: F1=$(state_of F1) F2=$(state_of F2) act=$act"; fi
+
 # --- sort_only ---------------------------------------------------------------------
 new_repo sort-only
 act="$(rls start --base main --sort-only)"

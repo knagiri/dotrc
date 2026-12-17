@@ -21,12 +21,16 @@ set -euo pipefail
 #     push 前のチェック無し。repo-baseline の適用を提案
 #   and pushes anyway. Stopping here would leave a repo without a baseline
 #   unable to finish any delegated task; CI and review make up for the check.
-# - a Git without `git hook list` (it ignores hooks defined in the config
-#   without a word): prints
+# - a Git without `git hook list` (exit 129, git's code for an unknown
+#   subcommand; it ignores hooks defined in the config without a word): prints
 #     設定の hook は実行されない
 #   and, when the hooks directory (`git rev-parse --git-path hooks`, which
 #   follows core.hooksPath) has no executable pre-push either, the line above.
-# These lines go to stdout; git's own output goes where git puts it (stderr).
+# - `git hook list` failing in any other way (exit 128: not a checkout, a broken
+#   config): prints `review-push: git hook list failed (exit N)` on stderr and
+#   pushes anyway; whether a hook exists is unknown, so neither line above is
+#   printed.
+# The lines above go to stdout; git's own output goes where git puts it (stderr).
 #
 # Nor does it stop a HEAD that the local review has not converged on: the
 # review flow refuses to converge and to merge such a HEAD instead, so a person
@@ -38,7 +42,7 @@ set -euo pipefail
 #
 # Usage: review-push [git push arguments...]
 
-case "${1:-}" in -h|--help) sed -n '4,40p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
+case "${1:-}" in -h|--help) sed -n '4,43p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
 
 # shellcheck source=bin/lib/review-list.sh
 . "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/review-list.sh"
@@ -49,11 +53,12 @@ git hook list pre-push >/dev/null 2>&1 || rc=$?
 case "$rc" in
   0) ;;
   1) echo "$no_check" ;;   # `warning: no hooks found for event 'pre-push'`
-  *)
+  129)
     echo "設定の hook は実行されない"
     hooks="$(git rev-parse --path-format=absolute --git-path hooks)"
     [ -x "$hooks/pre-push" ] || echo "$no_check"
     ;;
+  *) echo "review-push: git hook list failed (exit $rc)" >&2 ;;
 esac
 
 head="$(git rev-parse HEAD)"
