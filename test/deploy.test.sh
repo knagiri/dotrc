@@ -839,12 +839,18 @@ if command -v jq >/dev/null 2>&1 && command -v flock >/dev/null 2>&1; then
   n2s_saved="$sandbox/n2s-saved.json"
   printf '{"permissions":{"allow":["Bash(example-a *)","Bash(local-cmd *)"],"deny":["Bash(example-x *)"]},"autoMode":{"enabled":true}}\n' \
     >"$n2s_saved"
-  sandboxed "$home_n2s" "$nrepo/bin/dotrc-settings-sync" migrate --source "$n2s_saved" claude >/dev/null 2>&1
+  sandboxed "$home_n2s" "$nrepo/bin/dotrc-settings-sync" migrate --source "$n2s_saved" claude >/dev/null 2>&1; rc_n2s_pre=$?
+  check "migrate --source claude succeeds before deploy.sh" \
+    "$(if [ "$rc_n2s_pre" -eq 0 ]; then echo 0; else echo 1; fi)"
+  n2s_overlay="$home_n2s/.config/dotrc/claude-settings.local.json"
   sandboxed "$home_n2s" "$nrepo/bin/deploy.sh" >"$sandbox/n2s.out" 2>"$sandbox/n2s.err"; rc_n2s=$?
   check "deploy.sh after migrate --source keeps claude real file and overlay without re-linking" \
     "$(if [ "$rc_n2s" -eq 0 ] && is_real "$(clive "$home_n2s")" \
          && jq -e '.autoMode.enabled == true and (.permissions.allow | index("Bash(local-cmd *)"))' \
               "$(clive "$home_n2s")" >/dev/null \
+         && is_real "$n2s_overlay" \
+         && jq -e '.autoMode.enabled == true and .permissions.allow == ["Bash(local-cmd *)"] and (.permissions | has("deny") | not) and (keys == ["autoMode", "permissions"])' \
+              "$n2s_overlay" >/dev/null \
          && ! grep -qF 'local-cmd' "$sandbox/n2s.out"
        then echo 0; else echo 1; fi)"
 
