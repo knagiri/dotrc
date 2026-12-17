@@ -46,6 +46,7 @@ cd "${dir:-.}" && exec "$@"
 STUB
 cat >"$tmp/wrappers/gh-pr-comments" <<'STUB'
 #!/usr/bin/env bash
+[ ! -f "$FIX/comments-fail" ] || exit 1
 cat "$FIX/comments.json"
 STUB
 chmod +x "$tmp/stub/gh" "$tmp/stub/mise" "$tmp/wrappers/gh-pr-comments"
@@ -191,8 +192,32 @@ set_comments "$(doc "[$reviewer, $(rev example-approver Bot APPROVED $HEAD1 0 $T
 run "$bin/review-merge-check" 42 --allow-approve
 if [ "$rc" -eq 4 ]; then pass missing_comment_count_fails; else nope "missing_comment_count_fails rc=$rc out=$out"; fi
 
+# --- a deleted account (login null) counts as someone else ----------------------------
+set_record "$(base_rec "\"$T1\"")"
+set_comments "$(doc "[$reviewer, $(rev example-reviewer Bot COMMENTED $HEAD1 0 $T3 | jq -c '.author = {login: null, type: null}')]" '[]')"
+run "$bin/review-merge-check" 42
+if [ "$rc" -eq 4 ] && [[ "$err" == *"last_seen moved"* ]] && jq -e '.last_seen == "'$T3'"' <<<"$out" >/dev/null; then pass deleted_account_review_moves_last_seen; else nope "deleted_account_review_moves_last_seen rc=$rc out=$out err=$err"; fi
+set_comments "$(doc "[$reviewer]" "[$(com x Bot gone $T3 $T3 | jq -c '.author = {login: null, type: null}')]")"
+run "$bin/review-merge-check" 42
+if [ "$rc" -eq 4 ] && jq -e '.last_seen == "'$T3'"' <<<"$out" >/dev/null; then pass deleted_account_comment_moves_last_seen; else nope "deleted_account_comment_moves_last_seen rc=$rc out=$out"; fi
+set_comments "$(doc "[$reviewer]" '[]')"
+
+# --- a detached HEAD has no record: rc 3, ok false ---------------------------------------
+git -C "$repo" switch -q --detach
+run "$bin/review-merge-check" 42
+if [ "$rc" -eq 3 ] && jq -e '.ok == false' <<<"$out" >/dev/null; then pass detached_head_rc3; else nope "detached_head_rc3 rc=$rc out=$out err=$err"; fi
+git -C "$repo" switch -q feature/foo
+
+# --- gh-pr-comments failing is rc 1 -------------------------------------------------------
+touch "$fix/comments-fail"
+run "$bin/review-merge-check" 42
+if [ "$rc" -eq 1 ] && [ -z "$out" ]; then pass comments_failure_is_1; else nope "comments_failure_is_1 rc=$rc out=$out"; fi
+rm -f "$fix/comments-fail"
+
 # --- usage and gh failures ----------------------------------------------------------
 run "$bin/review-merge-check"; [ "$rc" -eq 1 ] && pass no_args_fails || nope "no_args_fails rc=$rc"
+run "$bin/review-merge-check" 07; [ "$rc" -eq 1 ] && pass leading_zero_fails || nope "leading_zero_fails rc=$rc"
+run "$bin/review-merge-check" 0; [ "$rc" -eq 1 ] && pass zero_fails || nope "zero_fails rc=$rc"
 run "$bin/review-merge-check" 9z; [ "$rc" -eq 1 ] && pass non_numeric_fails || nope "non_numeric_fails rc=$rc"
 run "$bin/review-merge-check" 42 --admin; [ "$rc" -eq 1 ] && pass unknown_flag_fails || nope "unknown_flag_fails rc=$rc"
 touch "$fix/gh-fails"
@@ -241,6 +266,7 @@ fx_oldhead(){ fx_approve "$(rev example-approver Bot APPROVED $HEAD0 0 $T3)"; }
 fx_thread() { fx_approve "$(rev example-approver Bot APPROVED $HEAD1 1 $T3)"; }
 fx_author() { set_comments "$(doc "[$reviewer]" "[$(com Author-Bot User mine $T3 $T3)]")"; }
 fx_suffix() { set_comments "$(doc "[$reviewer]" "[$(com 'author-bot[bot]' Bot mine $T3 $T3)]")"; }
+fx_deleted() { set_comments "$(doc "[$reviewer, $(rev example-reviewer Bot COMMENTED $HEAD1 0 $T3 | jq -c '.author = {login: null, type: null}')]" '[]')"; }
 fx_base()   { set_view "$HEAD1" develop; set_comments "$(doc "[$reviewer]" '[]')"; }
 
 # The author fixtures pass in the original (rc 0), so they are checked the other way round.
@@ -248,6 +274,7 @@ mutant approve_state  lib/review-pr.sh 's/\.state == "APPROVED" and //'        f
 mutant approve_type   lib/review-pr.sh 's/ and \.author\.type == "Bot"//'       fx_user   --allow-approve
 mutant approve_commit lib/review-pr.sh 's/ and \.commit == \$head//'            fx_oldhead --allow-approve
 mutant approve_thread lib/review-pr.sh 's/ and \.commentCount == 0;/;/'         fx_thread --allow-approve
+mutant deleted_counted lib/review-pr.sh 's/def theirs: .*;$/def theirs: ((.author.login \/\/ null) != null) and ((.author.login | norm) != ($author | norm));/' fx_deleted
 mutant base_compare   review-merge-check '/\.base != \$base/d'                  fx_base
 set_view "$HEAD1" main
 
@@ -260,7 +287,7 @@ mutant_rc0() { # <name> <file> <sed> <fixture-fn>: the original passes, the muta
   m="$(cd "$repo" && FIX="$fix" REVIEW_WRAPPER_DIR="$tmp/wrappers" PATH="$tmp/stub:$PATH" "$mut/review-merge-check" 42 >/dev/null 2>&1; echo $?)"
   if [ "$o" = 0 ] && [ "$m" = 4 ]; then pass "mutant_${name}_caught"; else nope "mutant $name: original rc=$o mutant rc=$m"; fi
 }
-mutant_rc0 author_excluded lib/review-pr.sh 's/ and ((\.author\.login | norm) != (\$author | norm))//; s/def theirs: ((\.author\.login \/\/ null) != null)/def theirs: true/' fx_author
+mutant_rc0 author_excluded lib/review-pr.sh 's/def theirs: .*;$/def theirs: true;/' fx_author
 mutant_rc0 author_normalized lib/review-pr.sh 's/ | sub([^)]*)//' fx_suffix
 
 [ "$fail" -eq 0 ] && echo "all passed"

@@ -5,7 +5,8 @@ set -euo pipefail
 # the PR convergence record, and say whether it may be merged.
 # review-merge-check status <PR>               -- say what became of the merge.
 #
-# Check. Does not wait and writes nothing. Reads the PR's head (headRefOid),
+# Check. Does not wait and writes no review state file (the state directory
+# under the git dir is created when it does not exist). Reads the PR's head (headRefOid),
 # base (baseRefName) and last_seen now, and the PR convergence record of the
 # branch of the cwd checkout (bin/lib/review-list.sh, rl_pr_record_path:
 # {pr, head, base, last_seen, approve_gate}). They match when the record exists,
@@ -83,9 +84,10 @@ case "${1:-}" in
     done
     ;;
 esac
-[[ "$pr" =~ ^[0-9]+$ ]] || die "PR number must be numeric (got: $pr)"
+[[ "$pr" =~ ^[1-9][0-9]*$ ]] || die "PR number must be numeric (got: $pr)"
 
-gh_mise_use "$(gh_mise_repo_root)"
+root="$(gh_mise_main_root)" || die "not in a git checkout gh can be run from"
+gh_mise_use "$root"
 view="$(gh_mise pr view "$pr" --json headRefOid,baseRefName,author,state,autoMergeRequest)" \
   || die "cannot read PR $pr"
 

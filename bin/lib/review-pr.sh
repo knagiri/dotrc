@@ -40,7 +40,7 @@ rp_last_seen() {
   [ -n "$author" ] || { echo "review-pr: rp_last_seen needs the PR author" >&2; return 1; }
   jq -c --arg author "$author" --arg head "$head" '
     def norm: (. // "") | ascii_downcase | sub("\\[bot\\]$"; "");
-    def theirs: ((.author.login // null) != null) and ((.author.login | norm) != ($author | norm));
+    def theirs: ((.author.login // null) == null) or ((.author.login | norm) != ($author | norm));
     def ts(a; b): [a, b] | map(select(. != null)) | max;
     def approval_for_head:
       $head != "" and .state == "APPROVED" and .author.type == "Bot"
