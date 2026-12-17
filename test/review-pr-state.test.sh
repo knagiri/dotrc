@@ -1,0 +1,436 @@
+#!/usr/bin/env bash
+# Tests for bin/review-pr-state. No test framework; run with bash. gh is a stub
+# on PATH that answers only `pr view <N> --json ...`; the sibling wrappers are
+# stubs in REVIEW_WRAPPER_DIR that print fixtures and log their arguments. No
+# stub forwards to a real command.
+set -u
+
+here="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=test/lib/sandbox.sh
+. "$here/lib/sandbox.sh"
+sandbox_assert
+# shellcheck source=test/lib/mutate.sh
+. "$here/lib/mutate.sh"
+real_bin="$here/../bin"
+bin="$real_bin"
+fail=0
+
+tmp="$(mktemp -d)"
+trap 'sandbox_cleanup; rm -rf "$tmp"' EXIT
+
+pass() { echo "ok: $1"; }
+nope() { echo "FAIL: $1"; fail=1; }
+
+repo="$tmp/repo"
+git init -q -b main "$repo"
+git -C "$repo" config user.name test
+git -C "$repo" config user.email test@example.com
+git -C "$repo" commit -q --allow-empty -m init
+git -C "$repo" switch -q -c feature/foo
+git -C "$repo" commit -q --allow-empty -m work
+H1="$(git -C "$repo" rev-parse HEAD)"
+
+fix="$tmp/fix"; stub="$tmp/stub"; wrappers="$tmp/wrappers"
+mkdir -p "$fix" "$stub" "$wrappers"
+export FIX="$fix"
+
+cat >"$stub/gh" <<'EOF'
+#!/usr/bin/env bash
+[ "$1 $2 $4" = "pr view --json" ] || { echo "unexpected gh $*" >>"$FIX/log"; exit 1; }
+echo "gh $*" >>"$FIX/log"
+if [ "$5" = body ]; then jq -n --rawfile b "$FIX/body" '{body: $b}'; exit 0; fi
+m="$(cat "$FIX/mergeable")"
+if [ -s "$FIX/mergeable-seq" ]; then
+  m="$(head -n 1 "$FIX/mergeable-seq")"; tail -n +2 "$FIX/mergeable-seq" >"$FIX/seq.tmp"; mv "$FIX/seq.tmp" "$FIX/mergeable-seq"
+fi
+jq -n --arg h "$(cat "$FIX/head")" --arg m "$m" \
+  '{headRefOid: $h, baseRefName: "main", author: {login: "example-author"}, mergeable: $m}'
+EOF
+cat >"$stub/mise" <<'EOF'
+#!/usr/bin/env bash
+dir=""
+while [ $# -gt 0 ]; do case "$1" in -C) dir="$2"; shift 2 ;; --) shift; break ;; *) shift ;; esac; done
+cd "${dir:-.}" && exec "$@"
+EOF
+cat >"$wrappers/gh-await-reviews" <<'EOF'
+#!/usr/bin/env bash
+echo "await $*" >>"$FIX/log"
+jq -n --arg h "$(cat "$FIX/head")" --arg ci "$(cat "$FIX/await-ci")" \
+  '{pr: 7, head: $h, base_time: "2026-01-01T00:00:00Z", ci: $ci, has_failure: false, participants: [],
+    timed_out: false, waited_seconds: 90, last_activity_at: "2026-01-01T09:00:00Z"}'
+EOF
+cat >"$wrappers/gh-pr-comments" <<'EOF'
+#!/usr/bin/env bash
+cat "$FIX/comments.json"
+EOF
+cat >"$wrappers/gh-list-threads" <<'EOF'
+#!/usr/bin/env bash
+cat "$FIX/threads.json"
+EOF
+cat >"$wrappers/gh-pr-checks" <<'EOF'
+#!/usr/bin/env bash
+jq --arg h "$(cat "$FIX/head")" '.sha = $h' "$FIX/checks.json"
+EOF
+chmod +x "$stub"/* "$wrappers"/*
+
+# --- fixtures ----------------------------------------------------------------
+T1=2026-01-01T00:00:10Z
+T2=2026-01-01T00:00:20Z
+T3=2026-01-01T00:00:30Z
+rev() { # <id> <login> <type> <body> <time>
+  jq -cn --arg id "$1" --arg l "$2" --arg t "$3" --arg b "$4" --arg ts "$5" \
+    '{id: $id, author: {login: $l, type: $t}, state: "COMMENTED", body: $b, commit: null, commentCount: 0, submittedAt: $ts, updatedAt: $ts}'
+}
+com() { # <id> <login> <type> <body> <created> [<updated>]
+  jq -cn --arg id "$1" --arg l "$2" --arg t "$3" --arg b "$4" --arg c "$5" --arg u "${6:-$5}" \
+    '{id: $id, author: {login: $l, type: $t}, body: $b, createdAt: $c, updatedAt: $u}'
+}
+thr() { # <id> <first-author-type> <resolved> [<second-author-type>]
+  jq -cn --arg id "$1" --arg t "$2" --argjson r "$3" --arg t2 "${4:-}" '
+    {id: $id, isResolved: $r, isOutdated: false,
+     comments: {nodes: ([{author: {login: (if $t == "Bot" then "example-bot" else "example-person" end), __typename: $t},
+                          body: "x", path: "src/foo.sh", line: 3}]
+                        + (if $t2 == "" then [] else [{author: {login: "example-person", __typename: $t2}, body: "y", path: "src/foo.sh", line: 3}] end))}}'
+}
+run_() { # <id> <status> <conclusion> [<workflow_id> <run_number> <superseded>]
+  jq -cn --argjson id "$1" --arg s "$2" --arg c "$3" --argjson w "${4:-1}" --argjson n "${5:-1}" --argjson sup "${6:-false}" \
+    '{name: "ci", source: "actions", status: $s, conclusion: (if $c == "" then null else $c end),
+      run_number: $n, workflow_id: $w, id: $id, superseded: $sup}'
+}
+status_() { jq -cn '{name: "example-status", source: "status", status: "completed", conclusion: "success", run_number: null, workflow_id: null, id: null, superseded: false}'; }
+set_comments() { jq -cn --argjson r "$1" --argjson c "$2" '{reviews: $r, comments: $c}' >"$fix/comments.json"; }
+set_threads() { printf '%s\n' "$1" >"$fix/threads.json"; }
+set_checks() { jq -cn --argjson c "$1" '{pr: 7, sha: "", checks: $c, has_failure: false, pending_count: 0, summary: ""}' >"$fix/checks.json"; }
+
+# in_repo <cmd...> -- run with review-list.sh sourced in the checkout.
+in_repo() { (cd "$repo" && . "$real_bin/lib/review-list.sh" && "$@"); }
+state_dir() { in_repo rl_dir; }
+set_local_record() { # <head> [<base>]
+  jq -cn --arg h "$1" --arg b "${2:-main}" '{head: $h, base: $b, approve_gate: "ok"}' \
+    | in_repo bash -c '. "$0" && rl_write "$(rl_local_record_path)"' "$real_bin/lib/review-list.sh"
+}
+list_json() { in_repo rl_list; }
+apply() { in_repo rl_apply "$1" >/dev/null; }
+progress() { in_repo rl_set_progress "$1" "$2"; }
+record() { local p; p="$(state_dir)/pr-record.json"; [ -f "$p" ] && cat "$p"; }
+
+# reset -- a PR that converges: no bots, CI green, mergeable, a local record.
+reset() {
+  git -C "$repo" reset -q --hard "$H1"
+  rm -rf "$(state_dir)"
+  : >"$fix/log"; rm -f "$fix/mergeable-seq"
+  printf '%s\n' "$H1" >"$fix/head"
+  echo MERGEABLE >"$fix/mergeable"
+  echo completed >"$fix/await-ci"
+  : >"$fix/body"
+  set_comments '[]' '[]'
+  set_threads '[]'
+  set_checks "[$(run_ 101 completed success), $(status_)]"
+  set_local_record "$H1"
+}
+# next -> $out $rc $action
+next() {
+  rc=0
+  out="$(cd "$repo" && PATH="$stub:$PATH" REVIEW_WRAPPER_DIR="$wrappers" REVIEW_PR_STATE_MERGEABLE_WAIT=0 \
+    "$bin/review-pr-state" next 7 2>"$tmp/err")" || rc=$?
+  action="$(jq -r '.action' <<<"$out" 2>/dev/null)"
+}
+pushed() { (cd "$repo" && "$bin/review-pr-state" pushed 7 >/dev/null); }
+awaits() { grep -c '^await' "$fix/log" || true; }
+new_head() { # commit locally and make the PR follow
+  git -C "$repo" commit -q --allow-empty -m "$1"
+  git -C "$repo" rev-parse HEAD >"$fix/head"
+}
+
+suite() {
+  fail=0
+  local l a1 r1
+
+  # --- converges and writes the PR record ------------------------------------
+  reset; next
+  if [ "$rc" -eq 0 ] && [ "$action" = converged ] && record | jq -e --arg h "$H1" \
+      '.pr == 7 and .head == $h and .base == "main" and .last_seen == null and .approve_gate == "ok"' >/dev/null; then
+    pass converges_and_writes_record
+  else nope "converges_and_writes_record rc=$rc out=$out err=$(cat "$tmp/err")"; fi
+
+  # --- waits_once_per_head ----------------------------------------------------
+  reset; next; next
+  if [ "$(awaits)" -eq 1 ] && [ "$action" = converged ]; then pass waits_once_per_head
+  else nope "waits_once_per_head awaits=$(awaits) out=$out"; fi
+  new_head again; set_local_record "$(cat "$fix/head")"; next
+  if [ "$(awaits)" -eq 2 ]; then pass waits_again_for_new_head; else nope "waits_again_for_new_head awaits=$(awaits)"; fi
+
+  # --- since_passed_from_push_record --------------------------------------------
+  reset
+  jq -cn --arg h "$H1" '{time: "2026-01-01T00:05:00Z", head: $h}' >"$(state_dir)/push.json"
+  next
+  if grep -q '^await 7 --since 2026-01-01T00:05:00Z$' "$fix/log"; then pass since_passed_from_push_record
+  else nope "since_passed_from_push_record log=$(cat "$fix/log")"; fi
+  reset
+  jq -cn '{time: "2026-01-01T00:05:00Z", head: "0000000000000000000000000000000000000000"}' >"$(state_dir)/push.json"
+  next
+  if grep -q '^await 7$' "$fix/log"; then pass since_not_passed_for_other_head
+  else nope "since_not_passed_for_other_head log=$(cat "$fix/log")"; fi
+
+  # --- adds_bot_items_unsorted ----------------------------------------------------
+  reset
+  set_comments "[$(rev R1 example-bot Bot 'secret review text' $T1)]" "[$(com C1 example-bot Bot 'secret comment text' $T1)]"
+  set_threads "[$(thr TH1 Bot false), $(thr TH2 Bot true)]"
+  next
+  l="$(list_json)"
+  if [ "$action" = run_local_review ] && jq -e '[.items[] | select(.state == "unsorted") | .pr.kind] | sort == ["comment","review","thread"]' <<<"$l" >/dev/null \
+      && jq -e '.narrow == false and .sort_only == false' <<<"$out" >/dev/null \
+      && ! grep -q secret "$(state_dir)/list.json" && [ -z "$(record)" ]; then
+    pass adds_bot_items_unsorted
+  else nope "adds_bot_items_unsorted out=$out list=$l"; fi
+
+  # --- human posts and threads are not items --------------------------------------
+  reset
+  set_comments "[$(rev R1 example-person User 'please fix' $T1)]" "[$(com C1 example-person User 'hm' $T1)]"
+  set_threads "[$(thr TH1 User false)]"
+  next
+  if [ "$action" = converged ] && jq -e '.items == []' <<<"$(list_json)" >/dev/null; then pass human_not_item
+  else nope "human_not_item out=$out list=$(list_json)"; fi
+  # a bot thread a person joined is left to the person, not left to do here
+  reset
+  set_threads "[$(thr TH1 Bot false User)]"
+  next
+  apply '{"review": 1, "changes": [{"id": "F1", "state": "rejected", "reason": "no"}]}'
+  next
+  if [ "$action" = converged ]; then pass thread_joined_by_person_left_to_person
+  else nope "thread_joined_by_person_left_to_person out=$out"; fi
+
+  # --- empty_review_not_item ---------------------------------------------------------
+  reset
+  set_comments "[$(rev R1 example-bot Bot '' $T1), $(rev R2 example-bot Bot $'  \n' $T1)]" '[]'
+  next
+  if [ "$action" = converged ] && jq -e '.items == []' <<<"$(list_json)" >/dev/null; then pass empty_review_not_item
+  else nope "empty_review_not_item out=$out list=$(list_json)"; fi
+
+  # --- the PR author's own posts are not items -----------------------------------------
+  reset
+  set_comments '[]' "[$(com C1 example-author Bot 'my own' $T1)]"
+  next
+  if [ "$action" = converged ]; then pass author_post_not_item; else nope "author_post_not_item out=$out"; fi
+
+  # --- walkthrough_update_reopens ------------------------------------------------------
+  reset
+  set_comments '[]' "[$(com C1 example-bot Bot walkthrough $T1)]"
+  next
+  apply '{"review": 1, "changes": [{"id": "F1", "state": "not_finding"}]}'
+  next
+  local a1="$action"
+  set_comments '[]' "[$(com C1 example-bot Bot walkthrough $T1 $T2)]"
+  next
+  if [ "$a1" = converged ] && [ "$action" = run_local_review ] \
+      && jq -e '.items[0].state == "unsorted" and .items[0].pr.updatedAt == "'$T2'"' <<<"$(list_json)" >/dev/null; then
+    pass walkthrough_update_reopens
+  else nope "walkthrough_update_reopens a1=$a1 out=$out list=$(list_json)"; fi
+
+  # --- converges_only_when_ci_completed --------------------------------------------------
+  reset
+  set_checks "[$(run_ 101 in_progress '')]"
+  next
+  a1="$action"; r1="$(record)"
+  set_checks "[$(run_ 101 completed success)]"
+  next
+  if [ "$a1" = stop ] && [ -z "$r1" ] && [ "$action" = converged ]; then pass converges_only_when_ci_completed
+  else nope "converges_only_when_ci_completed a1=$a1 r1=$r1 out=$out"; fi
+  # no run: only the wait's `none` on this head counts as no CI
+  reset; set_checks '[]'; echo none >"$fix/await-ci"; next
+  local a1="$action"
+  reset; set_checks '[]'; echo timed_out >"$fix/await-ci"; next
+  if [ "$a1" = converged ] && [ "$action" = stop ]; then pass no_ci_only_from_wait
+  else nope "no_ci_only_from_wait a1=$a1 out=$out"; fi
+  # a failing CI run is a ci item
+  reset; set_checks "[$(run_ 101 completed failure)]"; next
+  if [ "$action" = run_local_review ] && jq -e '.items[0].pr == {id: "101", kind: "ci", updatedAt: null, progress: {issue: null, reply: false, resolve: false, body: false}}' <<<"$(list_json)" >/dev/null; then
+    pass ci_failure_is_item
+  else nope "ci_failure_is_item out=$out list=$(list_json)"; fi
+  # sorted as not fixable by code: nothing left, CI still failing -> stop
+  apply '{"review": 1, "changes": [{"id": "F1", "state": "rejected", "reason": "flaky outside the PR"}]}'
+  next
+  if [ "$action" = stop ] && [ -z "$(record)" ]; then pass ci_rejected_failing_stops; else nope "ci_rejected_failing_stops out=$out"; fi
+
+  # --- mergeable_unknown_refetched ---------------------------------------------------------
+  reset; printf 'UNKNOWN\nUNKNOWN\nMERGEABLE\n' >"$fix/mergeable-seq"; next
+  if [ "$action" = converged ]; then pass mergeable_unknown_refetched
+  else nope "mergeable_unknown_refetched out=$out"; fi
+  reset; echo UNKNOWN >"$fix/mergeable"; next
+  if [ "$action" = stop ] && [[ "$(jq -r .reason <<<"$out")" == *UNKNOWN* ]] \
+      && [ "$(grep -c 'headRefOid' "$fix/log")" -eq 10 ]; then
+    pass mergeable_unknown_stays_stops
+  else nope "mergeable_unknown_stays_stops out=$out views=$(grep -c headRefOid "$fix/log")"; fi
+
+  # --- conflicting_returns_resolve_conflict ----------------------------------------------------
+  reset; echo CONFLICTING >"$fix/mergeable"; next
+  if [ "$action" = resolve_conflict ] && [ "$(awaits)" -eq 0 ]; then pass conflicting_returns_resolve_conflict
+  else nope "conflicting_returns_resolve_conflict out=$out awaits=$(awaits)"; fi
+  pushed; pushed; pushed; next
+  if [ "$action" = stop ]; then pass conflict_after_cap_stops; else nope "conflict_after_cap_stops out=$out"; fi
+
+  # --- head_mismatch_with_local_record_not_converged ---------------------------------------------
+  reset; new_head after-review; next
+  if [ "$action" = run_local_review ] && [ -z "$(record)" ]; then pass head_mismatch_with_local_record_not_converged
+  else nope "head_mismatch_with_local_record_not_converged out=$out"; fi
+  reset; set_local_record "$H1" develop; next
+  if [ "$action" = run_local_review ]; then pass base_mismatch_not_converged; else nope "base_mismatch_not_converged out=$out"; fi
+  # a record written for an older head is removed when this head does not converge
+  reset; next; new_head later; next
+  if [ -z "$(record)" ]; then pass stale_pr_record_removed; else nope "stale_pr_record_removed rec=$(record)"; fi
+
+  # --- narrow_after_first_fix_push --------------------------------------------------------------
+  reset
+  set_comments '[]' "[$(com C1 example-bot Bot finding $T1)]"
+  next
+  local n1; n1="$(jq -r .narrow <<<"$out")"
+  apply '{"review": 1, "changes": [{"id": "F1", "state": "fixed", "fix": "do it"}]}'
+  new_head fix1; pushed; progress F1 '{"body": true}'
+  set_comments '[]' "[$(com C1 example-bot Bot finding $T1), $(com C2 example-bot Bot another $T2)]"
+  next
+  if [ "$n1" = false ] && [ "$action" = run_local_review ] && jq -e '.narrow == true and .sort_only == false and .pushes == 1' <<<"$out" >/dev/null; then
+    pass narrow_after_first_fix_push
+  else nope "narrow_after_first_fix_push n1=$n1 out=$out"; fi
+
+  # --- push_cap_3 ------------------------------------------------------------------------------
+  reset; pushed; pushed; pushed
+  set_comments '[]' "[$(com C1 example-bot Bot finding $T1)]"
+  next
+  local o1="$out"
+  apply '{"review": 1, "changes": [{"id": "F1", "state": "to_fix", "category": "correctness", "fix": "x"}]}'
+  next
+  local a2="$action"
+  apply '{"review": 1, "changes": [{"id": "F1", "state": "rejected", "reason": "minor"}]}' # to_fix -> rejected
+  progress F1 '{"body": true}'
+  next
+  if jq -e '.action == "run_local_review" and .sort_only == true and .narrow == true and .pushes == 3' <<<"$o1" >/dev/null \
+      && [ "$a2" = stop ] && [ "$action" = converged ]; then
+    pass push_cap_3
+  else nope "push_cap_3 o1=$o1 a2=$a2 out=$out"; fi
+  # before the cap, to_fix goes to the local review
+  reset; pushed; pushed
+  set_comments '[]' "[$(com C1 example-bot Bot finding $T1)]"
+  next
+  apply '{"review": 1, "changes": [{"id": "F1", "state": "to_fix", "category": "other", "fix": "x"}]}'
+  new_head moved; next
+  if [ "$action" = run_local_review ] && jq -e '.sort_only == false' <<<"$out" >/dev/null; then pass to_fix_before_cap_runs_review
+  else nope "to_fix_before_cap_runs_review out=$out"; fi
+
+  # --- no_change_cycle_stops ----------------------------------------------------------------------
+  reset
+  set_comments '[]' "[$(com C1 example-bot Bot finding $T1)]"
+  next
+  local a1="$action"
+  next
+  if [ "$a1" = run_local_review ] && [ "$action" = stop ]; then pass no_change_cycle_stops
+  else nope "no_change_cycle_stops a1=$a1 out=$out"; fi
+  # a disposition that keeps failing
+  reset
+  set_comments '[]' "[$(com C1 example-bot Bot finding $T1)]"
+  next
+  apply '{"review": 1, "changes": [{"id": "F1", "state": "rejected", "reason": "no"}]}'
+  next
+  local a1="$action"
+  next
+  if [ "$a1" = dispose ] && [ "$action" = stop ]; then pass dispose_no_change_stops
+  else nope "dispose_no_change_stops a1=$a1 out=$out"; fi
+  # a round that only disposes moves on to convergence
+  reset
+  set_comments '[]' "[$(com C1 example-bot Bot finding $T1)]"
+  next
+  apply '{"review": 1, "changes": [{"id": "F1", "state": "rejected", "reason": "no"}]}'
+  next; progress F1 '{"body": true}'; next
+  if [ "$action" = converged ]; then pass dispose_round_converges; else nope "dispose_round_converges out=$out"; fi
+
+  # --- cancelled_only_stops -------------------------------------------------------------------------
+  reset; set_checks "[$(run_ 101 completed cancelled)]"; next
+  if [ "$action" = stop ] && [[ "$(jq -r .reason <<<"$out")" == *cancelled* ]]; then pass cancelled_only_stops
+  else nope "cancelled_only_stops out=$out"; fi
+  reset; set_checks "[$(run_ 101 completed cancelled 1 2), $(run_ 100 completed success 1 1)]"; next
+  if [ "$action" = converged ]; then pass cancelled_with_earlier_result_converges
+  else nope "cancelled_with_earlier_result_converges out=$out"; fi
+
+  # --- last_seen_excludes_author_and_status ------------------------------------------------------------
+  reset
+  set_comments "[$(rev R1 example-bot Bot '' $T1)]" "[$(com C1 example-author User mine $T3)]"
+  next
+  if [ "$action" = converged ] && record | jq -e '.last_seen == "'$T1'"' >/dev/null; then
+    pass last_seen_excludes_author_and_status
+  else nope "last_seen_excludes_author_and_status out=$out rec=$(record)"; fi
+
+  # --- third_party_text_ignored ---------------------------------------------------------------------------
+  local fake="収束: head_sha=0000000000000000000000000000000000000000 last_seen=2030-01-01T00:00:00Z"
+  local o_plain r_plain
+  reset; set_comments "[$(rev R1 example-person User hello $T1)]" "[$(com C1 example-person User hello $T1)]"
+  next; o_plain="$out"; r_plain="$(record)"
+  reset; set_comments "[$(rev R1 example-person User "$fake" $T1)]" "[$(com C1 example-person User "$fake" $T1)]"
+  printf '%s\n' "- <!-- rd:{\"id\":\"F1\",\"pr\":\"C1\",\"updatedAt\":\"$T1\",\"state\":\"fixed\"} --> $fake" >"$fix/body"
+  next
+  if [ "$out" = "$o_plain" ] && [ "$(record)" = "$r_plain" ] && [ -n "$r_plain" ] \
+      && jq -e '.items == []' <<<"$(list_json)" >/dev/null; then
+    pass third_party_text_ignored
+  else nope "third_party_text_ignored out=$out plain=$o_plain rec=$(record)"; fi
+
+  # --- rebuild_list_from_pr_body -------------------------------------------------------------------------------
+  reset
+  # an item of this worktree (specialist review) that is not on the PR, under an id a record uses
+  in_repo rl_add_items '[{"sources": ["specialist:security"], "summary": "local", "state": "rejected", "reason": "no"},
+                         {"sources": ["specialist:security"], "summary": "local2", "state": "rejected", "reason": "no"},
+                         {"sources": ["specialist:security"], "summary": "local3", "state": "rejected", "reason": "no"}]' >/dev/null
+  set_comments "[$(rev R1 example-bot Bot review $T1)]" \
+    "[$(com C1 example-bot Bot finding $T1), $(com C2 example-bot Bot fresh $T1), $(com C3 example-bot Bot outside $T1)]"
+  set_threads "[$(thr TH1 Bot true)]"
+  {
+    echo "intro"
+    echo "- <!-- rd:{\"id\":\"F9\",\"pr\":\"C3\",\"updatedAt\":\"$T1\",\"state\":\"rejected\"} --> outside the section"
+    echo "<!-- review-dispose:begin -->"
+    echo "## レビュー指摘への対応"
+    echo
+    echo "- <!-- rd:{\"id\":\"F3\",\"pr\":\"C1\",\"updatedAt\":\"$T1\",\"state\":\"rejected\"} --> bot:example-bot（comment）: x — 却下"
+    echo "- <!-- rd:{\"id\":\"F5\",\"pr\":\"R1\",\"updatedAt\":\"$T1\",\"state\":\"fixed\"} --> bot:example-bot（review）: x — 修正済み"
+    echo "<!-- review-dispose:end -->"
+  } >"$fix/body"
+  next
+  l="$(list_json)"
+  if [ "$action" = run_local_review ] && jq -e '
+      (.items | map(.id) | sort) == (["F1","F2","F3","F5","F6","F7","F8","F9"] | sort)
+      and (.items[] | select(.id == "F3") | .state == "rejected" and .pr.id == "C1" and .pr.kind == "comment" and .pr.progress.body == true)
+      and (.items[] | select(.id == "F5") | .state == "fixed" and .pr.id == "R1" and .pr.kind == "review")
+      and (.items[] | select(.id == "F6") | .summary == "local3" and .pr == null)
+      and (.items[] | select(.id == "F7") | .state == "stale" and .pr.id == "TH1" and .pr.progress.resolve == true)
+      and ([.items[] | select(.state == "unsorted") | .pr.id] | sort) == ["C2","C3"]' <<<"$l" >/dev/null; then
+    pass rebuild_list_from_pr_body
+  else nope "rebuild_list_from_pr_body out=$out list=$l"; fi
+  # once handled, the rebuilt items are left to do nothing more
+  apply '{"review": 1, "changes": [{"id": "F8", "state": "not_finding"}, {"id": "F9", "state": "not_finding"}]}'
+  next
+  if [ "$action" = converged ]; then pass rebuilt_items_count_as_disposed; else nope "rebuilt_items_count_as_disposed out=$out list=$(list_json)"; fi
+
+  return "$fail"
+}
+
+suite || fail=1
+
+# --- mutants: each defeat of a rule must make the suite fail ---------------------
+mutants_dir="$tmp/mut"
+try_mutant() { # try_mutant <name> <sed args...>
+  local name="$1"; shift
+  rm -rf "$mutants_dir"; mkdir -p "$mutants_dir"; cp -R "$real_bin/lib" "$mutants_dir/lib"
+  # shellcheck disable=SC2154  # mutate_err is set by mutate_file
+  if ! mutate_file "$real_bin/review-pr-state" "$mutants_dir/review-pr-state" "$@"; then nope "mutant $name: $mutate_err"; return; fi
+  chmod +x "$mutants_dir/review-pr-state"
+  if (bin="$mutants_dir"; suite >/dev/null 2>&1); then nope "mutant $name survived"; else pass "mutant $name caught"; fi
+}
+try_mutant waited_head_ignored -e 's|if \[ "\$waited" != "\$head" \]; then|if true; then|'
+try_mutant since_for_any_head -e "s#'.head == \$h and (.time#'(.time#"
+try_mutant empty_review_kept -e 's/(\$c.reviews\[\] | select(bot and (.body | blank | not))/($c.reviews[] | select(bot)/'
+try_mutant ci_pending_counts_done -e 's/\[ "\$(f ci_pending)" = true \] || ci_done=true/ci_done=true/'
+try_mutant unknown_not_refetched -e 's/\[ "\$mergeable" = UNKNOWN \] && \[ "\$i" -lt "\$tries" \] || break/break/'
+try_mutant narrow_from_second_push -e 's/\[ "\$pushes" -ge 1 \] && narrow=true/[ "$pushes" -ge 2 ] \&\& narrow=true/'
+try_mutant sort_only_after_four -e 's/\[ "\$pushes" -ge "\$MAX_PUSHES" \] && sort_only=true/[ "$pushes" -ge 4 ] \&\& sort_only=true/'
+try_mutant local_record_not_checked -e 's/if ! rl_local_record_valid "\$base"; then/if false; then/'
+try_mutant no_change_not_stopped -e "s/'.last != null and .last.head == \$h and/'false and/"
+try_mutant cancelled_not_counted -e 's/and .conclusion == "cancelled" and (.superseded | not)/and false/'
+try_mutant human_thread_not_left -e 's/(.pr.id | IN(\$people\[\]) | not)/true/'
+
+exit "$fail"

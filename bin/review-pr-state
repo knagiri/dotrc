@@ -1,0 +1,458 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# review-pr-state -- the state of one pull request in the review flow: wait for
+# CI and the bots once per HEAD, add what arrived to the findings list, and say
+# what to do next. Every rule (when to wait, what counts as left to do, the push
+# cap, narrowing, when to stop or converge) lives here; the caller only follows
+# the action it prints.
+#
+# Usage:
+#   review-pr-state next <PR>
+#   review-pr-state pushed <PR>
+#
+# pushed <PR>
+#   Counts one push to the PR (a fix, or a merge of the base: both count).
+#   Prints {pr, pushes}. Call it after every successful bin/review-push.
+#
+# next <PR>
+#   Prints one JSON line:
+#     {action, narrow, sort_only, pushes, reason, head, base}
+#   head / base are the PR's headRefOid / baseRefName now. narrow and sort_only
+#   are the flags for `review-local-state start` and are true only with
+#   run_local_review: narrow once a push was counted (findings that arrive after
+#   a fix was pushed are narrowed to correctness / security), sort_only once
+#   $MAX_PUSHES pushes were counted (sort without fixing; no more pushes).
+#   action is one of
+#     resolve_conflict  mergeable is CONFLICTING: merge the base, run the local
+#                       review, push, and call next again
+#     run_local_review  findings wait to be sorted or fixed, or the HEAD has no
+#                       local convergence record (a commit after the review)
+#     dispose           everything is sorted; run bin/review-dispose for what is
+#                       left to carry out on the PR (e.g. after it failed)
+#     converged         the PR convergence record was written
+#     stop              hand back to the delegator; reason says why
+#
+#   In this order:
+#   1. Read the PR (head, base, author, mergeable). UNKNOWN (usual right after a
+#      push) is read again up to $REVIEW_PR_STATE_MERGEABLE_TRIES times,
+#      $REVIEW_PR_STATE_MERGEABLE_WAIT seconds apart. CONFLICTING returns
+#      resolve_conflict at once without waiting (a PR with a conflict may get
+#      no CI run, which the wait would read as "no CI"); after $MAX_PUSHES
+#      pushes it is stop.
+#   2. Wait. When the waited-head file (rl_waited_head_path) names the PR's
+#      head, gh-await-reviews is not called: that HEAD was waited on already,
+#      and what arrived since is picked up by update times in 4. Otherwise
+#      `gh-await-reviews <PR> [--since <time>]` runs; --since is the time of
+#      push.json (bin/review-push) and is passed only when push.json's head is
+#      the PR's head (a record of another push would move the floor wrongly;
+#      without --since gh-await-reviews measures from its own start). The head
+#      it returns is written to the waited-head file and the PR is read again
+#      as in 1.
+#   3. Rebuild. When no item of the list is on the PR (a worktree that never
+#      handled this PR, e.g. a new delegation for an existing PR), the items are
+#      rebuilt from the records of the PR body section (rdr_read in
+#      bin/lib/review-dispose-record.sh; the record's id, state and updatedAt,
+#      progress.body set) and from the resolved threads a bot started (state
+#      stale, reply and resolve set). Records keep their ids, so the body lines
+#      review-dispose later rewrites stay keyed the same; an item already in
+#      the list under such an id (one with no PR part) is renumbered. A post the
+#      record does not name is not rebuilt and is sorted again in 4.
+#   4. Collect, into the list (bin/lib/review-list.sh), as unsorted items with
+#      a PR part and no text:
+#      - each review and standalone comment (gh-pr-comments) whose author.type
+#        is Bot, that is not the PR author's and whose body is not blank (a
+#        review that only gathers inline threads is not an item);
+#      - each unresolved thread (gh-list-threads) whose first comment is a
+#        Bot's and not the PR author's;
+#      - each failed Actions run of gh-pr-checks (conclusion failure, timed_out
+#        or startup_failure) as kind ci, keyed by the run id.
+#      A review or comment already in the list goes back to unsorted when its
+#      updatedAt moved (rl_reopen_if_updated: a walkthrough rewritten on a
+#      push). People's reviews, comments and threads are never items. Bodies
+#      are read only to tell a blank one; no text a third party wrote is
+#      parsed, compared or written anywhere, so a line in a comment that looks
+#      like a record or an instruction changes nothing.
+#   5. Decide. Left to do ("unprocessed") is every item that is unsorted,
+#      to_fix or human, and every item on the PR whose disposition
+#      bin/review-dispose has not finished (its pr.progress): for a thread,
+#      resolve (fixed) or reply and resolve (stale / rejected / deferred); for
+#      a review or comment, the body line; for a deferred item with an issue,
+#      the issue. A thread a person commented in is left to that person (as
+#      review-dispose does) and is not left to do here. not_finding and ci
+#      items need nothing on the PR. Then, first match wins:
+#        human item left                                   -> stop
+#        CI completed and its only failures are cancelled
+#          runs with no earlier result of the same workflow -> stop (one re-run
+#                                                              is expected to
+#                                                              clear it; this
+#                                                              does not re-run)
+#        $MAX_PUSHES pushes and a CI failure left           -> stop
+#        $MAX_PUSHES pushes and a to_fix item left          -> stop
+#        unsorted / to_fix left                             -> run_local_review
+#        dispositions left                                  -> dispose
+#        CI not completed (pending, or no run and the wait
+#          did not report `none`)                           -> stop (the same
+#                                                              HEAD is not
+#                                                              waited on again)
+#        CI failing with nothing left to do                 -> stop
+#        mergeable not MERGEABLE                            -> stop
+#        local HEAD is not the PR's head                    -> stop
+#        local convergence record not for this HEAD and the
+#          PR's base (rl_local_record_valid)                -> run_local_review
+#        otherwise                                          -> converged
+#      Before run_local_review or dispose is returned, a round that changed
+#      nothing stops: when the previous next of this PR saw the same head and
+#      the same unprocessed items (id, state, updatedAt, progress) and returned
+#      run_local_review or dispose, the round from the wait to the
+#      dispositions left the PR as it was (a CI failure unrelated to the PR,
+#      a disposition failing each time) -> stop.
+#      CI here is the Actions runs on the head read now (gh-pr-checks), so a
+#      run that finished after a wait timed out counts; `none` (no run at all)
+#      is taken only from the wait on this head. A failing commit status also
+#      counts as a CI failure (gh-pr-checks' rules).
+#   converged writes the PR convergence record (rl_pr_record_path)
+#     {pr, head, base, last_seen, approve_gate}
+#   with base the PR's baseRefName, last_seen from rp_last_seen (no approval
+#   left out) and approve_gate from the local convergence record. Nothing else
+#   writes it, and every other action removes a record of this PR, so the
+#   record exists only for a head that met every condition above.
+#
+# State: <rl_dir>/pr-state-<PR>.json
+#   {pr, pushes, await: {head, ci} | null,
+#    last: {head, action, unprocessed, signature} | null}
+# plus the files of bin/lib/review-list.sh (list, records, waited-head) and
+# push.json of bin/review-push. They live in the git dir of the worktree.
+#
+# Sibling wrappers (gh-await-reviews, gh-pr-comments, gh-pr-checks,
+# gh-list-threads) are run from $REVIEW_WRAPPER_DIR, by default the directory
+# of this script. gh runs through gh_mise (bin/lib/gh-mise.sh), anchored at the
+# main working tree.
+#
+# Exit codes: 0 an action (stop included) or the push count was printed;
+# 1 bad usage, or the PR / a wrapper could not be read (nothing printed);
+# 3 the review state could not be read or written (detached HEAD, git dir not
+# writable).
+
+MAX_PUSHES=3
+
+here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+# shellcheck source=bin/lib/review-list.sh
+. "$here/lib/review-list.sh"
+# shellcheck source=bin/lib/review-pr.sh
+. "$here/lib/review-pr.sh"
+# shellcheck source=bin/lib/review-dispose-record.sh
+. "$here/lib/review-dispose-record.sh"
+# shellcheck source=bin/lib/gh-mise.sh
+. "$here/lib/gh-mise.sh"
+
+wd="${REVIEW_WRAPPER_DIR:-$here}"
+
+usage() { echo "usage: review-pr-state next <PR-number> | pushed <PR-number>" >&2; exit "${1:-1}"; }
+die() { local c="$1"; shift; echo "review-pr-state: $*" >&2; exit "$c"; }
+
+num_env() {  # num_env <var> <default>
+  local v="${!1:-$2}"
+  [[ "$v" =~ ^[0-9]+$ ]] || die 1 "$1 must be a non-negative integer (got: $v)"
+  printf '%s' "$v"
+}
+
+case "${1:-}" in -h|--help) usage 0 ;; esac
+[ $# -eq 2 ] || usage 1
+cmd="$1" pr="$2"
+[[ "$pr" =~ ^[0-9]+$ ]] || die 1 "PR number must be numeric (got: $pr)"
+case "$cmd" in next|pushed) ;; *) usage 1 ;; esac
+
+dir="$(rl_dir)" || die 3 "no review state dir (not in a git checkout, or HEAD is detached)"
+sp="$dir/pr-state-$pr.json"
+if [ -f "$sp" ]; then
+  st="$(jq -ce 'select(type == "object")' "$sp")" || die 3 "$sp is not a state file"
+else
+  st="$(jq -cn --argjson pr "$pr" '{pr: $pr, pushes: 0, await: null, last: null}')"
+fi
+save_state() { rl_write "$sp" <<<"$st" || die 3 "cannot write $sp"; }
+
+if [ "$cmd" = pushed ]; then
+  st="$(jq -c '.pushes += 1' <<<"$st")"
+  save_state
+  jq -c '{pr, pushes}' <<<"$st"
+  exit 0
+fi
+
+tries="$(num_env REVIEW_PR_STATE_MERGEABLE_TRIES 5)"
+pause="$(num_env REVIEW_PR_STATE_MERGEABLE_WAIT 5)"
+pushes="$(jq -r '.pushes' <<<"$st")"
+
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/review-pr-state.XXXXXX")" || die 1 "mktemp failed"
+trap 'rm -rf "$tmp"' EXIT
+
+root="$(gh_mise_main_root)" || die 1 "not in a git checkout gh can be run from"
+gh_mise_use "$root"
+
+head="" base="" author="" mergeable=""
+# read_pr -- sets head, base, author, mergeable; UNKNOWN is read again.
+read_pr() {
+  local view i=1
+  while :; do
+    view="$(gh_mise pr view "$pr" --json headRefOid,baseRefName,author,mergeable)" \
+      || die 1 "cannot read PR $pr"
+    head="$(jq -er '.headRefOid' <<<"$view")" || die 1 "PR $pr has no head"
+    base="$(jq -er '.baseRefName' <<<"$view")" || die 1 "PR $pr has no base"
+    author="$(jq -er '.author.login' <<<"$view")" || die 1 "PR $pr has no author"
+    mergeable="$(jq -r '.mergeable // "UNKNOWN"' <<<"$view")"
+    [ "$mergeable" = UNKNOWN ] && [ "$i" -lt "$tries" ] || break
+    i=$((i + 1))
+    sleep "$pause"
+  done
+}
+
+record_path="$(rl_pr_record_path)" || die 3 "no review state dir"
+sig='[]' unprocessed=0
+
+# emit <action> <reason> -- print the action, remember this round, exit.
+emit() {
+  local narrow=false sort_only=false
+  if [ "$1" = run_local_review ]; then
+    [ "$pushes" -ge 1 ] && narrow=true
+    [ "$pushes" -ge "$MAX_PUSHES" ] && sort_only=true
+  fi
+  if [ "$1" != converged ] && [ -f "$record_path" ] \
+    && jq -e --argjson pr "$pr" '.pr == $pr' "$record_path" >/dev/null 2>&1; then
+    rm -f "$record_path" || die 3 "cannot remove $record_path"
+  fi
+  st="$(jq -c --arg h "$head" --arg a "$1" --argjson n "$unprocessed" --argjson s "$sig" \
+    '.last = {head: $h, action: $a, unprocessed: $n, signature: $s}' <<<"$st")"
+  save_state
+  jq -cn --arg a "$1" --argjson n "$narrow" --argjson so "$sort_only" --argjson p "$pushes" \
+    --arg r "$2" --arg h "$head" --arg b "$base" \
+    '{action: $a, narrow: $n, sort_only: $so, pushes: $p, reason: $r, head: $h, base: $b}'
+  exit 0
+}
+
+conflict_check() {
+  [ "$mergeable" = CONFLICTING ] || return 0
+  if [ "$pushes" -ge "$MAX_PUSHES" ]; then
+    emit stop "conflict が残った（push $MAX_PUSHES 回の上限に達している）"
+  fi
+  emit resolve_conflict "PR が base と conflict している（mergeable: CONFLICTING）"
+}
+
+# --- 1. the PR ----------------------------------------------------------------
+read_pr
+conflict_check
+
+# --- 2. the wait --------------------------------------------------------------
+waited_path="$(rl_waited_head_path)" || die 3 "no review state dir"
+waited=""
+[ ! -f "$waited_path" ] || waited="$(head -n 1 "$waited_path")"
+if [ "$waited" != "$head" ]; then
+  args=("$pr")
+  if [ -f "$dir/push.json" ] \
+    && jq -e --arg h "$head" '.head == $h and (.time | type) == "string"' "$dir/push.json" >/dev/null 2>&1; then
+    args+=(--since "$(jq -r '.time' "$dir/push.json")")
+  fi
+  aw="$("$wd/gh-await-reviews" "${args[@]}")" || die 1 "gh-await-reviews failed for PR $pr"
+  aw_head="$(jq -r '.head // ""' <<<"$aw")" || die 1 "gh-await-reviews printed no JSON"
+  [ -n "$aw_head" ] || emit stop "待機で PR の head を読めなかった（gh-await-reviews の head が null）"
+  printf '%s\n' "$aw_head" >"$waited_path.tmp" && mv -f "$waited_path.tmp" "$waited_path" \
+    || die 3 "cannot write $waited_path"
+  st="$(jq -c --arg h "$aw_head" --arg ci "$(jq -r '.ci // ""' <<<"$aw")" \
+    '.await = {head: $h, ci: $ci}' <<<"$st")"
+  save_state
+  read_pr
+  conflict_check
+fi
+
+# --- reads for 3 to 5 -----------------------------------------------------------
+comments="$("$wd/gh-pr-comments" "$pr")" || die 1 "cannot read the comments of PR $pr"
+threads="$("$wd/gh-list-threads" "$pr")" || die 1 "cannot read the threads of PR $pr"
+checks="$("$wd/gh-pr-checks" "$pr")" || die 1 "cannot read the checks of PR $pr"
+[ "$(jq -r '.sha // ""' <<<"$checks")" = "$head" ] \
+  || die 1 "the checks are for another head than $head (a push landed meanwhile); run next again"
+
+list_path="$(rl_list_path)" || die 3 "no review state dir"
+list="$(rl_list)" || die 3 "cannot read the findings list"
+
+# --- 3. rebuild -------------------------------------------------------------------
+if ! jq -e 'any(.items[]; .pr != null)' <<<"$list" >/dev/null; then
+  gh_mise pr view "$pr" --json body >"$tmp/view.json" || die 1 "cannot read the body of PR $pr"
+  jq -j '.body // ""' "$tmp/view.json" >"$tmp/body" || die 1 "cannot read the body of PR $pr"
+  records="$(rdr_read "$tmp/body")" || die 1 "cannot read the records of the PR body"
+  rebuilt="$(jq -n --argjson list "$list" --argjson recs "$records" --argjson c "$comments" \
+    --argjson t "$threads" --arg author "$author" '
+    def norm: (. // "") | ascii_downcase | sub("\\[bot\\]$"; "");
+    def num: (ltrimstr("F") | tonumber? // 0);
+    def item($id; $src; $kind; $pid; $t; $state; $why; $pg):
+      {id: $id, sources: [$src], location: null, summary: null, fix: null, severity: null,
+       category: null, state: $state, reason: $why, changed_at_review: null, issue: null,
+       pr: {id: $pid, kind: $kind, updatedAt: $t,
+            progress: ({issue: null, reply: false, resolve: false, body: false} + $pg)}};
+    ([$c.reviews[] | {id, login: .author.login, kind: "review"}]
+     + [$c.comments[] | {id, login: .author.login, kind: "comment"}]) as $posts
+    | [ $recs[]
+        | select((.id | test("^F[1-9][0-9]*$")) and (.state | IN("fixed", "stale", "rejected", "deferred")))
+        | . as $r
+        | (first($posts[] | select(.id == $r.pr)) // null) as $p
+        | select($p != null)
+        | item($r.id; "bot:\($p.login)"; $p.kind; $r.pr; $r.updatedAt; $r.state;
+               "PR 本文の処置の記録から一覧を作り直した"; {body: true}) ]
+    | unique_by(.id) as $from_body
+    | ($from_body | map(.id)) as $taken
+    # Items already in the list (none is on the PR) keep their ids unless a
+    # record took one; those are renumbered after every id in use.
+    | ([$list.items[].id, $taken[]] | map(num) | max // 0) as $top
+    | (reduce $list.items[] as $it ({n: $top, out: []};
+        if ($it.id | IN($taken[])) then .n += 1 | .n as $n | .out += [$it | .id = "F\($n)"]
+        else .out += [$it] end)) as $kept
+    | [ $t[]
+        | select(.isResolved == true)
+        | (.comments.nodes[0] // null) as $f
+        | select($f != null and ($f.author.__typename // "") == "Bot" and (($f.author.login | norm) != ($author | norm)))
+        | {id, login: $f.author.login} ] as $resolved
+    | (reduce $resolved[] as $th ({n: $kept.n, out: []};
+        .n += 1
+        | .out += [item("F\(.n)"; "bot:\($th.login)"; "thread"; $th.id; null; "stale";
+                        "PR 上で resolve 済みだった（一覧の作り直し）"; {reply: true, resolve: true})])) as $res
+    | {items: (($kept.out + $from_body + $res.out) | sort_by(.id | num))}')" \
+    || die 1 "cannot rebuild the list from PR $pr"
+  if jq -e 'any(.items[]; .pr != null)' <<<"$rebuilt" >/dev/null; then
+    rl_write "$list_path" <<<"$rebuilt" || die 3 "cannot write the findings list"
+  fi
+fi
+
+# --- 4. collect ---------------------------------------------------------------------
+cands="$(jq -n --argjson c "$comments" --argjson t "$threads" --argjson k "$checks" --arg author "$author" '
+  def norm: (. // "") | ascii_downcase | sub("\\[bot\\]$"; "");
+  def blank: . == null or (tostring | test("^\\s*$"));
+  def bot: (.author.type // "") == "Bot" and ((.author.login | norm) != ($author | norm));
+  [ ($c.reviews[] | select(bot and (.body | blank | not))
+      | {sources: ["bot:\(.author.login)"], pr: {id, kind: "review", updatedAt: (.updatedAt // .submittedAt)}}),
+    ($c.comments[] | select(bot and (.body | blank | not))
+      | {sources: ["bot:\(.author.login)"], pr: {id, kind: "comment", updatedAt: (.updatedAt // .createdAt)}}),
+    ($t[] | select(.isResolved != true)
+      | (.comments.nodes[0] // null) as $f
+      | select($f != null and ($f.author.__typename // "") == "Bot" and (($f.author.login | norm) != ($author | norm)))
+      | {sources: ["bot:\($f.author.login)"],
+         location: (if ($f.path | type) == "string" then "\($f.path)\(if $f.line != null then ":\($f.line)" else "" end)" else null end),
+         pr: {id, kind: "thread", updatedAt: null}}),
+    ($k.checks[] | select(.source == "actions" and .status == "completed" and .id != null
+                          and ((.conclusion // "") | IN("failure", "timed_out", "startup_failure")))
+      | {sources: ["ci:\(.id)"], summary: "CI の run が失敗した（\(.name // "?"): \(.conclusion)）",
+         pr: {id: (.id | tostring), kind: "ci", updatedAt: null}}) ]')" \
+  || die 1 "cannot read the comments, threads or checks of PR $pr"
+
+list="$(rl_list)" || die 3 "cannot read the findings list"
+while IFS=$'\t' read -r pid t; do
+  rl_reopen_if_updated "$pid" "$t" >/dev/null || die 3 "cannot update the findings list"
+done < <(jq -r --argjson list "$list" '.[] | select(.pr.kind == "review" or .pr.kind == "comment")
+  | select(.pr.updatedAt != null) | .pr as $p
+  | select(any($list.items[]; .pr != null and .pr.id == $p.id)) | [$p.id, $p.updatedAt] | @tsv' <<<"$cands")
+if [ "$cands" != '[]' ]; then
+  rl_add_items "$cands" >/dev/null || die 3 "cannot add to the findings list"
+fi
+list="$(rl_list)" || die 3 "cannot read the findings list"
+
+# --- 5. decide ----------------------------------------------------------------------
+facts="$(jq -n --argjson list "$list" --argjson t "$threads" --argjson k "$checks" '
+  [ $t[] | select(any(.comments.nodes[]; (.author.__typename // "") != "Bot")) | .id ] as $people
+  | def dispo_left:
+      .pr != null and (
+        (.state == "deferred" and .pr.kind != "ci" and .issue != null and .issue.title != null
+         and .issue.body != null and .pr.progress.issue == null)
+        or (if .pr.kind == "thread" then
+              (.pr.id | IN($people[]) | not)
+              and ((.state == "fixed" and (.pr.progress.resolve | not))
+                   or ((.state | IN("stale", "rejected", "deferred"))
+                       and ((.pr.progress.reply and .pr.progress.resolve) | not)))
+            elif .pr.kind == "review" or .pr.kind == "comment" then
+              (.state | IN("fixed", "stale", "rejected", "deferred")) and (.pr.progress.body | not)
+            else false end));
+  [ $list.items[] | select((.state | IN("unsorted", "to_fix", "human")) or dispo_left) ] as $left
+  | [ $k.checks[] | select(.source == "actions") ] as $runs
+  | ($runs | map(select(.status == "completed" and ((.conclusion // "") | IN("failure", "timed_out", "startup_failure"))))
+     | length) as $run_fail
+  | ($k.checks | map(select(.source == "status" and ((.conclusion // "") | IN("failure", "error")))) | length) as $status_fail
+  # A cancelled run that a newer run of its workflow did not replace counts
+  # unless the workflow has another completed, not cancelled run on this head:
+  # that earlier result stands (a failure is counted above).
+  | ($runs | map(select(.status == "completed" and .conclusion == "cancelled" and (.superseded | not)
+                        and (.workflow_id as $w | .id as $i
+                             | any($runs[]; .workflow_id == $w and .id != $i and .status == "completed"
+                                            and (.conclusion // "") != "cancelled") | not)))
+     | length) as $cancelled
+  | {human: ([$left[] | select(.state == "human")] | length),
+     open: ([$left[] | select(.state == "unsorted" or .state == "to_fix")] | length),
+     to_fix: ([$left[] | select(.state == "to_fix")] | length),
+     dispose: ([$left[] | select(.state | IN("unsorted", "to_fix", "human") | not)] | length),
+     unprocessed: ($left | length),
+     signature: ($left | map({id, state, updatedAt: (.pr.updatedAt // null), progress: (.pr.progress // null)}) | sort_by(.id)),
+     runs: ($runs | length),
+     ci_pending: any($runs[]; .status != "completed"),
+     failures: ($run_fail + $status_fail),
+     cancelled: $cancelled}')" || die 1 "cannot evaluate the list and the checks"
+f() { jq -r ".$1" <<<"$facts"; }
+unprocessed="$(f unprocessed)"
+sig="$(jq -c '.signature' <<<"$facts")"
+ci_failures=$(( $(f failures) + $(f cancelled) ))
+ci_done=false ci_none=false
+if [ "$(f runs)" -gt 0 ]; then
+  [ "$(f ci_pending)" = true ] || ci_done=true
+elif jq -e --arg h "$head" '.await != null and .await.head == $h and .await.ci == "none"' <<<"$st" >/dev/null; then
+  ci_done=true ci_none=true
+fi
+
+# no_change_check -- stop when the previous round got nowhere.
+no_change_check() {
+  if jq -e --arg h "$head" --argjson s "$sig" \
+      '.last != null and .last.head == $h and .last.signature == $s
+       and (.last.action == "run_local_review" or .last.action == "dispose")' <<<"$st" >/dev/null; then
+    emit stop "待機から処置までを 1 回まわしても HEAD も未処置の項目（$unprocessed 件）も変わらなかった"
+  fi
+}
+
+if [ "$(f human)" -gt 0 ]; then
+  emit stop "人間の判断待ちの項目が $(f human) 件残っている"
+fi
+if [ "$ci_done" = true ] && [ "$(f failures)" -eq 0 ] && [ "$(f cancelled)" -gt 0 ]; then
+  emit stop "CI の失敗が cancelled の run だけで、同じ workflow の直前の run の結果が無い（run の再実行 1 回で解消する見込み。この script は再実行しない）"
+fi
+if [ "$pushes" -ge "$MAX_PUSHES" ] && [ "$ci_failures" -gt 0 ]; then
+  emit stop "push $MAX_PUSHES 回の上限に達した後も CI の失敗が残っている"
+fi
+if [ "$pushes" -ge "$MAX_PUSHES" ] && [ "$(f to_fix)" -gt 0 ]; then
+  emit stop "push $MAX_PUSHES 回の上限に達した後に修正対象が $(f to_fix) 件残った"
+fi
+if [ "$(f open)" -gt 0 ]; then
+  no_change_check
+  emit run_local_review "未仕分け・修正対象の項目が $(f open) 件ある"
+fi
+if [ "$(f dispose)" -gt 0 ]; then
+  no_change_check
+  emit dispose "仕分け済みで PR 上の処置が済んでいない項目が $(f dispose) 件ある"
+fi
+if [ "$ci_done" != true ]; then
+  emit stop "CI が完了していない（この HEAD では待ち直さない）"
+fi
+if [ "$ci_failures" -gt 0 ]; then
+  emit stop "CI が失敗しているが、未処置の項目が無い（コードの修正では直らないと仕分けられた等）"
+fi
+if [ "$mergeable" != MERGEABLE ]; then
+  emit stop "mergeable が $mergeable のまま"
+fi
+local_head="$(git rev-parse --verify -q HEAD)" || die 3 "cannot read HEAD"
+if [ "$local_head" != "$head" ]; then
+  emit stop "ローカルの HEAD（$local_head）が PR の head と違う（push していない commit か、取り込んでいない commit がある）"
+fi
+if ! rl_local_record_valid "$base"; then
+  no_change_check
+  emit run_local_review "この HEAD と base にローカルの収束の記録が無い（レビューの後に足された commit がある）"
+fi
+
+local_record="$(rl_local_record_path)" || die 3 "no review state dir"
+gate="$(jq -c '.approve_gate // null' "$local_record")" || die 3 "cannot read $local_record"
+last_seen="$(rp_last_seen "$author" <<<"$comments")" || die 1 "cannot compute last_seen"
+jq -n --argjson pr "$pr" --arg h "$head" --arg b "$base" --argjson ls "$last_seen" --argjson g "$gate" \
+  '{pr: $pr, head: $h, base: $b, last_seen: $ls, approve_gate: $g}' | rl_write "$record_path" \
+  || die 3 "cannot write $record_path"
+ci_word=completed; [ "$ci_none" = false ] || ci_word="none（CI 無し）"
+emit converged "未処置の項目が無く、CI が $ci_word で失敗が無く、mergeable で、ローカルの収束の記録がこの HEAD と base に一致する"
