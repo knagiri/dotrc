@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# pre-push: run the repo's push-time check, `git config --local dotrc.prePush`.
+#
+# Meant to be registered as a config-defined hook (needs a Git that supports them; see
+# docs/design/repo-hooks.md):
+#   git config --local hook.dotrc-pre-push.event pre-push
+#   git config --local hook.dotrc-pre-push.command <dotrc>/githooks/pre-push
+# Git appends the remote name and URL as arguments and feeds the refs on stdin;
+# both are discarded, so the check is a plain command the repo chooses.
+#
+# Exit status is the check's, 0 when dotrc.prePush is unset. The contract of the
+# run (which config is read, where it runs, which variables are unset) is in
+# githooks/lib/run-configured.sh.
+set -u
+
+here="$(dirname "$(readlink -f "$0")")"
+# shellcheck source=githooks/lib/run-configured.sh
+. "$here/lib/run-configured.sh"
+
+exec </dev/null
+run_configured prePush pre-push

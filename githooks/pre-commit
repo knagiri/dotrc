@@ -26,8 +26,11 @@
 # lets such a commit through. `git commit --no-verify` skips it, as it skips
 # every pre-commit hook.
 #
-# It assumes it sits in git's hooks dir under the name pre-commit. A git
-# failure while judging (rev-parse cannot answer) lets the commit pass.
+# It runs either from git's hooks dir under the name pre-commit or as a
+# config-defined pre-commit hook (hook.dotrc-main-guard.*; see
+# docs/design/repo-hooks.md); it reads no arguments or stdin, so both behave
+# the same. A git failure while judging (rev-parse cannot answer) lets the
+# commit pass.
 set -u
 
 [ -n "${CLAUDECODE:-}" ] || [ -n "${ANTIGRAVITY_AGENT:-}" ] || exit 0 # agent-env@dotrc

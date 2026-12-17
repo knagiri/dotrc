@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# run-pre-commit: run the repo's commit-time check, `git config --local dotrc.preCommit`.
+#
+# Meant to be registered as a config-defined hook (needs a Git that supports them; see
+# docs/design/repo-hooks.md), only in a repo that sets dotrc.preCommit:
+#   git config --local hook.dotrc-pre-commit.event pre-commit
+#   git config --local hook.dotrc-pre-commit.command <dotrc>/githooks/run-pre-commit
+# It is a separate file from githooks/pre-commit (the main-branch guard, which
+# also sits in hookdirs under that name). Arguments and stdin are discarded.
+#
+# Exit status is the check's, 0 when dotrc.preCommit is unset. The contract of
+# the run is in githooks/lib/run-configured.sh.
+set -u
+
+here="$(dirname "$(readlink -f "$0")")"
+# shellcheck source=githooks/lib/run-configured.sh
+. "$here/lib/run-configured.sh"
+
+exec </dev/null
+run_configured preCommit pre-commit GIT_INDEX_FILE
