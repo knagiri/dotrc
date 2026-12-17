@@ -55,6 +55,7 @@ EOF
 cat >"$wrappers/gh-await-reviews" <<'EOF'
 #!/usr/bin/env bash
 echo "await $*" >>"$FIX/log"
+[ ! -e "$FIX/await-nohead" ] || { echo '{"head": null, "ci": "none"}'; exit 0; }
 jq -n --arg h "$(cat "$FIX/head")" --arg ci "$(cat "$FIX/await-ci")" \
   '{pr: 7, head: $h, base_time: "2026-01-01T00:00:00Z", ci: $ci, has_failure: false, participants: [],
     timed_out: false, waited_seconds: 90, last_activity_at: "2026-01-01T09:00:00Z"}'
@@ -69,7 +70,8 @@ cat "$FIX/threads.json"
 EOF
 cat >"$wrappers/gh-pr-checks" <<'EOF'
 #!/usr/bin/env bash
-jq --arg h "$(cat "$FIX/head")" '.sha = $h' "$FIX/checks.json"
+sha="$(cat "$FIX/head")"; [ ! -e "$FIX/checks-sha" ] || sha="$(cat "$FIX/checks-sha")"
+jq --arg h "$sha" '.sha = $h' "$FIX/checks.json"
 EOF
 chmod +x "$stub"/* "$wrappers"/*
 
@@ -97,6 +99,7 @@ run_() { # <id> <status> <conclusion> [<workflow_id> <run_number> <superseded>]
     '{name: "ci", source: "actions", status: $s, conclusion: (if $c == "" then null else $c end),
       run_number: $n, workflow_id: $w, id: $id, superseded: $sup}'
 }
+status_fail() { jq -cn --arg c "${1:-failure}" '{name: "example-status", source: "status", status: "completed", conclusion: $c, run_number: null, workflow_id: null, id: null, superseded: false}'; }
 status_() { jq -cn '{name: "example-status", source: "status", status: "completed", conclusion: "success", run_number: null, workflow_id: null, id: null, superseded: false}'; }
 set_comments() { jq -cn --argjson r "$1" --argjson c "$2" '{reviews: $r, comments: $c}' >"$fix/comments.json"; }
 set_threads() { printf '%s\n' "$1" >"$fix/threads.json"; }
@@ -118,7 +121,7 @@ record() { local p; p="$(state_dir)/pr-record.json"; [ -f "$p" ] && cat "$p"; }
 reset() {
   git -C "$repo" reset -q --hard "$H1"
   rm -rf "$(state_dir)"
-  : >"$fix/log"; rm -f "$fix/mergeable-seq"
+  : >"$fix/log"; rm -f "$fix/mergeable-seq" "$fix/await-nohead" "$fix/checks-sha"
   printf '%s\n' "$H1" >"$fix/head"
   echo MERGEABLE >"$fix/mergeable"
   echo completed >"$fix/await-ci"
@@ -406,6 +409,79 @@ suite() {
   next
   if [ "$action" = converged ]; then pass rebuilt_items_count_as_disposed; else nope "rebuilt_items_count_as_disposed out=$out list=$(list_json)"; fi
 
+  # --- stop conditions ---------------------------------------------------------------------------------------
+  # an item that waits for a person stops the loop
+  reset; set_comments '[]' "[$(com C1 example-bot Bot finding $T1)]"; next
+  apply '{"review": 1, "changes": [{"id": "F1", "state": "human", "reason": "needs the owner"}]}'
+  next
+  if [ "$action" = stop ] && [[ "$(jq -r .reason <<<"$out")" == *人間* ]]; then pass human_item_stops
+  else nope "human_item_stops out=$out"; fi
+  # the local HEAD is not the PR's head: stop (a local record for the local HEAD does not help)
+  reset; printf '%s\n' 4444444444444444444444444444444444444444 >"$fix/head"; next
+  if [ "$action" = stop ] && [[ "$(jq -r .reason <<<"$out")" == *ローカルの\ HEAD* ]] && [ -z "$(record)" ]; then pass local_head_differs_stops
+  else nope "local_head_differs_stops out=$out"; fi
+  # a failed or errored commit status is a CI failure
+  for c in failure error; do
+    reset; set_checks "[$(run_ 101 completed success), $(status_fail "$c")]"; next
+    if [ "$action" = stop ] && [[ "$(jq -r .reason <<<"$out")" == *CI\ が失敗* ]] && [ -z "$(record)" ]; then pass "status_${c}_stops"
+    else nope "status_${c}_stops out=$out"; fi
+  done
+  # at the push cap a CI failure stops before another review is asked for
+  reset; pushed; pushed; pushed; set_checks "[$(run_ 101 completed failure)]"; next
+  if [ "$action" = stop ] && [[ "$(jq -r .reason <<<"$out")" == *上限* ]]; then pass push_cap_with_ci_failure_stops
+  else nope "push_cap_with_ci_failure_stops out=$out"; fi
+  # a deferred item with an issue to file, not filed yet: dispose
+  reset; set_comments '[]' "[$(com C1 example-bot Bot finding $T1)]"; next
+  apply '{"review": 1, "changes": [{"id": "F1", "state": "deferred", "reason": "later", "issue": {"title": "t", "body": "b"}}]}'
+  progress F1 '{"body": true}'
+  next
+  if [ "$action" = dispose ]; then pass deferred_issue_unfiled_disposes; else nope "deferred_issue_unfiled_disposes out=$out"; fi
+  progress F1 '{"issue": "https://example.com/i/1"}'; next
+  if [ "$action" = converged ]; then pass deferred_issue_filed_converges; else nope "deferred_issue_filed_converges out=$out"; fi
+  # a thread a person joined, with an issue to file: review-dispose leaves it, so no dispose
+  reset; set_threads "[$(thr TH1 Bot false User)]"; next
+  apply '{"review": 1, "changes": [{"id": "F1", "state": "deferred", "reason": "later", "issue": {"title": "t", "body": "b"}}]}'
+  next
+  if [ "$action" = converged ]; then pass joined_thread_with_issue_not_disposed; else nope "joined_thread_with_issue_not_disposed out=$out"; fi
+  # a thread with 30 comments may hide a person: left alone as review-dispose does
+  reset
+  set_threads "[$(jq -cn '{id: "TH1", isResolved: false, isOutdated: false, comments: {nodes: [range(30) | {author: {login: "example-bot", __typename: "Bot"}, body: "x", path: "a", line: 1}]}}')]"
+  next
+  apply '{"review": 1, "changes": [{"id": "F1", "state": "rejected", "reason": "no"}]}'
+  next
+  if [ "$action" = converged ]; then pass long_thread_left_alone; else nope "long_thread_left_alone out=$out"; fi
+  # the wait did not read the head: stop
+  reset; touch "$fix/await-nohead"; next
+  if [ "$action" = stop ] && [[ "$(jq -r .reason <<<"$out")" == *gh-await-reviews* ]]; then pass await_without_head_stops
+  else nope "await_without_head_stops out=$out"; fi
+  # checks for another head than the PR's: exit 1
+  reset; echo 5555555555555555555555555555555555555555 >"$fix/checks-sha"; next
+  if [ "$rc" -eq 1 ] && grep -q 'another head' "$tmp/err"; then pass checks_for_other_head_fails
+  else nope "checks_for_other_head_fails rc=$rc err=$(cat "$tmp/err")"; fi
+  rm -f "$fix/checks-sha"
+
+  # --- PR numbers ------------------------------------------------------------------------------------------------
+  rc=0; (cd "$repo" && "$bin/review-pr-state" next 07 >/dev/null 2>&1) || rc=$?
+  if [ "$rc" -eq 1 ]; then pass leading_zero_pr_fails; else nope "leading_zero_pr_fails rc=$rc"; fi
+
+  # --- a stored empty / non-ISO updatedAt (a record written without one) does not stop the loop -----------------
+  reset
+  set_comments '[]' "[$(com C1 example-bot Bot finding $T1)]"
+  printf '%s\n' "- <!-- rd:{\"id\":\"F1\",\"pr\":\"C1\",\"updatedAt\":\"\",\"state\":\"rejected\"} --> x" >"$fix/body"
+  sed -i '1i <!-- review-dispose:begin -->' "$fix/body"; echo '<!-- review-dispose:end -->' >>"$fix/body"
+  next
+  if [ "$rc" -eq 0 ] && [ "$action" = run_local_review ] \
+      && jq -e '.items[0].pr.updatedAt == "'$T1'" and .items[0].state == "unsorted"' <<<"$(list_json)" >/dev/null; then
+    pass empty_stored_updated_at_reopens
+  else nope "empty_stored_updated_at_reopens rc=$rc out=$out err=$(cat "$tmp/err") list=$(list_json)"; fi
+
+  # --- a comment body over the 128 KiB limit of one argument ------------------------------------------------------
+  reset
+  jq -cn --arg t "$T1" '{reviews: [], comments: [{id: "C1", author: {login: "example-bot", type: "Bot"}, body: ("x" * 300000), createdAt: $t, updatedAt: $t}]}' >"$fix/comments.json"
+  next
+  if [ "$rc" -eq 0 ] && [ "$action" = run_local_review ]; then pass large_comments_json_ok
+  else nope "large_comments_json_ok rc=$rc out=$out err=$(cat "$tmp/err")"; fi
+
   return "$fail"
 }
 
@@ -431,6 +507,7 @@ try_mutant sort_only_after_four -e 's/\[ "\$pushes" -ge "\$MAX_PUSHES" \] && sor
 try_mutant local_record_not_checked -e 's/if ! rl_local_record_valid "\$base"; then/if false; then/'
 try_mutant no_change_not_stopped -e "s/'.last != null and .last.head == \$h and/'false and/"
 try_mutant cancelled_not_counted -e 's/and .conclusion == "cancelled" and (.superseded | not)/and false/'
+try_mutant long_thread_not_left -e 's/(.comments.nodes | length) >= 30 or //'
 try_mutant human_thread_not_left -e 's/(.pr.id | IN(\$people\[\]) | not)/true/'
 
 exit "$fail"

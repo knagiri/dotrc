@@ -222,6 +222,47 @@ if jq -e '.added == 0 and .dropped == []' <<<"$fd_out" >/dev/null; then
 else
   nope "fallback-done empty array (out=$fd_out)"
 fi
+# Findings that are a JSON array but do not fit the schema are dropped, not added.
+reset_list
+bad_dir="$(mktemp -d)"
+echo '[{"perspective":"code-reviewer","title":"T","detail":"D"}]' >"$bad_dir/persp.json"
+echo '[{"perspective":"pr-test-analyzer","title":7,"detail":"D"}]' >"$bad_dir/title.json"
+echo '[{"perspective":"pr-test-analyzer","title":"T","detail":"D","line":"3"}]' >"$bad_dir/line.json"
+echo '{"perspective":"pr-test-analyzer","title":"T","detail":"D"}' >"$bad_dir/object.json"
+fd_out="$(cd "$repo" && "$bin" fallback-done "$bad_dir/persp.json" "$bad_dir/title.json" "$bad_dir/line.json" "$bad_dir/object.json" 2>/dev/null)"; fd_rc=$?
+rm -rf "$bad_dir"
+if [ "$fd_rc" -eq 0 ] && jq -e '.added == 0 and (.dropped | length == 4) and all(.dropped[]; .reason == "not a JSON array of findings")' <<<"$fd_out" >/dev/null \
+   && [ "$(list | jq '.items | length')" = 0 ]; then
+  pass "fallback-done drops findings that do not fit the schema (perspective, title, line)"
+else
+  nope "fallback-done schema (rc=$fd_rc out=$fd_out)"
+fi
+# --new-dir failing: the review still runs on the whole range, with the reason; an
+# empty range is told apart with `git diff --quiet` (no diff file to look at).
+nd="$tmp/stubs-nodir"; mkdir -p "$nd"
+cat >"$nd/agent-review-once" <<EOF
+#!/usr/bin/env bash
+case "\${1:-}" in
+  --new-dir) echo "agent-review-once: no writable scratch root" >&2; exit 1 ;;
+  review) printf '%s\n' "\$*" >>"\$STUB_LOG"; printf '%s\n' "\$STUB_OUT"; exit 0 ;;
+esac
+echo "unexpected stub args: \$*" >&2
+exit 1
+EOF
+chmod +x "$nd/agent-review-once"
+reset_list
+run REVIEW_SPECIALIST_AGENT_REVIEW_ONCE="$nd/agent-review-once" -- --base main --perspectives "$persp"
+if [ "$rc" -eq 0 ] && jq -e '.range == "full" and (.range_reason | contains("no scratch dir")) and .added == 2' <<<"$out" >/dev/null; then
+  pass "new_dir_failure: the range is reviewed whole and the reason says there was no scratch dir"
+else
+  nope "new_dir_failure non-empty (rc=$rc out=$out err=$err)"
+fi
+run REVIEW_SPECIALIST_AGENT_REVIEW_ONCE="$nd/agent-review-once" -- --base feat/x --perspectives "$persp"
+if [ "$rc" -eq 0 ] && [ ! -s "$stub_log" ] && jq -e '.range == "skipped" and (.range_reason | contains("is empty"))' <<<"$out" >/dev/null; then
+  pass "new_dir_failure: an empty range is still skipped (git diff --quiet)"
+else
+  nope "new_dir_failure empty (rc=$rc out=$out log=$(cat "$stub_log") err=$err)"
+fi
 # Output that is not the review JSON counts as a failed call too.
 run STUB_OUT='{"unexpected":true}' -- --base main --perspectives "$persp"
 if [ "$rc" -eq 0 ] && jq -e '.failed | length == 2' <<<"$out" >/dev/null; then
