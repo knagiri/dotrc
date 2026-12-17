@@ -380,8 +380,8 @@ bot の指摘で `issue-workflow.md` §5 の粒度を満たすなら `defer` で
   無く、**かつ** `source == "actions"` の `conclusion` が `cancelled` かつ `superseded: false`
   （(2)）が 1 件以上ある。`checks[]` の `source` 別の判定は `bin/gh-pr-checks` の `is_failure`
   参照（編集はしない）。
-  実質的な failure が無い状態を `fail` と扱うと `mergeable` が `false` に固定され、5 巡を
-  使い切って `pr-automerge` の切り分けにたどり着けなくなるため。merge の gate 自体は `pr-automerge` が
+  実質的な failure が無い状態を `fail` と扱うと `mergeable` が `false` に固定され、手順 2.c で
+  停止して `pr-automerge` の切り分けにたどり着けなくなるため。merge の gate 自体は `pr-automerge` が
   `has_failure` で閉じたままにするので、ここを緩めても cancelled のまま merge されることはない。
 - `mergeable`: レビュー観点で merge して良いと判断したか。
   - **`ci_status` が `pending` であること、および人の approval 待ちなど GitHub の branch protection /

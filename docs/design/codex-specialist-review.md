@@ -4,9 +4,9 @@
 > （`codex-review --new-dir` / `--increment`）のみ `pr-review-loop` から呼び出している。`bin/codex-review` /
 > `bin/codex-review-tally` 本体は残置しており、以下はその設計仕様である。
 
-`pr-review-loop` の 1 巡目の専門レビュー（手順 2.a-0.5）で、pr-review-toolkit の agent と同じ観点の
+`pr-review-loop` の 1 巡目の専門レビュー（手順 1）で、pr-review-toolkit の agent と同じ観点の
 codex レビューを並走させ、レビュー役がどちらの指摘を採用したかをローカルのログに貯める仕組みの設計。
-増分範囲計算の呼び出しは `dot/claude/skills/pr-review-loop/SKILL.md` 手順 2.a-0.5、各コマンドの契約（入力・出力・
+増分範囲計算の呼び出しは `dot/claude/skills/pr-review-loop/SKILL.md` 手順 1、各コマンドの契約（入力・出力・
 終了コード）は `bin/codex-review` と `bin/codex-review-tally` のヘッダが正典である。
 
 ## 目的
