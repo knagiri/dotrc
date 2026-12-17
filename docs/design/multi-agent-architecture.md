@@ -154,11 +154,11 @@ flowchart TB
 | `dot/agent/AGENTS.md` | 両 agent 共通のグローバル指示（応答言語・出力の簡潔さ等） | `~/.gemini/config/AGENTS.md` および `~/.claude/AGENTS.md`（symlink） |
 | `dot/claude/rules/` | 共通および Claude 専用の規範 | `~/.claude/rules/`（`MergeLinkMap` で link）および `~/.gemini/config/rules/`（`bin/lib/agy-rules-sync.sh` が frontmatter を変換した実ファイル。Claude 専用 rule は除外） |
 | `dot/claude/skills/` | 共通および Claude 専用のワークフロー skill | `~/.claude/skills/`（`MergeLinkMap` で link）および `~/.gemini/config/skills/`（`bin/lib/agy-skills-sync.sh` による実ファイルコピー。Claude 専用 skill は除外） |
-| `dot/claude/` | `rules/`・`skills/` 以外の Claude 固有（`CLAUDE.md`、`settings.json`、`agents/*.md` 等） | `MergeLinkMap` → `~/.claude/` |
+| `dot/claude/` | `rules/`・`skills/` 以外の Claude 固有（`CLAUDE.md`、`settings.json`、`agents/*.md` 等） | `MergeLinkMap` → `~/.claude/`（`settings.json` は `MergeLinkSkip` で除外され、`bin/dotrc-settings-sync` により実ファイルが生成される） |
 | `dot/gemini-config/` | Antigravity 共通（`hooks.json`、`agents/*.md`） | `MergeLinkMap` → `~/.gemini/config/` |
-| `dot/agy-cli/` | Antigravity CLI 固有（`settings.json`） | `MergeLinkMap` → `~/.gemini/antigravity-cli/` |
+| `dot/agy-cli/` | Antigravity CLI 固有（`settings.json`） | `MergeLinkMap` → `~/.gemini/antigravity-cli/`（`settings.json` は `MergeLinkSkip` で除外され、`bin/dotrc-settings-sync` により実ファイルが生成される） |
 
-`~/.gemini/antigravity-cli/` にはランタイム管理領域（`bin/`, `brain/`, `builtin/`, `conversations/`, `daemon/`）が同居するため、`~/.claude/` と同じくディレクトリ丸ごとではなく `MergeLinkMap` でエントリ単位に展開する。
+`~/.gemini/antigravity-cli/` にはランタイム管理領域（`bin/`, `brain/`, `builtin/`, `conversations/`, `daemon/`）が同居するため、`~/.claude/` と同じくディレクトリ丸ごとではなく `MergeLinkMap` でエントリ単位に展開する。ツールによって書き換えられる `settings.json` は両ディレクトリとも `MergeLinkSkip` で symlink 対象から外されており、共通設定とマシンローカルの overlay を合成した実ファイルが書き出される（同期の契機や合成規則は [machine-local-config-overlay.md](machine-local-config-overlay.md) を参照する）。
 
 ### `AGENTS.md` と `CLAUDE.md` の乖離抑止
 
