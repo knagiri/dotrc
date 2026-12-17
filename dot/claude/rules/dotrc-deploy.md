@@ -46,12 +46,16 @@ paths:
 - **コピー同期する `agy` 側の rule / skill は自動反映されない。** `dot/claude/rules/` と `dot/claude/skills/` は
   `~/.gemini/config/{rules,skills}/` へ実ファイルとして書き出すため、新規追加だけでなく既存ファイルの編集・削除を
   `agy` 側へ反映するときも `bin/deploy.sh` の再実行が要る。
-- **実ファイル生成の `settings.json` は編集しただけでは反映されない。** `dot/claude/settings.json` と
-  `dot/agy-cli/settings.json` は symlink ではなく `bin/dotrc-settings-sync` により生成される実ファイルのため、
-  共通設定を編集しても同期されるまで live へ反映されない。移行済み対象は main working tree の
-  既定ブランチでの pull / merge 時に `githooks/post-merge` で自動同期されるが、未移行対象の初回移行や
+- **実ファイル生成の `settings.json` は編集しただけでは反映されない。** 展開先（live）の
+  `~/.claude/settings.json` と `~/.gemini/antigravity-cli/settings.json` は symlink ではなく
+  `bin/dotrc-settings-sync` により生成される実ファイルのため、共通設定（`dot/claude/settings.json`・
+  `dot/agy-cli/settings.json`）を編集しても同期されるまで live へ反映されない。移行済み対象は
+  main working tree の既定ブランチでの pull / merge 時に `githooks/post-merge` で自動同期されるが、
   hook が走らない経路（rebase pull・衝突解決後の commit・手編集の反映等）では `bin/deploy.sh` または
-  `bin/dotrc-settings-sync` を実行する。
+  `bin/dotrc-settings-sync` を実行する（未移行対象は `sync` で拒否されるため、初回移行には
+  `bin/deploy.sh` または `bin/dotrc-settings-sync migrate` が要る）。また、`bin/deploy.sh` と `--repo`
+  無しの `bin/dotrc-settings-sync` は共通設定を main checkout からしか読まないため、linked worktree で
+  共通設定を編集しても main checkout へ統合して同期するまで live に反映されない。
 - **新しいトップレベルエントリは反映されない。** 例: `dot/claude/agents/` を新設した場合、
   `~/.claude/agents` という symlink 自体が存在しないので、`deploy.sh` を再実行するまで
   ホーム側から一切見えない。`dot/` 直下に新しいディレクトリを足した場合（→ `~/.<name>`）も同じ。
