@@ -160,7 +160,7 @@ num_env() {  # num_env <var> <default>
 case "${1:-}" in -h|--help) usage 0 ;; esac
 [ $# -eq 2 ] || usage 1
 cmd="$1" pr="$2"
-[[ "$pr" =~ ^[0-9]+$ ]] || die 1 "PR number must be numeric (got: $pr)"
+[[ "$pr" =~ ^[1-9][0-9]*$ ]] || die 1 "PR number must be numeric (got: $pr)"
 case "$cmd" in next|pushed) ;; *) usage 1 ;; esac
 
 dir="$(rl_dir)" || die 3 "no review state dir (not in a git checkout, or HEAD is detached)"
@@ -270,22 +270,32 @@ checks="$("$wd/gh-pr-checks" "$pr")" || die 1 "cannot read the checks of PR $pr"
 [ "$(jq -r '.sha // ""' <<<"$checks")" = "$head" ] \
   || die 1 "the checks are for another head than $head (a push landed meanwhile); run next again"
 
+# The JSON read from the PR can exceed the 128 KiB limit of one argv element
+# (bin/gh-pr-checks has the same limit), so jq gets it as a file (--slurpfile;
+# the value is $xf[0]), never as --argjson.
+put() { printf '%s\n' "$2" >"$tmp/$1"; }  # put <file> <text>
+put comments.json "$comments"; put threads.json "$threads"; put checks.json "$checks"
+
 list_path="$(rl_list_path)" || die 3 "no review state dir"
 list="$(rl_list)" || die 3 "cannot read the findings list"
+put list.json "$list"
 
 # --- 3. rebuild -------------------------------------------------------------------
 if ! jq -e 'any(.items[]; .pr != null)' <<<"$list" >/dev/null; then
   gh_mise pr view "$pr" --json body >"$tmp/view.json" || die 1 "cannot read the body of PR $pr"
   jq -j '.body // ""' "$tmp/view.json" >"$tmp/body" || die 1 "cannot read the body of PR $pr"
   records="$(rdr_read "$tmp/body")" || die 1 "cannot read the records of the PR body"
-  rebuilt="$(jq -n --argjson list "$list" --argjson recs "$records" --argjson c "$comments" \
-    --argjson t "$threads" --arg author "$author" '
+  put records.json "$records"
+  rebuilt="$(jq -n --slurpfile lf "$tmp/list.json" --slurpfile rf "$tmp/records.json" \
+    --slurpfile cf "$tmp/comments.json" --slurpfile tf "$tmp/threads.json" --arg author "$author" '
+    $lf[0] as $list | $rf[0] as $recs | $cf[0] as $c | $tf[0] as $t |
+    def iso: if type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$") then . else null end;
     def norm: (. // "") | ascii_downcase | sub("\\[bot\\]$"; "");
     def num: (ltrimstr("F") | tonumber? // 0);
     def item($id; $src; $kind; $pid; $t; $state; $why; $pg):
       {id: $id, sources: [$src], location: null, summary: null, fix: null, severity: null,
        category: null, state: $state, reason: $why, changed_at_review: null, issue: null,
-       pr: {id: $pid, kind: $kind, updatedAt: $t,
+       pr: {id: $pid, kind: $kind, updatedAt: ($t | iso),
             progress: ({issue: null, reply: false, resolve: false, body: false} + $pg)}};
     ([$c.reviews[] | {id, login: .author.login, kind: "review"}]
      + [$c.comments[] | {id, login: .author.login, kind: "comment"}]) as $posts
@@ -321,7 +331,8 @@ if ! jq -e 'any(.items[]; .pr != null)' <<<"$list" >/dev/null; then
 fi
 
 # --- 4. collect ---------------------------------------------------------------------
-cands="$(jq -n --argjson c "$comments" --argjson t "$threads" --argjson k "$checks" --arg author "$author" '
+cands="$(jq -n --slurpfile cf "$tmp/comments.json" --slurpfile tf "$tmp/threads.json" --slurpfile kf "$tmp/checks.json" --arg author "$author" '
+  $cf[0] as $c | $tf[0] as $t | $kf[0] as $k |
   def norm: (. // "") | ascii_downcase | sub("\\[bot\\]$"; "");
   def blank: . == null or (tostring | test("^\\s*$"));
   def bot: (.author.type // "") == "Bot" and ((.author.login | norm) != ($author | norm));
@@ -342,23 +353,35 @@ cands="$(jq -n --argjson c "$comments" --argjson t "$threads" --argjson k "$chec
   || die 1 "cannot read the comments, threads or checks of PR $pr"
 
 list="$(rl_list)" || die 3 "cannot read the findings list"
-while IFS=$'\t' read -r pid t; do
-  rl_reopen_if_updated "$pid" "$t" >/dev/null || die 3 "cannot update the findings list"
-done < <(jq -r --argjson list "$list" '.[] | select(.pr.kind == "review" or .pr.kind == "comment")
+put list.json "$list"
+# jq's output is taken first so that a failing jq stops here (die 3) instead of
+# ending a process substitution unseen.
+reopen="$(jq -r --slurpfile lf "$tmp/list.json" '$lf[0] as $list | .[] | select(.pr.kind == "review" or .pr.kind == "comment")
   | select(.pr.updatedAt != null) | .pr as $p
-  | select(any($list.items[]; .pr != null and .pr.id == $p.id)) | [$p.id, $p.updatedAt] | @tsv' <<<"$cands")
+  | select(any($list.items[]; .pr != null and .pr.id == $p.id)) | [$p.id, $p.updatedAt] | @tsv' <<<"$cands")" \
+  || die 3 "cannot read the candidates of PR $pr"
+while IFS=$'\t' read -r pid t; do
+  [ -n "$pid" ] || continue
+  rl_reopen_if_updated "$pid" "$t" >/dev/null || die 3 "cannot update the findings list"
+done <<<"$reopen"
 if [ "$cands" != '[]' ]; then
   rl_add_items "$cands" >/dev/null || die 3 "cannot add to the findings list"
 fi
 list="$(rl_list)" || die 3 "cannot read the findings list"
+put list.json "$list"
 
 # --- 5. decide ----------------------------------------------------------------------
-facts="$(jq -n --argjson list "$list" --argjson t "$threads" --argjson k "$checks" '
-  [ $t[] | select(any(.comments.nodes[]; (.author.__typename // "") != "Bot")) | .id ] as $people
+# $people: the threads review-dispose leaves to a person: one a non-Bot has
+# commented in, or one with 30 comments or more (gh-list-threads returns the
+# first 30, so a person may be past them).
+facts="$(jq -n --slurpfile lf "$tmp/list.json" --slurpfile tf "$tmp/threads.json" --slurpfile kf "$tmp/checks.json" '
+  $lf[0] as $list | $tf[0] as $t | $kf[0] as $k
+  | [ $t[] | select((.comments.nodes | length) >= 30 or any(.comments.nodes[]; (.author.__typename // "") != "Bot")) | .id ] as $people
   | def dispo_left:
       .pr != null and (
         (.state == "deferred" and .pr.kind != "ci" and .issue != null and .issue.title != null
-         and .issue.body != null and .pr.progress.issue == null)
+         and .issue.body != null and .pr.progress.issue == null
+         and (.pr.kind != "thread" or (.pr.id | IN($people[]) | not)))
         or (if .pr.kind == "thread" then
               (.pr.id | IN($people[]) | not)
               and ((.state == "fixed" and (.pr.progress.resolve | not))
