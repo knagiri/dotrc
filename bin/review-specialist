@@ -1,0 +1,297 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# review-specialist -- run the specialist reviews (pr-review-toolkit perspectives)
+# on the local range <base>...HEAD and add what they find to the findings list
+# as unsorted items. Rules live here, not in the caller's prompt.
+#
+# Usage:
+#   review-specialist --base <ref> [--since <commit>] --perspectives <p1>[,<p2>...]
+#   review-specialist fallback-done <output-file>...
+#
+# The head is HEAD of the cwd checkout; nothing is fetched and gh is not called.
+# Perspectives: pr-test-analyzer | silent-failure-hunter | type-design-analyzer |
+# comment-analyzer (the ones `agent-review-once review` accepts). `code-reviewer`
+# and `code-simplifier`, an unknown or repeated name, a bad --base or --since
+# value and a detached HEAD are usage errors (exit 1).
+#
+# Range:
+# - Without --since the range is <merge-base(base, HEAD)>...HEAD.
+# - With --since it is first tried as an increment (what HEAD added after the
+#   commit, with the base already merged into it), computed by
+#   `agent-review-once --increment`. If that cannot be made (the commit is not
+#   in the checkout or not an ancestor, the base merge conflicts, the scratch
+#   dir cannot be created, any other failure) the whole range is reviewed and
+#   range_reason says why. An empty increment (agent-review-once exit 8) or an
+#   empty whole range means there is nothing to review: range is "skipped" and
+#   no review runs.
+#
+# Review: one `agent-review-once review --model heavy --base <base> --head <HEAD
+# sha> [--since <commit>] --perspectives <all of them>` call. On success every
+# finding becomes an item added with rl_add_items (bin/lib/review-list.sh):
+#   sources  ["specialist:<perspective>"]
+#   location "<file>:<line>" ("<file>" when there is no line, null when no file)
+#   summary  "[<severity_label>] <title>: <detail>"
+#   severity null (the reviewer sorts it)
+# and state unsorted. A failed call (any non-0 exit, or output that is not the
+# review JSON) puts every requested perspective in `failed`; this script cannot
+# start a subagent, so it prepares the fallback instead: a scratch dir (from
+# `agent-review-once --new-dir`) holding the diff the subagent must read, and
+# for each failed perspective an `output` path the subagent writes its findings
+# to, as a JSON array of agent-review-once findings
+# ({perspective, title, detail, severity_label, file, line, confidence}).
+#
+# `review-specialist fallback-done <output-file>...` adds the findings in those
+# files by the same rules. A file that is missing, not under /tmp or
+# ~/.claude/jobs, not a JSON array, or that holds a finding with an unknown
+# perspective or without a string title and detail, is dropped (listed in
+# `dropped`) and the run goes on: a failed perspective never stops the flow.
+#
+# Output (stdout, JSON, one object):
+#   run:           {added, ids, range: "full"|"increment"|"skipped", range_reason,
+#                   failed: [<perspective>...],
+#                   fallback: [{perspective, diff, output}...],
+#                   agent, definition_source, failure_reason}
+#                  agent / definition_source come from the review output (null
+#                  when no review succeeded); failure_reason is the last line of
+#                  the failed call's stderr (null when none failed)
+#   fallback-done: {added, ids, dropped: [{file, reason}...]}
+# Exit: 0 whenever the output is produced; 1 usage error; 2 setup error (jq or
+# git missing, the findings list cannot be read or written).
+#
+# Environment: REVIEW_SPECIALIST_AGENT_REVIEW_ONCE names the agent-review-once
+# to call (default: the one next to this script).
+
+allowed="pr-test-analyzer silent-failure-hunter type-design-analyzer comment-analyzer"
+
+die() { echo "review-specialist: $2" >&2; exit "$1"; }
+
+usage() {
+  cat >&2 <<EOF
+usage: review-specialist --base <ref> [--since <commit>] --perspectives <p1>[,<p2>...]
+       review-specialist fallback-done <output-file>...
+  perspectives: ${allowed// / | }
+EOF
+  exit 1
+}
+
+command -v jq >/dev/null 2>&1 || die 2 "jq is not installed"
+command -v git >/dev/null 2>&1 || die 2 "git is not installed"
+
+script_dir="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+aro="${REVIEW_SPECIALIST_AGENT_REVIEW_ONCE:-$script_dir/agent-review-once}"
+# shellcheck source=bin/lib/review-list.sh
+. "$script_dir/lib/review-list.sh"
+
+# under_temp_root <path>: true iff <path> resolves under /tmp or $HOME/.claude/jobs.
+under_temp_root() {
+  local real base base_real
+  real="$(readlink -f "$1" 2>/dev/null)" || return 1
+  [ -n "$real" ] || return 1
+  for base in /tmp "$HOME/.claude/jobs"; do
+    base_real="$(readlink -f "$base" 2>/dev/null)" || continue
+    case "$real" in "$base_real"/*) return 0 ;; esac
+  done
+  return 1
+}
+
+# findings_to_items <findings-json-array>: the rl_add_items input for the findings.
+findings_to_items() {
+  jq -c '
+    map({sources: ["specialist:\(.perspective)"],
+         location: (if (.file // "") == "" then null
+                    elif .line == null then .file
+                    else "\(.file):\(.line)" end),
+         summary: "[\(.severity_label // "")] \(.title): \(.detail)",
+         severity: null})' <<<"$1"
+}
+
+# add_findings <findings-json-array>: add them to the list; sets add_ids (JSON array).
+add_findings() {
+  local items
+  items="$(findings_to_items "$1")" || die 2 "cannot convert the findings"
+  add_ids="$(rl_add_items "$items")" || die 2 "cannot add the findings to the list"
+}
+
+# ---------------------------------------------------------------------------
+if [ "${1:-}" = fallback-done ]; then
+  shift
+  [ $# -ge 1 ] || usage
+  allowed_json="$(printf '%s\n' $allowed | jq -R . | jq -sc .)"
+  good='[]'
+  dropped='[]'
+  for f in "$@"; do
+    why=""
+    if [ ! -f "$f" ] || [ ! -r "$f" ]; then
+      why="missing or unreadable"
+    elif ! under_temp_root "$f"; then
+      why="not under /tmp or ~/.claude/jobs"
+    elif ! jq -e --argjson ps "$allowed_json" '
+          type == "array" and all(.[];
+            type == "object" and (.perspective | type == "string" and IN($ps[]))
+            and (.title | type) == "string" and (.detail | type) == "string"
+            and ((.severity_label // "") | type) == "string"
+            and ((.file // "") | type) == "string"
+            and (.line == null or (.line | type) == "number"))' "$f" >/dev/null 2>&1; then
+      why="not a JSON array of findings"
+    fi
+    if [ -n "$why" ]; then
+      dropped="$(jq -c --arg f "$f" --arg w "$why" '. + [{file: $f, reason: $w}]' <<<"$dropped")"
+    else
+      good="$(jq -c --slurpfile a "$f" '. + $a[0]' <<<"$good")"
+    fi
+  done
+  add_ids='[]'
+  if [ "$(jq 'length' <<<"$good")" -gt 0 ]; then
+    add_findings "$good"
+  fi
+  jq -cn --argjson ids "$add_ids" --argjson dropped "$dropped" \
+    '{added: ($ids | length), ids: $ids, dropped: $dropped}'
+  exit 0
+fi
+
+# ---------------------------------------------------------------------------
+base="" since="" plist="" has_base=0 has_since=0 has_plist=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --base)
+      [ "$has_base" = 0 ] || die 1 "--base given twice"
+      [ $# -ge 2 ] || die 1 "--base needs a value"
+      base="$2"; has_base=1; shift 2 ;;
+    --since)
+      [ "$has_since" = 0 ] || die 1 "--since given twice"
+      [ $# -ge 2 ] || die 1 "--since needs a commit"
+      since="$2"; has_since=1; shift 2 ;;
+    --perspectives)
+      [ "$has_plist" = 0 ] || die 1 "--perspectives given twice"
+      [ $# -ge 2 ] || die 1 "--perspectives needs a value"
+      plist="$2"; has_plist=1; shift 2 ;;
+    -h|--help) usage ;;
+    *) die 1 "unknown argument: $1" ;;
+  esac
+done
+[ "$has_base" = 1 ] && [ "$has_plist" = 1 ] || usage
+[ -n "$base" ] || die 1 "--base must be non-empty"
+case "$base" in -*) die 1 "--base must not start with \"-\" (got: $base)" ;; esac
+if [ "$has_since" = 1 ]; then
+  [[ "$since" =~ ^[0-9a-fA-F]{7,40}$ ]] \
+    || die 1 "--since must be a commit id of 7 to 40 hex digits (got: $since)"
+fi
+[[ "$plist" =~ ^[a-z-]+(,[a-z-]+)*$ ]] \
+  || die 1 "perspectives must be names joined by \",\" with no blank or empty element (got: $plist)"
+IFS=, read -ra req <<<"$plist"
+seen=" "
+for p in "${req[@]}"; do
+  case " $allowed " in
+    *" $p "*) ;;
+    *) die 1 "unsupported perspective: $p (allowed: ${allowed// / | })" ;;
+  esac
+  case "$seen" in *" $p "*) die 1 "perspective given twice: $p" ;; esac
+  seen="$seen$p "
+done
+req_json="$(printf '%s\n' "${req[@]}" | jq -R . | jq -sc .)"
+
+git rev-parse --git-dir >/dev/null 2>&1 || die 1 "not inside a git checkout"
+git symbolic-ref --quiet HEAD >/dev/null || die 1 "HEAD is detached; the review state is kept per branch"
+base_sha="$(git rev-parse --verify --quiet --end-of-options "$base^{commit}")" \
+  || die 1 "--base is not a commit in the local checkout: $base"
+head_sha="$(git rev-parse --verify --quiet --end-of-options "HEAD^{commit}")" \
+  || die 1 "HEAD is not a commit"
+rl_dir >/dev/null || die 2 "cannot prepare the review state directory"
+
+errf="$(mktemp -p /tmp review-specialist-err.XXXXXX)" || die 2 "cannot create a scratch file"
+trap 'rm -f "$errf"' EXIT
+
+workdir=""
+range="full" range_reason="the range <base>...HEAD" diff_file=""
+
+# Make the scratch dir (holds the diff the fallback subagent reads).
+if workdir="$("$aro" --new-dir 2>"$errf")" && [ -d "$workdir" ]; then
+  diff_file="$workdir/range.diff"
+else
+  workdir=""
+  range_reason="no scratch dir ($(tail -n 1 "$errf" | tr '\n\r\t' '   ')); the whole range is reviewed"
+fi
+
+# The range: an increment when --since allows it, else the whole range.
+if [ "$has_since" = 1 ]; then
+  inc_rc=0
+  if [ -n "$workdir" ]; then
+    "$aro" --increment --base "$base" --head "$head_sha" "$since" "$workdir" >/dev/null 2>"$errf" || inc_rc=$?
+    case "$inc_rc" in
+      0) range="increment"; range_reason="increment after $since"
+         cp "$workdir/increment.diff" "$diff_file" || die 2 "cannot copy the increment diff" ;;
+      8) range="skipped"; range_reason="the increment after $since is empty" ;;
+      7) range_reason="the increment cannot be made, so the whole range is reviewed: $(tail -n 1 "$errf" | tr '\n\r\t' '   ')" ;;
+      *) range_reason="the increment failed (exit $inc_rc), so the whole range is reviewed: $(tail -n 1 "$errf" | tr '\n\r\t' '   ')" ;;
+    esac
+  else
+    range_reason="no scratch dir for the increment, so the whole range is reviewed"
+  fi
+fi
+
+if [ "$range" = full ]; then
+  mb="$(git merge-base "$base_sha" "$head_sha")" || die 1 "no merge base of $base and HEAD"
+  if [ -n "$diff_file" ]; then
+    git diff --no-color --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ \
+      --end-of-options "$mb" "$head_sha" >"$diff_file" || die 2 "git diff of the range failed"
+    empty=1; [ -s "$diff_file" ] && empty=0
+  else
+    empty=1
+    git diff --quiet --end-of-options "$mb" "$head_sha" || empty=0
+  fi
+  if [ "$empty" = 1 ]; then
+    range="skipped"; range_reason="the range $base...HEAD is empty"
+  fi
+fi
+
+emit() { # <added-ids-json> <failed-json> <fallback-json> <agent-json> <def-source-json> <failure-reason-json>
+  jq -cn --argjson ids "$1" --arg range "$range" --arg reason "$range_reason" \
+    --argjson failed "$2" --argjson fallback "$3" --argjson agent "$4" --argjson ds "$5" --argjson fr "$6" \
+    '{added: ($ids | length), ids: $ids, range: $range, range_reason: $reason,
+      failed: $failed, fallback: $fallback, agent: $agent,
+      definition_source: $ds, failure_reason: $fr}'
+}
+
+if [ "$range" = skipped ]; then
+  [ -z "$workdir" ] || rm -rf "$workdir"
+  emit '[]' '[]' '[]' null null null
+  exit 0
+fi
+
+review_args=(review --model heavy --base "$base" --head "$head_sha")
+[ "$range" != increment ] || review_args+=(--since "$since")
+review_args+=(--perspectives "$plist")
+
+rev_rc=0
+rev_out="$("$aro" "${review_args[@]}" 2>"$errf")" || rev_rc=$?
+if [ "$rev_rc" -eq 0 ] && jq -e --argjson ps "$req_json" '
+      type == "object" and (.findings | type) == "array"
+      and all(.findings[]; type == "object" and (.perspective | type == "string" and IN($ps[]))
+        and (.title | type) == "string" and (.detail | type) == "string")' <<<"$rev_out" >/dev/null 2>&1; then
+  add_ids='[]'
+  if [ "$(jq '.findings | length' <<<"$rev_out")" -gt 0 ]; then
+    add_findings "$(jq -c '.findings' <<<"$rev_out")"
+  fi
+  [ -z "$workdir" ] || rm -rf "$workdir"
+  emit "$add_ids" '[]' '[]' "$(jq -c '.agent // null' <<<"$rev_out")" "$(jq -c '.definition_source // null' <<<"$rev_out")" null
+  exit 0
+fi
+
+# The review failed: every perspective goes to the fallback.
+if [ "$rev_rc" -eq 0 ]; then
+  reason="agent-review-once returned output that is not the review JSON"
+else
+  reason="$(grep -v '^[[:space:]]*$' "$errf" | tail -n 1 | tr '\n\r\t' '   ' || true)"
+  reason="exit $rev_rc${reason:+: $reason}"
+fi
+fallback='[]'
+if [ -n "$workdir" ]; then
+  for p in "${req[@]}"; do
+    fallback="$(jq -c --arg p "$p" --arg d "$diff_file" --arg o "$workdir/$p.findings.json" \
+      '. + [{perspective: $p, diff: $d, output: $o}]' <<<"$fallback")"
+  done
+else
+  reason="$reason (and no scratch dir, so no fallback was prepared)"
+fi
+emit '[]' "$req_json" "$fallback" null null "$(jq -Rn --arg r "$reason" '$r')"

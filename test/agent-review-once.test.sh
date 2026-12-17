@@ -894,6 +894,97 @@ else
 fi
 git -C "$repo" worktree remove --force "$wt_rev" >/dev/null 2>&1 || true
 
+# --- local range (--base / --head): no gh, diff = git diff <merge-base>...<head> ---
+# A side branch off the first commit: its merge base with feat/x is the first
+# commit, so the two-dot diff and the three-dot diff differ.
+git -C "$repo" branch side "$base_sha"
+git -C "$repo" worktree add -q "$tmp/side-wt" side
+echo "side" >"$tmp/side-wt/side.txt"
+git -C "$tmp/side-wt" add side.txt
+git -C "$tmp/side-wt" commit -q -m "side change"
+git -C "$repo" worktree remove --force "$tmp/side-wt"
+
+# prompt_diff <prompt-file>: the diff section of a review prompt.
+prompt_diff() {
+  awk '/^Diff:$/ { on = 1; next } /^END-DATA-/ { on = 0 } on' "$1"
+}
+
+lr_gh_log="$tmp/lr-gh.log"; : >"$lr_gh_log"
+for lr_case in "main feat/x" "feat/x side" "$base_sha feat/x"; do
+  set -- $lr_case
+  lr_prompt="$tmp/lr.prompt"; : >"$lr_prompt"
+  run_once GH_STUB_LOG="$lr_gh_log" AGENT_STUB_STDIN="$lr_prompt" AGENT_STUB_OUT="$claude_review_ok" \
+    -- review --agent claude --perspectives pr-test-analyzer --base "$1" --head "$2"
+  lr_want="$(git -C "$repo" diff "$1...$2")"
+  lr_got="$(prompt_diff "$lr_prompt")"
+  if [ "$rc" -eq 0 ] && [ -n "$lr_want" ] && [ "$lr_got" = "$lr_want" ] \
+     && jq -e --arg h "$(git -C "$repo" rev-parse "$2")" '.pr == null and .head_sha == $h and .since == null' <<<"$out" >/dev/null \
+     && [ ! -s "$lr_gh_log" ] && ! grep -q '^Title:' "$lr_prompt"; then
+    pass "local_range_diff_matches_git_diff: review --base $1 --head $2 reads git diff $1...$2 and never calls gh"
+  else
+    nope "local_range_diff_matches_git_diff $1 $2 (rc=$rc out=$out err=$err)"
+  fi
+done
+
+# --since in a local range: what head added after since, with base merged in.
+lr_prompt="$tmp/lr.prompt"; : >"$lr_prompt"
+run_once GH_STUB_LOG="$lr_gh_log" AGENT_STUB_STDIN="$lr_prompt" AGENT_STUB_OUT="$claude_review_ok" \
+  -- review --agent claude --perspectives pr-test-analyzer --base main --head feat/x --since "$since_sha"
+lr_got="$(prompt_diff "$lr_prompt")"
+if [ "$rc" -eq 0 ] && grep -q '^+pr2$' <<<"$lr_got" && ! grep -q 'base_only' <<<"$lr_got" \
+   && jq -e --arg s "$since_sha" '.since == $s' <<<"$out" >/dev/null && [ ! -s "$lr_gh_log" ]; then
+  pass "local range review --since limits the diff to the increment (base update dropped)"
+else
+  nope "local range --since (rc=$rc out=$out got=$lr_got err=$err)"
+fi
+
+run_once GH_STUB_LOG="$lr_gh_log" -- review --agent claude --base feat/x --head feat/x
+if [ "$rc" -eq 1 ] && [ -z "$out" ] && grep -q 'empty' <<<"$err"; then
+  pass "local range review of an empty range exits 1"
+else
+  nope "local range empty (rc=$rc out=$out err=$err)"
+fi
+
+# --increment on a local range.
+lr_inc="$(mktemp -d -p /tmp aro-lr-inc.XXXXXX)"
+run_once GH_STUB_LOG="$lr_gh_log" -- --increment --base main --head feat/x "$since_sha" "$lr_inc"
+if [ "$rc" -eq 0 ] && [ "$(cat "$lr_inc/increment.files")" = "pr.txt" ] \
+   && ! grep -q 'base_only' "$lr_inc/increment.diff" && [ ! -s "$lr_gh_log" ]; then
+  pass "local range --increment computes the increment without gh"
+else
+  nope "local range --increment (rc=$rc out=$out err=$err)"
+fi
+run_once GH_STUB_LOG="$lr_gh_log" -- --increment --base main --head feat/x "$head_sha" "$lr_inc"
+if [ "$rc" -eq 8 ] && [ ! -e "$lr_inc/increment.diff" ]; then
+  pass "local range --increment of an empty increment exits 8"
+else
+  nope "local range --increment empty (rc=$rc err=$err)"
+fi
+rm -rf "$lr_inc"
+
+# Ref arguments are checked before git sees them.
+# A tag that looks like an option: only the leading "-" check refuses it.
+git -C "$repo" update-ref refs/tags/-x "$base_sha"
+lr_bad=0
+for lr_args in \
+  "review --base -x --head feat/x" \
+  "review --base main --head --output=/tmp/aro-pwn" \
+  "review --base main --head no-such-ref" \
+  "review --base main" \
+  "review --head feat/x" \
+  "review --base main --head feat/x 42" \
+  "review --base= --head feat/x"; do
+  # shellcheck disable=SC2086
+  run_once -- $lr_args
+  if [ "$rc" -ne 1 ] || [ -n "$out" ] || ! grep -q '^agent-review-once: failure: usage:' <<<"$err"; then
+    nope "local range bad args '$lr_args' (rc=$rc out=$out err=$err)"; lr_bad=1
+  fi
+done
+run_once -- --increment --base -x --head feat/x "$since_sha" /tmp
+[ "$rc" -eq 1 ] || { nope "local range --increment base -x (rc=$rc err=$err)"; lr_bad=1; }
+[ ! -e /tmp/aro-pwn ] || { nope "a ref value was taken as an option"; lr_bad=1; }
+[ "$lr_bad" = 0 ] && pass "local range refuses option-looking, unresolvable, partial and mixed ref arguments"
+
 # Keep unused base_sha / new_base_sha quiet for shellcheck.
 : "$base_sha" "$new_base_sha"
 
