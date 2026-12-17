@@ -18,11 +18,15 @@ set -euo pipefail
 #   - if HEAD moved while waiting, the last poll that still saw the old HEAD (the
 #     push came after it). A review or comment between that poll and the poll
 #     that saw the new HEAD is therefore still counted.
-# The wait base, which the CI and search waits are measured from, is the later of
-# the activity floor and, if HEAD moved while waiting, the moment this script
-# first saw the new HEAD: in that case the push happened no later than that, and
-# its runs may not be registered yet. Otherwise the wait base is the activity
-# floor. The wait base is what the output reports as base_time.
+# The wait base, which the CI and search waits are measured from, is the latest of
+#   - the activity floor,
+#   - when --since is not given, the moment this script started: the commit time
+#     says nothing about when it was pushed, and a push made long after the
+#     commit may have no runs registered yet on the first poll, and
+#   - if HEAD moved while waiting, the moment this script first saw the new HEAD:
+#     the push happened no later than that, and its runs may not be registered
+#     yet.
+# The wait base is what the output reports as base_time.
 #
 # On each poll, for the current HEAD:
 # 1. CI is the GitHub Actions runs on HEAD (from gh-pr-checks; commit statuses
@@ -176,7 +180,8 @@ judge() {  # judge <now> <head_seen_epoch|""> <started> <act_floor_epoch|"">
          ($meta.createdAt | ep),
          (if $act_floor != "" then ($act_floor | tonumber) else null end) ]
        | map(select(. != null)) | max // $now) as $act_base
-    | ([ $act_base, (if $head_seen != "" then ($head_seen | tonumber) else null end) ]
+    | ([ $act_base, (if $head_seen != "" then ($head_seen | tonumber) else null end),
+         (if $since == "" then $started else null end) ]
        | map(select(. != null)) | max) as $wait_base
     # CI: Actions runs only (fetch has checked the report is on this HEAD).
     | ([$checks.checks[]? | select(.source == "actions")]) as $runs

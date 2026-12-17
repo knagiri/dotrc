@@ -1283,6 +1283,35 @@ case_head_date() {
 if case_head_date "$bindir"; then echo "ok: gh-await-reviews takes the base time from the HEAD commit when --since is absent"
 else echo "FAIL: gh-await-reviews head date out=$out"; fail=1; fi
 
+# Without --since, a commit made 300s before the call and pushed just before it:
+# poll 1 sees no run yet (not registered), poll 2 sees it pending, poll 3
+# completed. The CI and search waits run from the call, not from the commit, so
+# the wait does not return on poll 1 as "no CI, nobody".
+case_late_push() {
+  aw_new late_push
+  aw_poll 1 "$(iso $((T0 - 5000)))" '[]' '[]' '[]' '[]' $((T0 - 300))
+  aw_poll 2 "$(iso $((T0 - 5000)))" "$run_pending" '[]' '[]' '[]' $((T0 - 300))
+  aw_poll 3 "$(iso $((T0 - 5000)))" "$run_done" '[]' '[]' '[]' $((T0 - 300))
+  out="$(aw_run "$1" 42)" || return 1
+  [ "$(aw_polls)" -ge 3 ] && printf '%s' "$out" | jq -e '.ci == "completed" and .waited_seconds == 90
+    and .base_time == "'"$(iso "$T0")"'"' >/dev/null
+}
+if case_late_push "$bindir"; then echo "ok: gh-await-reviews without --since measures the CI and search waits from the call"
+else echo "FAIL: gh-await-reviews late push polls=$(aw_polls) out=$out"; fail=1; fi
+
+# With --since, the call time plays no part: the same fixtures, with --since at
+# the commit time, judge "no CI" on poll 1 as before.
+case_late_push_since() {
+  aw_new late_push_since
+  aw_poll 1 "$(iso $((T0 - 5000)))" '[]' '[]' '[]' '[]' $((T0 - 300))
+  aw_poll 2 "$(iso $((T0 - 5000)))" "$run_pending" '[]' '[]' '[]' $((T0 - 300))
+  out="$(aw_run "$1" 42 --since "$(iso $((T0 - 300)))")" || return 1
+  [ "$(aw_polls)" = 1 ] && printf '%s' "$out" | jq -e '.ci == "none" and .waited_seconds == 0
+    and .base_time == "'"$(iso $((T0 - 300)))"'"' >/dev/null
+}
+if case_late_push_since "$bindir"; then echo "ok: gh-await-reviews with --since does not measure the waits from the call"
+else echo "FAIL: gh-await-reviews late push --since polls=$(aw_polls) out=$out"; fail=1; fi
+
 # await_ignores_review_for_old_head: a review on the previous HEAD, however
 # recent, is not activity on this HEAD.
 case_old_head() {
@@ -1418,6 +1447,10 @@ aw_mutant noheadseen 's|new_seen="$now"; new_floor|:; new_floor|' case_head_move
 aw_mutant actfloor 's/\.t >= \$act_base/.t >= $wait_base/' case_head_moves_activity
 # The HEAD commit's date no longer feeds the base time.
 aw_mutant noheaddate 's/else (\$meta.headDate | ep) end/else null end/' case_head_date
+# The call time no longer bounds the wait base when --since is absent.
+aw_mutant nostarted 's/(if \$since == "" then \$started else null end)/null/' case_late_push
+# The call time bounds the wait base even with --since.
+aw_mutant startedalways 's/(if \$since == "" then \$started else null end)/$started/' case_late_push_since
 # A CI report for another HEAD is accepted.
 aw_mutant nochecksha 's/ = "\$head" \] || {/ = "$head" ] || : || {/' case_checks_mismatch
 # A failed read ends the run instead of retrying.

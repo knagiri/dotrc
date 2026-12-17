@@ -213,6 +213,11 @@ Read）は通る。
   run が 1 件以上現れてから全件の完了を待つ。この repo の PR では、PR の作成から最初の run の登録まで
   2〜8 秒だった（2026-12 時点の 119 件の PR で、`actions/runs?event=pull_request` の最初の run の
   `created_at` と PR の `createdAt` の差）。CI 無しとみなすまでの既定の 90 秒は、これに十分な余裕を持つ
+- `--since`（呼び出し側が記録した push 時刻）が無いとき、activity を数え始める時刻は HEAD の commit 時刻
+  （と PR の作成時刻の遅いほう）にするが、CI 無しの判定と参加者を探す時間は、その時刻と呼び出された時刻の
+  遅いほうから数える。commit 時刻は push 時刻を表さず、commit から 90 秒以上後に push してすぐ呼ぶと、
+  run の登録前の最初の poll で CI 無し・参加者無しと判定されて待たずに返るため。代わりに、CI の無い repo
+  では `--since` の無い呼び出しが最大 90 秒長く待つ
 - commit status の作成者（REST、app には `[bot]` が付く）とコメントの author（GraphQL、付かない）は、
   小文字にして `[bot]` を外してから照合する。同じ app が 2 人の参加者に割れると、status による完了の
   判定が効かなくなる
