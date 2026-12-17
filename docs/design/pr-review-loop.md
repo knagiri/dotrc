@@ -83,3 +83,26 @@ Bug Detection / Code Quality）を `reviewer-prompt.md` の手順 3 に統合し
 - 機械的に縛るなら `PreToolUse` hook（レビュー役からの commit / push / resolve を deny）への昇格になるが、
   両役が同じ `general-purpose` のため hook 側で agent 種別から見分けられない。誤動作が未観測である間は、
   散文の不変条件と役割分離（commit / push / resolve を実行するのは修正役だけ）で運用する。
+
+## 委譲元の確定事項の受け渡しと衝突時の扱い
+
+`<SCOPE>` には担当領域の要約だけでなく、委譲プロンプトの確定事項（確定した仕様・挙動・閾値・合意済み文面・
+編集箇所の限定・合意を要する doc の決定範囲）を原文で含める。不変条件が伏せるのは「なぜそう実装したか」という
+author の実装意図や経緯であり、「何が決まっていて変えないか」という仕様の前提を伏せると、独立したレビュー役が
+合意済みの決定を改善対象と誤認して覆す修正を出すためである。一方、専門レビュー agent（1 巡目）には引き続き
+`<SCOPE>` を渡さず広く指摘を拾わせ、確定事項との仕分けはレビュー役に集約する。
+
+レビュー役の `findings_to_fix` が `<SCOPE>` の確定事項や編集箇所の限定と衝突した場合、orchestrator は修正役へ
+渡さず、また `detail` を即興で書き換えて流すこともしない。衝突した項目を `findings_to_fix` から外し、
+`OPEN_BLOCKERS` に `out_of_scope: true` で登録する。
+
+理由:
+
+- orchestrator（実装者自身）が衝突した指摘を `blocker: false` として握り潰すと、独立レビューを迂回して自動
+  マージする抜け穴が生まれる。
+- 逆に、orchestrator が独断で `detail` を書き換えて修正役へ渡すと、独立したレビュー役の判断を上書きする形になり、
+  書き換えの根拠も残りにくい。
+- `OPEN_BLOCKERS` に `out_of_scope: true` で移せば、他の担当内修正がある巡では次巡の fresh なレビュー役が確定事項と
+  照らして独立に再判定でき、他の担当内修正が無ければ既存の担当外 blocker 打ち切りで委譲元へ返る。
+
+実例: `docs/incidents/review-loop-fixed-decisions-conflict.md`
