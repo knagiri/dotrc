@@ -7,8 +7,8 @@ paths:
 
 ## dotrc の展開経路（`bin/deploy.sh`）と新規エントリの落とし穴
 
-このリポジトリ（dotrc）の `dot/` 配下は、`bin/deploy.sh` が張る symlink 経由でホームから
-参照される。**symlink はエントリ単位で張られるため、新しいトップレベルエントリを足しても
+このリポジトリ（dotrc）の `dot/` 配下は、原則として `bin/deploy.sh` が張る symlink 経由でホームから
+参照される（一部は実ファイル生成やコピー同期で展開される。§2 を参照する）。**symlink はエントリ単位で張られるため、新しいトップレベルエントリを足しても
 `deploy.sh` を再実行するまでホーム側からは不可視のまま**になる。この rule は dotrc の
 `dot/` ツリー、`bin/deploy.sh`、`src/agent-queue` を触る作業でだけロードする（他リポジトリ
 では効かない話なので `paths` でスコープする）。
@@ -19,18 +19,20 @@ paths:
 スクリプト側が変われば古くなる。記憶や本 rule の要約だけを根拠に「ここに symlink が
 張られるはず」と決めない。
 
-### 2. 展開方式は 3 パターンある
+### 2. 展開方式
 
 `deploy.sh` は `dot/` 直下の各エントリ名でループし、次のいずれかで symlink を張る。
 
 | 対象 | 挙動 | 結果 |
 |---|---|---|
-| `MergeLinkMap` に載るもの（現状 `claude` / `gemini-config` / `agy-cli` / `systemd-user`） | ディレクトリ丸ごとではなく、**配下の各エントリを個別に** link。展開先は `:` 区切りで複数持てる | `dot/claude/<entry>` → `~/.claude/<entry>`、`dot/gemini-config/<entry>` → `~/.gemini/config/<entry>`、`dot/agy-cli/<entry>` → `~/.gemini/antigravity-cli/<entry>`、`dot/systemd-user/<entry>` → `~/.config/systemd/user/<entry>` |
+| `MergeLinkMap` に載るもの（現状 `claude` / `gemini-config` / `agy-cli` / `systemd-user`） | ディレクトリ丸ごとではなく、**配下の各エントリを個別に** link（`MergeLinkSkip` に載るファイルは除く）。展開先は `:` 区切りで複数持てる | `dot/claude/<entry>` → `~/.claude/<entry>`、`dot/gemini-config/<entry>` → `~/.gemini/config/<entry>`、`dot/agy-cli/<entry>` → `~/.gemini/antigravity-cli/<entry>`、`dot/systemd-user/<entry>` → `~/.config/systemd/user/<entry>`（`claude/settings.json`・`agy-cli/settings.json` は `MergeLinkSkip` で除外） |
 | `dot/agent` | 共通指示 `AGENTS.md` を両 agent 側へ link（`~/.agent` は作らない） | `dot/agent/AGENTS.md` → `~/.claude/AGENTS.md` および `~/.gemini/config/AGENTS.md` |
 | `CustomLocationMap` に載るもの（現状 `git` / `nvim`） | ディレクトリ丸ごとを指定先へ link | `dot/git` → `~/.config/git` |
 | それ以外 | ディレクトリ／ファイル丸ごとを link | `dot/<name>` → `~/.<name>` |
 
 `claude` と `agy-cli` / `gemini-config` が merge 方式なのは、各ディレクトリにツール自身が作る実体（`projects/`, `sessions/`, `brain/`, `conversations/` 等）が同居しており、丸ごと差し替えられないため。また `dot/claude/rules/` の共通 rule は `bin/lib/agy-rules-sync.sh` で frontmatter を変換して `~/.gemini/config/rules/` へ書き出し、`dot/claude/skills/` の共通 skill は `bin/lib/agy-skills-sync.sh` で `~/.gemini/config/skills/` へ実ファイルのコピーとして同期する（`agy` の `read_file` が `~/.gemini/config/skills/` 配下から外へ解決される symlink を拒否するため）。
+
+`MergeLinkSkip` に載る `dot/claude/settings.json` と `dot/agy-cli/settings.json` は symlink されず、`bin/dotrc-settings-sync` により main checkout の共通設定とマシンローカルの overlay を合成した実ファイルが `~/.claude/settings.json`・`~/.gemini/antigravity-cli/settings.json` へ書き出される。初回移行と手動同期は `bin/deploy.sh`（`migrate`）で、移行済み対象の自動同期は main working tree の既定ブランチの `githooks/post-merge`（`sync --if-migrated all`）で実行される。詳細は `dotrc/docs/design/machine-local-config-overlay.md` と `bin/dotrc-settings-sync` のヘッダを参照する。
 
 実例: dotrc/docs/incidents/agy-skills-symlink-read-denied.md
 
@@ -44,11 +46,17 @@ paths:
 - **コピー同期する `agy` 側の rule / skill は自動反映されない。** `dot/claude/rules/` と `dot/claude/skills/` は
   `~/.gemini/config/{rules,skills}/` へ実ファイルとして書き出すため、新規追加だけでなく既存ファイルの編集・削除を
   `agy` 側へ反映するときも `bin/deploy.sh` の再実行が要る。
+- **実ファイル生成の `settings.json` は編集しただけでは反映されない。** `dot/claude/settings.json` と
+  `dot/agy-cli/settings.json` は symlink ではなく `bin/dotrc-settings-sync` により生成される実ファイルのため、
+  共通設定を編集しても同期されるまで live へ反映されない。移行済み対象は main working tree の
+  既定ブランチでの pull / merge 時に `githooks/post-merge` で自動同期されるが、未移行対象の初回移行や
+  hook が走らない経路（rebase pull・衝突解決後の commit・手編集の反映等）では `bin/deploy.sh` または
+  `bin/dotrc-settings-sync` を実行する。
 - **新しいトップレベルエントリは反映されない。** 例: `dot/claude/agents/` を新設した場合、
   `~/.claude/agents` という symlink 自体が存在しないので、`deploy.sh` を再実行するまで
   ホーム側から一切見えない。`dot/` 直下に新しいディレクトリを足した場合（→ `~/.<name>`）も同じ。
 
-境目は「そのエントリに対応する symlink が既にあるか」と「symlink かコピー同期か」であって、ファイルが repo に
+境目は「そのエントリに対応する symlink が既にあるか」と「symlink か実ファイル生成・コピー同期か」であって、ファイルが repo に
 commit されたかではない。ただし symlink 経路そのものに乗らない成果物もある（§5）。
 
 ### 4. したがって、新規エントリや `agy` 側同期対象を変える変更では展開を明示する
@@ -82,7 +90,9 @@ skip する。その場合 `deploy.sh` は stderr に一言出す（`already in 
 point at another checkout)`）ので、黙って乖離することは無い。`~/.gemini/config/skills/`
 配下の `.dotrc-agy-generated` 付きディレクトリは再実行のたびに丸ごと削除・再生成されるため
 生成コピーへの手編集は失われ、マーカー無しの手置きエントリや外部 symlink は警告を出して
-skip される。Go が入っている環境では agent-queue の `make install` は再実行のたびに走る。
+skip される。また、`bin/dotrc-settings-sync migrate` が `agy`・`claude` に対して実行され、移行済みなら
+同期（`sync`）され、未移行なら初回移行される（未移行の既存ファイルから取り出された overlay は stdout に
+出力される）。Go が入っている環境では agent-queue の `make install` は再実行のたびに走る。
 
 ガードが入る前に再実行した環境には、DOTRC ブロックが重複したまま残っていることがある。
 ガードは既存の重複を掃除しないので（ホームのファイルを書き換える話なのでスクリプトには
