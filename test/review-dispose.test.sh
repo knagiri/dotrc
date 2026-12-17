@@ -1,0 +1,291 @@
+#!/usr/bin/env bash
+# Tests for bin/review-dispose and bin/lib/review-dispose-record.sh. No test
+# framework; run with bash. The sibling wrappers are stubs in REVIEW_WRAPPER_DIR
+# that record what they were asked and never reach GitHub; gh itself is a stub
+# on PATH that answers only `pr view <N> --json body`.
+set -u
+
+here="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=test/lib/sandbox.sh
+. "$here/lib/sandbox.sh"
+sandbox_assert
+# shellcheck source=test/lib/mutate.sh
+. "$here/lib/mutate.sh"
+real_bin="$here/../bin"
+fail=0
+
+tmp="$(mktemp -d)"
+trap 'sandbox_cleanup; rm -rf "$tmp"' EXIT
+
+pass() { echo "ok: $1"; }
+nope() { echo "FAIL: $1"; fail=1; }
+
+repo="$tmp/repo"
+git init -q -b main "$repo"
+git -C "$repo" config user.name test
+git -C "$repo" config user.email test@example.com
+git -C "$repo" commit -q --allow-empty -m init
+git -C "$repo" switch -q -c feature/foo
+
+stub="$tmp/stub"; mkdir -p "$stub/path"
+export STUB="$stub"
+
+cat >"$stub/path/gh" <<'EOF'
+#!/usr/bin/env bash
+if [ "$1 $2 $4" = "pr view --json" ] && [ "$5" = body ]; then
+  echo "gh $*" >>"$STUB/log"
+  jq -n --rawfile b "$STUB/body" '{body: $b}'
+  exit 0
+fi
+echo "unexpected gh $*" >>"$STUB/log"; exit 1
+EOF
+cat >"$stub/path/mise" <<'EOF'
+#!/usr/bin/env bash
+dir=""
+while [ $# -gt 0 ]; do
+  case "$1" in -C) dir="$2"; shift 2 ;; --) shift; break ;; *) shift ;; esac
+done
+cd "${dir:-.}" && exec "$@"
+EOF
+cat >"$stub/gh-list-threads" <<'EOF'
+#!/usr/bin/env bash
+echo "list-threads $1" >>"$STUB/log"
+cat "$STUB/threads.json"
+EOF
+cat >"$stub/gh-reply-thread" <<'EOF'
+#!/usr/bin/env bash
+[ ! -e "$STUB/fail-reply" ] || { echo "reply boom" >&2; exit 1; }
+printf 'reply|%s|%s\n' "$1" "$(cat "$2")" >>"$STUB/log"
+EOF
+cat >"$stub/gh-resolve-thread" <<'EOF'
+#!/usr/bin/env bash
+[ ! -e "$STUB/fail-resolve" ] || { echo "resolve boom" >&2; exit 1; }
+printf 'resolve|%s\n' "$1" >>"$STUB/log"
+EOF
+cat >"$stub/gh-pr-edit-body" <<'EOF'
+#!/usr/bin/env bash
+[ ! -e "$STUB/fail-edit" ] || { echo "edit boom" >&2; exit 1; }
+printf 'edit|%s\n' "$1" >>"$STUB/log"
+cp "$2" "$STUB/body"
+EOF
+cat >"$stub/gh-issue-file" <<'EOF'
+#!/usr/bin/env bash
+printf 'issue|%s\n' "$*" >>"$STUB/log"
+cp "${@: -1}" "$STUB/last-issue-body" 2>/dev/null || true
+n="$(grep -c '^issue|' "$STUB/log")"
+url="https://github.com/example-org/example-issues/issues/9$n"
+if [ -e "$STUB/issue-exit4" ]; then echo "filed $url (follow-up failed)" >&2; exit 4; fi
+echo "$url"
+EOF
+chmod +x "$stub"/gh-* "$stub/path/gh" "$stub/path/mise"
+
+# --- helpers -----------------------------------------------------------------
+bot_thread() { jq -nc --arg id "$1" '{id: $id, isResolved: false, isOutdated: false, comments: {nodes: [{author: {login: "example-bot", __typename: "Bot"}, body: "x"}]}}'; }
+human_thread() { jq -nc --arg id "$1" '{id: $id, isResolved: false, isOutdated: false, comments: {nodes: [{author: {login: "example-person", __typename: "User"}, body: "x"}]}}'; }
+joined_thread() { jq -nc --arg id "$1" '{id: $id, isResolved: false, isOutdated: false, comments: {nodes: [{author: {login: "example-bot", __typename: "Bot"}, body: "x"}, {author: {login: "example-person", __typename: "User"}, body: "y"}]}}'; }
+# it <state> <kind> <pr-node-id> [reason] [issue-json]
+it() {
+  jq -nc --arg st "$1" --arg k "$2" --arg pid "$3" --arg r "${4:-}" --argjson iss "${5:-null}" \
+    '{sources: ["bot:example-bot"], summary: "summary of \($pid)", state: $st, reason: (if $r == "" then null else $r end),
+      issue: $iss, pr: {id: $pid, kind: $k, updatedAt: "2026-01-02T03:04:05Z"}}'
+}
+# reset <body> <threads-json-array> <item>... -- fresh stub state, fresh list
+reset() {
+  local body="$1" threads="$2"; shift 2
+  rm -f "$stub"/log "$stub"/fail-* "$stub"/issue-exit4 "$stub"/last-issue-body
+  : >"$stub/log"
+  printf '%s' "$body" >"$stub/body"
+  printf '%s\n' "$threads" >"$stub/threads.json"
+  (
+    cd "$repo" || exit 1
+    # shellcheck source=bin/lib/review-list.sh
+    . "$real_bin/lib/review-list.sh"
+    rm -f "$(rl_list_path)"
+    rl_add_items "$(printf '%s\n' "$@" | jq -sc .)" >/dev/null
+  )
+}
+run() {  # run -- sets $out, $rc
+  rc=0
+  out="$(cd "$repo" && PATH="$stub/path:$PATH" REVIEW_WRAPPER_DIR="$stub" "$bin/review-dispose" 7 2>"$stub/stderr")" || rc=$?
+}
+count() { grep -c -- "$1" "$stub/log" || true; }
+progress_of() {  # progress_of <id> -> pr.progress JSON
+  (cd "$repo" && . "$real_bin/lib/review-list.sh" && rl_list | jq -c --arg id "$1" '.items[] | select(.id == $id) | .pr.progress')
+}
+issue_json='{"title": "Follow up for the foo parser", "body": "## やること（WHAT）\nfix it\n"}'
+
+suite() {
+  fail=0
+  local body threads
+
+  # --- fixed_resolve_only ---
+  reset "" "[$(bot_thread T1)]" "$(it fixed thread T1 "fixed in abc")"
+  run
+  if [ "$rc" -eq 0 ] && [ "$(count '^resolve|T1$')" -eq 1 ] && [ "$(count '^reply|')" -eq 0 ] \
+    && [ "$(count '^edit|')" -eq 0 ] && [ "$(jq -c '.done' <<<"$out")" = '[{"id":"F1","steps":["resolve"]}]' ]; then
+    pass fixed_resolve_only
+  else nope "fixed_resolve_only: rc=$rc out=$out log=$(cat "$stub/log")"; fi
+
+  # --- stale / rejected reply then resolve; reply text carries label and reason ---
+  reset "" "[$(bot_thread T1),$(bot_thread T2)]" "$(it stale thread T1 "already fixed in abc")" "$(it rejected thread T2 "not needed")"
+  run
+  if [ "$rc" -eq 0 ] && [ "$(count '^reply|T1|解消済み: already fixed in abc$')" -eq 1 ] \
+    && [ "$(count '^reply|T2|却下: not needed$')" -eq 1 ] && [ "$(count '^resolve|')" -eq 2 ]; then
+    pass reply_then_resolve
+  else nope "reply_then_resolve: rc=$rc log=$(cat "$stub/log")"; fi
+
+  # --- human_thread_no_reply: started by a person, joined by a person, even fixed ---
+  reset "" "[$(human_thread T1),$(joined_thread T2),$(bot_thread T3)]" \
+    "$(it rejected thread T1 "no")" "$(it fixed thread T2)" "$(it rejected thread T3 "no")"
+  run
+  if [ "$rc" -eq 0 ] && [ "$(count '|T1')" -eq 0 ] && [ "$(count '|T2')" -eq 0 ] && [ "$(count '^reply|T3|')" -eq 1 ] \
+    && [ "$(jq -c '[.human_left[].thread] | sort' <<<"$out")" = '["T1","T2"]' ]; then
+    pass human_thread_no_reply
+  else nope "human_thread_no_reply: rc=$rc out=$out log=$(cat "$stub/log")"; fi
+
+  # --- a thread missing from the thread list is a failure and nothing is sent ---
+  reset "" "[]" "$(it rejected thread T1 "no")"
+  run
+  if [ "$rc" -eq 2 ] && [ "$(count '^reply|')" -eq 0 ] && [ "$(jq -r '.failed[0].step' <<<"$out")" = verify ]; then
+    pass unknown_thread_not_touched
+  else nope "unknown_thread_not_touched: rc=$rc out=$out"; fi
+
+  # --- unsorted / to_fix / human / not_finding / ci are left alone ---
+  reset "" "[$(bot_thread T1),$(bot_thread T2),$(bot_thread T3)]" \
+    "$(it unsorted thread T1)" "$(it to_fix thread T2)" "$(it human thread T3 "x")" \
+    "$(it not_finding comment C1 "n/a" | jq -c '.summary = "WALKTHROUGHMARK"')" "$(it fixed ci 12345)"
+  run
+  if [ "$rc" -eq 0 ] && [ "$(wc -l <"$stub/log")" -eq 0 ] && [ "$(jq -c '.done' <<<"$out")" = '[]' ]; then
+    pass other_states_untouched
+  else nope "other_states_untouched: rc=$rc log=$(cat "$stub/log")"; fi
+
+  # --- retry_does_not_double_file_issue: reply fails after the issue was filed ---
+  reset "" "[$(bot_thread T1)]" "$(it deferred thread T1 "later" "$issue_json")"
+  touch "$stub/fail-reply"
+  run
+  rc1=$rc; p1="$(progress_of F1)"
+  rm -f "$stub/fail-reply"
+  run
+  if [ "$rc1" -eq 2 ] && [ "$rc" -eq 0 ] && [ "$(count '^issue|')" -eq 1 ] && [ "$(count '^reply|')" -eq 1 ] \
+    && [ "$(count '^resolve|')" -eq 1 ] && [ "$(jq -r '.issue' <<<"$p1")" = "https://github.com/example-org/example-issues/issues/91" ] \
+    && [ "$(jq -c '.done' <<<"$out")" = '[{"id":"F1","steps":["reply","resolve"]}]' ]; then
+    pass retry_does_not_double_file_issue
+  else nope "retry_does_not_double_file_issue: rc1=$rc1 rc=$rc p1=$p1 log=$(cat "$stub/log")"; fi
+
+  # --- an exit 4 from gh-issue-file means filed: the URL is kept, no re-file ---
+  reset "" "[$(bot_thread T1)]" "$(it deferred thread T1 "later" "$issue_json")"
+  touch "$stub/issue-exit4" "$stub/fail-reply"
+  run
+  rm -f "$stub/fail-reply"
+  run
+  if [ "$(count '^issue|')" -eq 1 ] && [ "$(progress_of F1 | jq -r .issue)" = "https://github.com/example-org/example-issues/issues/91" ]; then
+    pass issue_exit4_not_refiled
+  else nope "issue_exit4_not_refiled: log=$(cat "$stub/log")"; fi
+
+  # --- retry_does_not_double_reply: resolve fails after the reply ---
+  reset "" "[$(bot_thread T1)]" "$(it rejected thread T1 "no")"
+  touch "$stub/fail-resolve"
+  run
+  rc1=$rc
+  rm -f "$stub/fail-resolve"
+  run
+  if [ "$rc1" -eq 2 ] && [ "$rc" -eq 0 ] && [ "$(count '^reply|')" -eq 1 ] && [ "$(count '^resolve|')" -eq 1 ]; then
+    pass retry_does_not_double_reply
+  else nope "retry_does_not_double_reply: rc1=$rc1 rc=$rc log=$(cat "$stub/log")"; fi
+
+  # --- mentions_neutralized: reply, body line and issue ---
+  reset "" "[$(bot_thread T1)]" "$(it rejected thread T1 "ask @example-user and @example-org/team, mail a@example.com")" \
+    "$(it deferred review R1 "see @example-user" '{"title": "t @example-user", "body": "body @example-user"}')"
+  run
+  mention_bad="$(grep -P '(?<![`A-Za-z0-9_-])@example-(user|org)' "$stub/log" "$stub/body" "$stub/last-issue-body" || true)"
+  if [ "$rc" -eq 0 ] && [ -z "$mention_bad" ] \
+    && [ "$(count '^reply|T1|却下: ask `@example-user` and `@example-org/team`, mail a@example.com$')" -eq 1 ] \
+    && grep -qF '`@example-user`' "$stub/body" && grep -qF '`@example-user`' "$stub/last-issue-body"; then
+    pass mentions_neutralized
+  else nope "mentions_neutralized: rc=$rc bad=$mention_bad log=$(cat "$stub/log")"; fi
+
+  # --- issue_url_not_in_pr_body ---
+  reset "" "[$(bot_thread T1)]" "$(it deferred thread T1 "later" "$issue_json")" "$(it deferred review R1 "later too" "$issue_json")"
+  run
+  url1="$(jq -r '.issues[0].url' <<<"$out")"
+  if [ "$rc" -eq 0 ] && [[ "$url1" == https://github.com/example-org/example-issues/issues/* ]] \
+    && [ "$(jq '.issues | length' <<<"$out")" -eq 2 ] \
+    && ! grep -qE 'example-issues|issues/9|https?://' "$stub/body" \
+    && ! grep -E '^reply\|' "$stub/log" | grep -qE 'issues/|https?://' \
+    && grep -qF 'issue 起票済み' "$stub/body" && [ "$(count '^reply|T1|後回し: later / issue 起票済み$')" -eq 1 ]; then
+    pass issue_url_not_in_pr_body
+  else nope "issue_url_not_in_pr_body: rc=$rc out=$out body=$(cat "$stub/body")"; fi
+
+  # --- body: outside the section unchanged; not_finding absent; second run idempotent ---
+  body=$'Intro text\n\n## Summary\n- a thing @someone wrote\n\ntail\n'
+  reset "$body" "[]" "$(it rejected review R1 "not needed")" \
+    "$(it not_finding comment C1 | jq -c '.summary = "WALKTHROUGHMARK"')" "$(it stale comment C2 "done")"
+  run
+  new1="$(cat "$stub/body")"
+  if [ "$rc" -eq 0 ] && [ "${new1:0:${#body}}" = "$body" ] && ! grep -q WALKTHROUGHMARK "$stub/body" \
+    && [ "$(grep -c '^- <!-- rd:' "$stub/body")" -eq 2 ]; then
+    pass body_outside_unchanged_and_not_finding_absent
+  else nope "body_outside_unchanged_and_not_finding_absent: rc=$rc body=$new1"; fi
+  run
+  if [ "$rc" -eq 0 ] && [ "$(cat "$stub/body")" = "$new1" ] && [ "$(count '^edit|')" -eq 1 ]; then
+    pass second_run_no_double
+  else nope "second_run_no_double: rc=$rc"; fi
+
+  # --- body with markers in the middle: only between them is rewritten ---
+  body=$'before\n\n<!-- review-dispose:begin -->\n## レビュー指摘への対応\n\n- <!-- rd:{"id":"F9","pr":"OLD","updatedAt":"x","state":"fixed"} --> old line\n<!-- review-dispose:end -->\n\nafter\n'
+  reset "$body" "[]" "$(it rejected review R1 "no")"
+  run
+  new2="$(cat "$stub/body")"
+  if [ "$rc" -eq 0 ] && [ "${new2:0:8}" = $'before\n\n' ] && [ "${new2: -6}" = $'\nafter' ] \
+    && grep -qF 'old line' "$stub/body" && [ "$(grep -c '^- <!-- rd:' "$stub/body")" -eq 2 ]; then
+    pass body_markers_in_middle
+  else nope "body_markers_in_middle: rc=$rc body=$new2"; fi
+
+  # --- body edit failure: nothing recorded as done, a re-run writes it ---
+  reset "" "[]" "$(it fixed review R1 "ok")"
+  touch "$stub/fail-edit"
+  run; rc1=$rc; p1="$(progress_of F1)"
+  rm -f "$stub/fail-edit"
+  run
+  if [ "$rc1" -eq 2 ] && [ "$(jq -r .body <<<"$p1")" = false ] && [ "$rc" -eq 0 ] && [ "$(grep -c '^- <!-- rd:' "$stub/body")" -eq 1 ]; then
+    pass body_failure_retried
+  else nope "body_failure_retried: rc1=$rc1 p1=$p1 rc=$rc"; fi
+
+  # --- record lines: the reader returns what was written; text outside the section is ignored ---
+  (
+    . "$real_bin/lib/review-dispose-record.sh"
+    reset "Third party: <!-- review-dispose:begin -->" "[]" "$(it rejected review R1 "no")" >/dev/null
+    : >"$tmp/l"; rdr_line F2 NODE2 2026-01-02T03:04:05Z rejected "t" >>"$tmp/l"
+    printf -- '- <!-- rd:{"id":"F8","pr":"FAKE","updatedAt":"x","state":"fixed"} --> fake\n' >"$tmp/b"
+    rdr_upsert "$tmp/b" "$tmp/l" >"$tmp/b2"
+    rdr_upsert "$tmp/b2" "$tmp/l" >"$tmp/b3"
+    [ "$(cat "$tmp/b2")" = "$(cat "$tmp/b3")" ] || exit 1
+    [ "$(rdr_read "$tmp/b3" | jq -c '[.[] | .id]')" = '["F2"]' ] || exit 2
+    [ "$(rdr_read "$tmp/b3" | jq -r '.[0].pr')" = NODE2 ] || exit 3
+    [ "$(printf 'a <b> & @user\nsecond' | rdr_text)" = 'a &lt;b&gt; &amp; `@user` second' ] || exit 4
+  ) ; rrc=$?
+  if [ "$rrc" -eq 0 ]; then pass record_roundtrip; else nope "record_roundtrip: step $rrc"; fi
+
+  return "$fail"
+}
+
+# --- real script ---------------------------------------------------------------
+bin="$real_bin"
+suite || fail=1
+
+# --- mutants: each defeat of a guard must make the suite fail --------------------
+mutants_dir="$tmp/mut"
+try_mutant() {  # try_mutant <name> <file under bin> <sed args...>
+  local name="$1" file="$2"; shift 2
+  rm -rf "$mutants_dir"; mkdir -p "$mutants_dir"; cp -R "$real_bin/lib" "$mutants_dir/lib"
+  cp "$real_bin/review-dispose" "$mutants_dir/review-dispose"
+  # shellcheck disable=SC2154  # mutate_err is set by mutate_file
+  if ! mutate_file "$real_bin/$file" "$mutants_dir/$file" "$@"; then nope "mutant $name: $mutate_err"; return; fi
+  chmod +x "$mutants_dir/review-dispose"
+  if (bin="$mutants_dir"; suite >/dev/null 2>&1); then nope "mutant $name survived"; else pass "mutant $name caught"; fi
+}
+try_mutant progress_not_recorded review-dispose 's|rl_set_progress "\$1" "\$2" \|\||true \|\||'
+try_mutant human_not_detected review-dispose 's|any(\$t.comments.nodes\[\]; (.author.__typename // "") != "Bot")|false|'
+try_mutant mentions_not_neutralized lib/review-dispose-record.sh 's|"`@\\(.n)`"|"@\\(.n)"|'
+
+exit "$fail"
