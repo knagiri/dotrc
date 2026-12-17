@@ -43,7 +43,7 @@ deploy 側合成の各対象（共通・overlay・live・状態）の配置は�
 
 git では `$XDG_CONFIG_HOME/git/config` に続けて `~/.gitconfig` が読まれ、単一値の設定では後に読まれた `~/.gitconfig` の値が使われる。さらに `~/.gitconfig` が実在すると、`git config --global` の書き込み先も `~/.gitconfig` になる。ツールの書き込みが tracked の `dot/git/config` に入らなくなるので、この二層の読み込みを採る。`[include]` でローカルファイルを読ませる案は、読み込みは分けられても `git config --global` の書き込み先が tracked 側に残るため採らない。
 
-署名鍵（`user.signingkey`）などホストごとに違う値は `~/.gitconfig` に置く。`~/.gitconfig` は後に読まれるので、そこに置いた値で共通の値が上書きされる。
+署名鍵（`user.signingkey`）などホストごとに違う値は `~/.gitconfig` に置く。`~/.gitconfig` は後に読まれるので、そこに置いた値で共通の値が上書きされる。`~/.gitconfig` が存在しないときは、`deploy.sh` により用途をコメントで書いた初期ファイルが作成される。既存のファイルや symlink があるときは変更されない。
 
 ### Claude Code と agy: 生成した実ファイルを live にする
 
