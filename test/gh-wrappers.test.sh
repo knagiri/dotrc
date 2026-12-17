@@ -1270,9 +1270,9 @@ case_base_time() {
 if case_base_time "$bindir"; then echo "ok: gh-await-reviews ignores activity before the base time (edits after it count)"
 else echo "FAIL: gh-await-reviews base time out=$out"; fail=1; fi
 
-# Without --since the base time is the HEAD commit's committedDate: the PR was
-# created long before (T0 - 5000), the commit is made at T0, so the wait is
-# measured from T0 (no run -> none at +90s) and a comment before T0 is ignored.
+# Without --since the activity floor is the HEAD commit's committedDate: the PR
+# was created at T0 - 5000, the commit is made at T0, so a comment before T0 is
+# not counted (the wait base is the call time T0).
 case_head_date() {
   aw_new head_date
   aw_poll 1 "$(iso $((T0 - 5000)))" '[]' '[]' '[]' "[$(comment example-old Bot $((T0 - 100)))]" "$T0"
@@ -1280,7 +1280,7 @@ case_head_date() {
   printf '%s' "$out" | jq -e '.base_time == "'"$(iso "$T0")"'" and .ci == "none" and .waited_seconds == 90
     and .participants == []' >/dev/null
 }
-if case_head_date "$bindir"; then echo "ok: gh-await-reviews takes the base time from the HEAD commit when --since is absent"
+if case_head_date "$bindir"; then echo "ok: gh-await-reviews takes the activity floor from the HEAD commit when --since is absent"
 else echo "FAIL: gh-await-reviews head date out=$out"; fail=1; fi
 
 # Without --since, a commit made 300s before the call and pushed just before it:
@@ -1289,11 +1289,15 @@ else echo "FAIL: gh-await-reviews head date out=$out"; fail=1; fi
 # the wait does not return on poll 1 as "no CI, nobody".
 case_late_push() {
   aw_new late_push
-  aw_poll 1 "$(iso $((T0 - 5000)))" '[]' '[]' '[]' '[]' $((T0 - 300))
-  aw_poll 2 "$(iso $((T0 - 5000)))" "$run_pending" '[]' '[]' '[]' $((T0 - 300))
-  aw_poll 3 "$(iso $((T0 - 5000)))" "$run_done" '[]' '[]' '[]' $((T0 - 300))
+  # A comment between the commit and the call still counts: the call time does
+  # not raise the activity floor.
+  c50="[$(comment example-person User $((T0 - 50)))]"
+  aw_poll 1 "$(iso $((T0 - 5000)))" '[]' '[]' '[]' "$c50" $((T0 - 300))
+  aw_poll 2 "$(iso $((T0 - 5000)))" "$run_pending" '[]' '[]' "$c50" $((T0 - 300))
+  aw_poll 3 "$(iso $((T0 - 5000)))" "$run_done" '[]' '[]' "$c50" $((T0 - 300))
   out="$(aw_run "$1" 42)" || return 1
   [ "$(aw_polls)" -ge 3 ] && printf '%s' "$out" | jq -e '.ci == "completed" and .waited_seconds == 90
+    and ([.participants[].login] == ["example-person"])
     and .base_time == "'"$(iso "$T0")"'"' >/dev/null
 }
 if case_late_push "$bindir"; then echo "ok: gh-await-reviews without --since measures the CI and search waits from the call"
@@ -1445,12 +1449,14 @@ aw_mutant noheadseen 's|new_seen="$now"; new_floor|:; new_floor|' case_head_move
 
 # Activity floor and wait base are separate: the wait base must not cut activity off.
 aw_mutant actfloor 's/\.t >= \$act_base/.t >= $wait_base/' case_head_moves_activity
-# The HEAD commit's date no longer feeds the base time.
+# The HEAD commit's date no longer feeds the activity floor.
 aw_mutant noheaddate 's/else (\$meta.headDate | ep) end/else null end/' case_head_date
 # The call time no longer bounds the wait base when --since is absent.
 aw_mutant nostarted 's/(if \$since == "" then \$started else null end)/null/' case_late_push
 # The call time bounds the wait base even with --since.
 aw_mutant startedalways 's/(if \$since == "" then \$started else null end)/$started/' case_late_push_since
+# The call time raises the activity floor too.
+aw_mutant actstarted 's/(if \$act_floor != "" then (\$act_floor | tonumber) else null end) \]/(if $act_floor != "" then ($act_floor | tonumber) else null end), $started ]/' case_late_push
 # A CI report for another HEAD is accepted.
 aw_mutant nochecksha 's/ = "\$head" \] || {/ = "$head" ] || : || {/' case_checks_mismatch
 # A failed read ends the run instead of retrying.

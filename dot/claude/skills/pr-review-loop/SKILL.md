@@ -108,9 +108,9 @@ thread の resolve は reply コメントの投稿とは別物で、`gh-commands
       逆に手順 0 でしか打たないと、修正役の push が呼んだ bot の再レビューは必ず `LAST_SEEN` より
       新しくなるので、レビュー役が既に読み終えたレビューに対して手順 3.a が毎回「遅着」と判定し、
       5 回の上限を余計に 1 回消費する。
-      コストは CI と参加者の状態で決まる: CI が完了していて、push の時刻の目安から 90 秒が過ぎ、参加者が
-      全員静かになっていればほぼ即 return する。修正役の push 直後は CI の完了（run が無い repo では 90 秒）
-      と参加者の完了まで待ち、上限は 600 秒（`timed_out: true` は収束をブロックしない。`bin/gh-await-reviews` 参照）。
+      コストは `--since` の有無と CI・参加者の状態で決まる: ここでは `--since` を渡さないので、CI や
+      参加者の状態に関係なく、毎回呼び出しから少なくとも 90 秒（`GH_AWAIT_REVIEWS_SEARCH`）かかる。
+      修正役の push 直後は、これに加えて CI の完了と参加者の完了まで待ち、上限は 600 秒（`timed_out: true` は収束をブロックしない。`bin/gh-await-reviews` 参照）。
 
    a-0.5. **専門レビュー（イテレーション 1 のみ・クロスレビュー優先）**: レビュー役を dispatch する直前に、
       該当する特化専門レビュー 4 観点を **`agent-review-once review` でクロスレビュー実行**する（`AGENT_ROLE_REVIEW`
