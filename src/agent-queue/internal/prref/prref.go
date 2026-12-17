@@ -1,4 +1,4 @@
-// Package prref is the part of `claude-queue watch` that finds the PR of each
+// Package prref is the part of `agent-queue watch` that finds the PR of each
 // delegation: session_links records the repo and branch a delegate was
 // started on, and this pass asks gh for that branch's PR and writes its number
 // next to them.

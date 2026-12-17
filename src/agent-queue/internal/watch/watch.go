@@ -1,4 +1,4 @@
-// Package watch is `claude-queue watch`: one pass of the unattended upkeep a
+// Package watch is `agent-queue watch`: one pass of the unattended upkeep a
 // systemd-user timer runs every few minutes. It is not a daemon -- each run
 // does its pass and exits.
 //
@@ -214,7 +214,7 @@ func short(id string) string {
 	return id
 }
 
-// Run is the CLI entrypoint for `claude-queue watch`. It exits 0 even when
+// Run is the CLI entrypoint for `agent-queue watch`. It exits 0 even when
 // parts of the pass failed, so the unit's failed state is not flooded with
 // what the next pass will retry; only a ledger that cannot be opened -- a pass
 // that could do nothing at all -- exits 1.
