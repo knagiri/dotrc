@@ -56,7 +56,7 @@ $ git show c34d429:dot/claude/skills/pr-review-loop/reviewer-prompt.md | rg -n '
 - **レビュー役の優先順位を定める**: `reviewer-prompt.md` で、編集箇所の限定を doc PR 規定や差分外の一意な
   事実誤り規定より優先させ、確定事項を変える修正や合意に無い決定の追加は一意に導けるように見えても
   `findings_to_fix` に入れない（事実誤り・矛盾・合意変更なら根拠付きで `blocker: true, out_of_scope: true` /
-  `human`、事実誤り・矛盾の無い言い換え・別案なら `blocker: false, out_of_scope: true` / `decline`）
+  `human`、事実誤り・矛盾を伴わない言い換え・別案・前提強化の提案なら `blocker: false, out_of_scope: true` / `decline`）
 - **orchestrator に衝突時の正規手順を置く**: `pr-review-loop/SKILL.md` 手順 2.a-1.5 で、修正役 dispatch 前に
   `findings_to_fix` と `<SCOPE>` の確定事項・編集箇所の限定を照合し、衝突する項目は修正役へ渡さず（`detail` の
   即興書き換えもしない）、`OPEN_BLOCKERS` に `out_of_scope: true` で登録する
@@ -68,7 +68,7 @@ $ git show c34d429:dot/claude/skills/pr-review-loop/reviewer-prompt.md | rg -n '
 
 - `dot/claude/skills/delegate-to-worktree/SKILL.md`（不変条件、手順 2 の雛形）
 - `dot/claude/skills/implement-and-review/SKILL.md`（手順 4「レビュー→マージ」）
-- `dot/claude/skills/pr-review-loop/SKILL.md`（手順 2.a-1 `<SCOPE>` の埋め方、手順 2.a-1.5 照合 5、手順 2.a-2、手順 2.b）
+- `dot/claude/skills/pr-review-loop/SKILL.md`（手順 2.a-1 `<SCOPE>` の埋め方、手順 2.a-1.5 照合 5、手順 2.a-2、手順 2.b、手順 2.c（継続判定）、verdict スキーマ（orchestrator 側の判定基準）、subagent への受け渡し形（プロンプト外出し）への参照統合）
 - `dot/claude/skills/pr-review-loop/reviewer-prompt.md`（担当領域（`<SCOPE>`）の線引き、手順 5、手順 5.5、verdict スキーマ）
 - `dot/claude/skills/pr-review-loop/fixer-prompt.md`（手順 5 の `defer` 記録先）
 - `docs/design/pr-review-loop.md`（委譲元の確定事項の受け渡しと衝突時の扱い）
