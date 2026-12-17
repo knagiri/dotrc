@@ -214,7 +214,7 @@ prompt` とは別状態）で次の入力を待ち続ける。放置すると完
 
 委譲元が閉じ損なう経路は残る。報告が届かない、委譲元の session が先に消える、人間が素の shell から
 `claude-worktree` を叩いて閉じ手が誰もいない — いずれでも `idle` の委譲先が居座る。休眠
-（`claude-queue watch`、`claude-queue-session-tree.md`「休眠の運用」）は `idle_done` から閾値以上経った session のプロセスを
+（`agent-queue watch`、`claude-queue-session-tree.md`「休眠の運用」）は `idle_done` から閾値以上経った session のプロセスを
 止めて gone にするが、返信待ちの session（最後のターンに `SendMessage` がある、承認待ち）は止めない。
 止めると返信や承認の受け手が居なくなる。完了報告も `SendMessage` なので、閉じ忘れた委譲先は委譲元が
 done になるまで休眠しない。閉じるのは委譲元の `claude-stop-bg` か、委譲元の done による cascade である。逆向きに、running かつ open な委譲先を持つ委譲元も報告の受け手なので

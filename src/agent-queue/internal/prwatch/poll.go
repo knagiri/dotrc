@@ -1,4 +1,4 @@
-// Package prwatch is the PR half of `claude-queue watch`: for every open
+// Package prwatch is the PR half of `agent-queue watch`: for every open
 // session that watches a PR, it reads the PR's reviews, comments and
 // state with gh, and wakes the session with a message when there is something
 // new -- a review or a comment, or the PR being merged or closed.

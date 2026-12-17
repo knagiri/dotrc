@@ -748,7 +748,7 @@ if [ "$target_agent" = claude ] && [ "$use_tmux" = 0 ]; then
   # missing or failing claude-queue costs the link, never the launch.
   #
   # The link also carries the branch and, when origin is on GitHub, its
-  # owner/repo: claude-queue watch looks the branch's PR up from them, so a PR
+  # owner/repo: agent-queue watch looks the branch's PR up from them, so a PR
   # number typed into the picker finds the delegation. No gh call here -- the
   # lookup needs a token this launch may not have, and watch retries it.
   if [ -n "$short" ] && [ -n "$delegator_sid" ]; then

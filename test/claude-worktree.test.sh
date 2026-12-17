@@ -1176,7 +1176,7 @@ if [ "$rc" -eq 0 ] \
 else echo "FAIL: link call rc=$rc calls=$(cat "$cqlog") out=$out"; fail=1; fi
 
 # The link also carries the repo, as owner/repo off the worktree's origin, so
-# claude-queue watch can look the branch's PR up. Every spelling GitHub hands
+# agent-queue watch can look the branch's PR up. Every spelling GitHub hands
 # out for the same repo must come out the same; a non-GitHub origin gets no
 # --repo at all (gh could not look it up) but keeps --branch. Its own repo, so
 # cwdrepo's origin stays unset for the cases above and below.
