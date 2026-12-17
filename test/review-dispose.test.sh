@@ -143,6 +143,14 @@ suite() {
     pass human_thread_no_reply
   else nope "human_thread_no_reply: rc=$rc out=$out log=$(cat "$stub/log")"; fi
 
+  # --- a thread with 30 comments may hide a person past them: left alone ---
+  long="$(jq -nc '{id: "T1", isResolved: false, isOutdated: false, comments: {nodes: [range(30) | {author: {login: "example-bot", __typename: "Bot"}, body: "x"}]}}')"
+  reset "" "[$long]" "$(it rejected thread T1 "no")"
+  run
+  if [ "$rc" -eq 0 ] && [ "$(count '|T1')" -eq 0 ] && [ "$(jq -c '[.human_left[].thread]' <<<"$out")" = '["T1"]' ]; then
+    pass truncated_thread_left_alone
+  else nope "truncated_thread_left_alone: rc=$rc out=$out log=$(cat "$stub/log")"; fi
+
   # --- a thread missing from the thread list is a failure and nothing is sent ---
   reset "" "[]" "$(it rejected thread T1 "no")"
   run
@@ -203,6 +211,14 @@ suite() {
     && grep -qF '`@example-user`' "$stub/body" && grep -qF '`@example-user`' "$stub/last-issue-body"; then
     pass mentions_neutralized
   else nope "mentions_neutralized: rc=$rc bad=$mention_bad log=$(cat "$stub/log")"; fi
+
+  # --- a backtick next to a mention cannot reopen the mention ---
+  reset "" "[$(bot_thread T1)]" "$(it rejected thread T1 'see `@example-user` and x` @example-user `y')"
+  run
+  if [ "$rc" -eq 0 ] && [ "$(grep -c '`' "$stub/log")" -eq 1 ] \
+    && [ "$(count "^reply|T1|却下: see '\`@example-user\`' and x' \`@example-user\` 'y$")" -eq 1 ]; then
+    pass backtick_cannot_reopen_mention
+  else nope "backtick_cannot_reopen_mention: rc=$rc log=$(cat "$stub/log")"; fi
 
   # --- issue_url_not_in_pr_body ---
   reset "" "[$(bot_thread T1)]" "$(it deferred thread T1 "later" "$issue_json")" "$(it deferred review R1 "later too" "$issue_json")"
@@ -286,6 +302,8 @@ try_mutant() {  # try_mutant <name> <file under bin> <sed args...>
 }
 try_mutant progress_not_recorded review-dispose 's|rl_set_progress "\$1" "\$2" \|\||true \|\||'
 try_mutant human_not_detected review-dispose 's|any(\$t.comments.nodes\[\]; (.author.__typename // "") != "Bot")|false|'
+try_mutant truncated_thread_trusted review-dispose 's|(\$t.comments.nodes \| length) >= 30|false|'
+try_mutant backticks_kept lib/review-dispose-record.sh 's|gsub("`"; "\\u0027") \| ||'
 try_mutant mentions_not_neutralized lib/review-dispose-record.sh 's|"`@\\(.n)`"|"@\\(.n)"|'
 
 exit "$fail"

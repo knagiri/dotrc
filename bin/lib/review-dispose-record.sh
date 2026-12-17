@@ -41,7 +41,9 @@
 # A `@` that follows a letter, digit, `_` or `-` (an email address) is left
 # alone because GitHub does not read it as a mention either. Everything the
 # review script writes to the PR (replies and the body) that came from a
-# reviewer or a bot goes through it.
+# reviewer or a bot goes through it. Backticks in the text are turned into `'`
+# first: a backtick next to a mention would otherwise close or open a code span
+# around it and leave the mention live.
 
 RDR_BEGIN='<!-- review-dispose:begin -->'
 RDR_END='<!-- review-dispose:end -->'
@@ -49,7 +51,7 @@ RDR_HEADING='## レビュー指摘への対応'
 
 # rdr_neutralize_mentions -- stdin to stdout, every @mention in a code span.
 rdr_neutralize_mentions() {
-  jq -Rsj 'gsub("(?<![A-Za-z0-9_-])@(?<n>[A-Za-z0-9][A-Za-z0-9_-]*(/[A-Za-z0-9_-]+)?)"; "`@\(.n)`")'
+  jq -Rsj 'gsub("`"; "\u0027") | gsub("(?<![A-Za-z0-9_-])@(?<n>[A-Za-z0-9][A-Za-z0-9_-]*(/[A-Za-z0-9_-]+)?)"; "`@\(.n)`")'
 }
 
 # rdr_text -- stdin to stdout: one line, html-escaped, mentions neutralised.
