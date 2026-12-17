@@ -235,8 +235,8 @@ thread の resolve は reply コメントの投稿とは別物で、`gh-commands
          限定と衝突する項目があれば、修正役へ渡さず（`detail` の即興書き換えもしない）、`findings_to_fix` から
          外して `OPEN_BLOCKERS` に `out_of_scope: true` で登録する（既存 `blocker_id` があればその ID を維持し
          `out_of_scope: true` に更新、無ければ新規採番。`thread_id`・`specialist_severity` があれば写し、理由に
-         衝突した確定事項と指摘要旨を書く）。他の担当内修正があれば次巡のレビュー役が `<OPEN_BLOCKERS>` で
-         独立に再判定し、無ければ手順 2.c で停止して委譲元へ返す。
+         衝突した確定事項と指摘要旨を書く）。他の担当内修正・実行する処置・担当内 blocker・CI fail があれば
+         次巡のレビュー役が `<OPEN_BLOCKERS>` で独立に再判定し、いずれも無ければ手順 2.c で停止して委譲元へ返す。
 
       実例: dotrc/docs/incidents/review-loop-blocker-dropped-between-rounds.md
       実例: dotrc/docs/incidents/review-loop-fixed-decisions-conflict.md
@@ -275,19 +275,19 @@ thread の resolve は reply コメントの投稿とは別物で、`gh-commands
       当イテレーションを失敗扱いとし、次イテレーションへ進む（5 回上限を 1 消費する）。verdict の体を成していない
       エラー通知は parse 失敗ではなく、レビュー役なら a-1、修正役なら a-2 の「API / tool 由来の失敗」の対象。
 
-   c. **継続判定**: 以下の「`blocker: true` の項目」は、照合後の `OPEN_BLOCKERS`（a-1.5。verdict の
-      `blocker: true` と、照合 3 で残した項目を合わせたもの）を指す。非空なら収束しない。
+   c. **継続判定**: 以下「`blocker: true` の項目」は照合 3・5 を含む照合後の `OPEN_BLOCKERS`（a-1.5）、
+      「`findings_to_fix`」は照合 5 で外した項目を除いたもの。`OPEN_BLOCKERS` が非空なら収束しない。
       - **修正役が API / tool 由来で失敗した回は、以下のどの条件よりも先に評価する**（手順 2.a-2）:
         それが 2 イテレーション連続なら手順 4（停止・報告）へ抜ける。そうでなければ次のイテレーションへ進み、
         以下の条件は評価しない（`made_changes` 不明のためデッドロック・担当外打ち切りの根拠にしない）。
       - **担当外の blocker だけが残ったら打ち切る**（次の「次のイテレーションへ」より**先に**評価する）:
-        `findings_to_fix` と実行する処置がともに空 **かつ** `ci_status` が `fail` でない **かつ**
-        `blocker: true` の項目（照合後の `OPEN_BLOCKERS`）が 1 件以上あり、**そのすべてが `out_of_scope: true`**
+        `findings_to_fix`（照合 5 除外後）と実行する処置がともに空（＝修正役を走らせていない） **かつ** `ci_status` が `fail` でない **かつ**
+        `blocker: true` の項目（同 `OPEN_BLOCKERS`）が 1 件以上あり、**そのすべてが `out_of_scope: true`**
         → 残りイテレーションを回さず手順 4（停止・報告）へ抜ける（収束としない）。`mergeable` はこの条件に
         使わない（担当外の blocker があれば `mergeable: false` になりうるため）。担当**内**の `blocker: true` が
         1 件でも残るなら当たらない。
-      - `findings_to_fix` か実行する処置が非空だった（＝修正役を走らせた）または `made_changes == true`
-        または `blocker: true` の項目（照合後の `OPEN_BLOCKERS`）がある
+      - `findings_to_fix`（照合 5 除外後）か実行する処置が非空だった（＝修正役を走らせた）または `made_changes == true`
+        または `blocker: true` の項目（同 `OPEN_BLOCKERS`）がある
         または `mergeable == false` → 次のイテレーションへ（fresh なレビュー役が修正結果と `<PRIOR_FIXES>` を再検証する）。
         処置を実行しただけでコードを変えなかった回も前進として扱い、次巡のレビュー役に記録の残存を確かめさせる。
       - 上記いずれにも該当しない（＝直すもの無し・実行する処置無し・blocker 無し・mergeable）→ ループを
@@ -385,12 +385,12 @@ PR #<PR> の修正と処置を実行し、最後に修正 verdict JSON だけを
 ## verdict スキーマ（orchestrator 側の判定基準）
 
 詳細なフィールド定義は `reviewer-prompt.md` / `fixer-prompt.md` にある。orchestrator は 1 イテレーションを
-レビュー verdict と修正 verdict の組で評価し、**`findings_to_fix` と実行する処置がともに空（＝修正役を
-走らせていない） && `made_changes==false` && `blocker: true` の項目（照合後の `OPEN_BLOCKERS`）が無い &&
+レビュー・修正両 verdict で評価し、**`findings_to_fix`（照合 5 で外した項目を除く）と実行する処置がともに空（＝修正役を
+走らせていない） && `made_changes==false` && `blocker: true` の項目（照合 3・5 を含む照合後の `OPEN_BLOCKERS`）が無い &&
 `mergeable==true`** を満たしたときのみループを抜けて手順 3 に進む。gate の**非空**そのものは終端条件に
 しない（手順 2.c）。`not_a_finding` だけの `pr_dispositions` も終端を妨げない。
 
-一方、**`findings_to_fix` と実行する処置がともに空 && `ci_status != fail` && `blocker: true` の項目が
+一方、**`findings_to_fix`（照合 5 除外後）と実行する処置がともに空（＝修正役を走らせていない） && `ci_status != fail` && `blocker: true` の項目（同 `OPEN_BLOCKERS`）が
 1 件以上あり、そのすべてが `out_of_scope: true`** のときは、`mergeable` を見ずに手順 4（停止・報告）へ
 抜ける。担当内の `blocker: true` が 1 件でも残れば次イテレーションへ進む（手順 2.c）。
 

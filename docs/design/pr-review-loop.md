@@ -102,7 +102,7 @@ author の実装意図や経緯であり、「何が決まっていて変えな�
   マージする抜け穴が生まれる。
 - 逆に、orchestrator が独断で `detail` を書き換えて修正役へ渡すと、独立したレビュー役の判断を上書きする形になり、
   書き換えの根拠も残りにくい。
-- `OPEN_BLOCKERS` に `out_of_scope: true` で移せば、他の担当内修正がある巡では次巡の fresh なレビュー役が確定事項と
-  照らして独立に再判定でき、他の担当内修正が無ければ既存の担当外 blocker 打ち切りで委譲元へ返る。
+- `OPEN_BLOCKERS` に `out_of_scope: true` で移せば、残る担当内修正や実行する処置・担当内 blocker・CI fail があれば
+  次巡の fresh なレビュー役が確定事項と照らして独立に再判定でき、いずれも無ければ既存の担当外 blocker 打ち切りで委譲元へ返る。
 
 実例: `docs/incidents/review-loop-fixed-decisions-conflict.md`
