@@ -15,11 +15,13 @@
 #   ...
 #   <!-- review-dispose:end -->
 #
-# - Everything outside the last `begin` marker and the first `end` marker after
-#   it is never changed. With no `end` after the last `begin` (no markers, or an
-#   unclosed `begin` quoted in the body), the section is appended at the end of
-#   the body, after a blank line; the text around a quoted marker is kept. Text a person or bot wrote outside the markers
-#   is never read as a record.
+# - Everything outside the last `end` marker and the last `begin` marker before
+#   it is never changed. With no `begin` before the last `end` (no markers, or
+#   an unclosed `begin` quoted in the body), the section is appended at the end
+#   of the body, after a blank line; the text around a quoted marker is kept.
+#   The script appends the section at the end, so an unclosed `begin` quoted
+#   before or after the section does not hide it. Text a person or bot wrote
+#   outside the markers is never read as a record.
 # - One line per item. A line is a record only when it starts with
 #   `- <!-- rd:` followed by a JSON object and ` -->`. The object holds the
 #   findings-list id (`F<n>`), the GitHub node id of the review or comment
@@ -69,23 +71,23 @@ rdr_line() {
         '{id: $id, pr: $pr, updatedAt: $t, state: $s}')" "$5"
 }
 
-# rdr_split <body-file> -- split the body at the section (the last `begin` and
-# the first `end` after it); returns 1 when the file cannot be read. Sets
+# rdr_split <body-file> -- split the body at the section (the last `end` and
+# the last `begin` before it); returns 1 when the file cannot be read. Sets
 # rdr_pre, rdr_inner, rdr_post and rdr_has (1 when a complete section exists).
 # The text is taken byte for byte: a trailing newline survives.
 rdr_split() {
-  local body rest
+  local body pre_end
   body="$(cat -- "$1" && printf x)" || { echo "review-dispose-record: cannot read $1" >&2; return 1; }
   body="${body%x}"
   rdr_pre="$body"; rdr_inner=""; rdr_post=""; rdr_has=0
   case "$body" in
-    *"$RDR_BEGIN"*)
-      rest="${body##*"$RDR_BEGIN"}"
-      case "$rest" in
-        *"$RDR_END"*)
-          rdr_pre="${body%"$RDR_BEGIN"*}"
-          rdr_inner="${rest%%"$RDR_END"*}"
-          rdr_post="${rest#*"$RDR_END"}"
+    *"$RDR_END"*)
+      pre_end="${body%"$RDR_END"*}"
+      case "$pre_end" in
+        *"$RDR_BEGIN"*)
+          rdr_pre="${pre_end%"$RDR_BEGIN"*}"
+          rdr_inner="${pre_end##*"$RDR_BEGIN"}"
+          rdr_post="${body##*"$RDR_END"}"
           rdr_has=1 ;;
       esac ;;
   esac

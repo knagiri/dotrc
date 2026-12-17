@@ -90,6 +90,20 @@ git -C "$repo" commit -q --allow-empty -m change4
 out="$(cd "$repo" && PATH="$stub:$PATH" "$bin" -q origin feature/foo 2>/dev/null)"
 if [ "$out" = "設定の hook は実行されない" ]; then pass old_git_with_hookdir_hook; else nope "old_git_with_hookdir_hook: $out"; fi
 
+# --- Git before 2.36: `hook` is an unknown command and exits 1 ---------------
+cat >"$stub/git" <<STUB
+#!/usr/bin/env bash
+if [ "\${1:-}" = hook ]; then echo "git: 'hook' is not a git command. See 'git --help'." >&2; exit 1; fi
+exec "$real_git" "\$@"
+STUB
+git -C "$repo" commit -q --allow-empty -m change4b
+out="$(cd "$repo" && PATH="$stub:$PATH" "$bin" -q origin feature/foo 2>/dev/null)"
+if [ "$out" = "設定の hook は実行されない" ]; then pass pre_2_36_git_with_hookdir_hook; else nope "pre_2_36_git_with_hookdir_hook: $out"; fi
+rm -f "$hooks/pre-push"
+git -C "$repo" commit -q --allow-empty -m change4c
+out="$(cd "$repo" && PATH="$stub:$PATH" "$bin" -q origin feature/foo 2>/dev/null)"
+if [ "$out" = $'設定の hook は実行されない\npush 前のチェック無し。repo-baseline の適用を提案' ]; then pass pre_2_36_git_reports_both; else nope "pre_2_36_git_reports_both: $out"; fi
+
 # --- `git hook list` failing in another way is reported, not read as an old Git ---------
 cat >"$stub/git" <<STUB
 #!/usr/bin/env bash

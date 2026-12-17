@@ -21,13 +21,16 @@ set -euo pipefail
 #     push 前のチェック無し。repo-baseline の適用を提案
 #   and pushes anyway. Stopping here would leave a repo without a baseline
 #   unable to finish any delegated task; CI and review make up for the check.
-# - a Git without `git hook list` (exit 129, git's code for an unknown
-#   subcommand; it ignores hooks defined in the config without a word): prints
+# - a Git without `git hook list` (before 2.36 it is an unknown top-level
+#   command: exit 1 with `is not a git command` on stderr; 2.36 and later
+#   without the subcommand `list`: exit 129; either way it ignores hooks
+#   defined in the config without a word): prints
 #     設定の hook は実行されない
 #   and, when the hooks directory (`git rev-parse --git-path hooks`, which
 #   follows core.hooksPath) has no executable pre-push either, the line above.
-# - `git hook list` failing in any other way (exit 128: not a checkout, a broken
-#   config): prints `review-push: git hook list failed (exit N)` on stderr and
+# - exit 1 with `no hooks found` on stderr is "no hook"; exit 1 with any other
+#   stderr, and any other non-zero exit (exit 128: a broken config), prints
+#   `review-push: git hook list failed (exit N)` on stderr and
 #   pushes anyway; whether a hook exists is unknown, so neither line above is
 #   printed.
 # The lines above go to stdout; git's own output goes where git puts it (stderr).
@@ -42,22 +45,29 @@ set -euo pipefail
 #
 # Usage: review-push [git push arguments...]
 
-case "${1:-}" in -h|--help) sed -n '4,43p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
+case "${1:-}" in -h|--help) sed -n '4,46p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
 
 # shellcheck source=bin/lib/review-list.sh
 . "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/review-list.sh"
 
 no_check="push 前のチェック無し。repo-baseline の適用を提案"
+old_git() {
+  echo "設定の hook は実行されない"
+  local hooks
+  hooks="$(git rev-parse --path-format=absolute --git-path hooks)"
+  [ -x "$hooks/pre-push" ] || echo "$no_check"
+}
 rc=0
-git hook list pre-push >/dev/null 2>&1 || rc=$?
+hook_err="$(LC_ALL=C git hook list pre-push 2>&1 >/dev/null)" || rc=$?
 case "$rc" in
   0) ;;
-  1) echo "$no_check" ;;   # `warning: no hooks found for event 'pre-push'`
-  129)
-    echo "設定の hook は実行されない"
-    hooks="$(git rev-parse --path-format=absolute --git-path hooks)"
-    [ -x "$hooks/pre-push" ] || echo "$no_check"
-    ;;
+  1)
+    case "$hook_err" in
+      *"no hooks found"*) echo "$no_check" ;;
+      *"is not a git command"*) old_git ;;
+      *) echo "review-push: git hook list failed (exit $rc)" >&2 ;;
+    esac ;;
+  129) old_git ;;
   *) echo "review-push: git hook list failed (exit $rc)" >&2 ;;
 esac
 

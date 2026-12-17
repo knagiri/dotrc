@@ -260,6 +260,8 @@ if [ "$waited" != "$head" ]; then
     '.await = {head: $h, ci: $ci}' <<<"$st")"
   save_state
   read_pr
+  [ "$head" = "$aw_head" ] \
+    || die 1 "a push landed during the wait (waited on $aw_head, now $head); run next again"
   conflict_check
 fi
 
@@ -372,11 +374,20 @@ put list.json "$list"
 
 # --- 5. decide ----------------------------------------------------------------------
 # $people: the threads review-dispose leaves to a person: one a non-Bot has
-# commented in, or one with 30 comments or more (gh-list-threads returns the
+# commented in (except a thread whose reply review-dispose posted: progress.reply
+# set, and the PR author's one comment is the only non-Bot comment), or one with
+# 30 comments or more (gh-list-threads returns the
 # first 30, so a person may be past them).
-facts="$(jq -n --slurpfile lf "$tmp/list.json" --slurpfile tf "$tmp/threads.json" --slurpfile kf "$tmp/checks.json" '
+facts="$(jq -n --slurpfile lf "$tmp/list.json" --slurpfile tf "$tmp/threads.json" --slurpfile kf "$tmp/checks.json" --arg author "$author" '
   $lf[0] as $list | $tf[0] as $t | $kf[0] as $k
-  | [ $t[] | select((.comments.nodes | length) >= 30 or any(.comments.nodes[]; (.author.__typename // "") != "Bot")) | .id ] as $people
+  | def norm: (. // "") | ascii_downcase | sub("\\[bot\\]$"; "");
+    ([ $list.items[] | select(.pr != null and .pr.kind == "thread" and .pr.progress.reply == true) | .pr.id ]) as $replied
+  | [ $t[] | select((.comments.nodes | length) >= 30
+        or ((.comments.nodes | map(select((.author.__typename // "") != "Bot"))) as $nb
+            | if ($nb | length) == 0 then false
+              elif (.id | IN($replied[])) and ($nb | length) == 1 and ((.comments.nodes[0].author.__typename // "") == "Bot")
+                   and (($nb[0].author.login | norm) == ($author | norm)) then false
+              else true end)) | .id ] as $people
   | def dispo_left:
       .pr != null and (
         (.state == "deferred" and .pr.kind != "ci" and .issue != null and .issue.title != null

@@ -31,7 +31,8 @@ set -euo pipefail
 # One item failing does not stop the others.
 #
 # A thread a person started, or one a person (an author whose type is not Bot,
-# also a deleted account) has commented in, gets no reply and no resolve, not
+# also a deleted account; our own reply, posted as the PR author, does not count)
+# has commented in, gets no reply and no resolve, not
 # even for a fixed item: it is left as it is and reported under `human_left`.
 # The check reads the thread's comments with gh-list-threads; a thread that is
 # not in that list is a failure (nothing is sent).
@@ -86,6 +87,7 @@ trap 'rm -rf "$tmp"' EXIT
 done_json='[]'; failed_json='[]'; issues_json='[]'; human_json='[]'
 threads=""            # gh-list-threads output, fetched when first needed
 threads_err=""
+pr_author=""          # the PR author, read when a replied thread is checked
 body_ids=()           # items whose line goes into the body this run
 body_lines="$tmp/lines"; : >"$body_lines"
 
@@ -108,13 +110,21 @@ progress() {  # progress <id> <json>; a list that cannot be written stops the ru
 }
 first_line() { head -n 1 <<<"$1"; }
 
-# thread_verdict <thread-id> -- sets $verdict to `bot`, `human` or `missing:<why>`.
-# It is called without a subshell so the gh-list-threads output it fetches stays
-# in $threads and gh-list-threads runs once per run, not once per thread.
+# thread_verdict <thread-id> <replied> -- sets $verdict to `bot`, `human` or
+# `missing:<why>`. <replied> is true when this script already replied to the
+# thread (progress.reply). It is called without a subshell so the
+# gh-list-threads output it fetches stays in $threads and gh-list-threads runs
+# once per run, not once per thread.
 # gh-list-threads returns the first 30 comments of a thread; a thread that has
 # that many may have more, and a person among the rest would go unseen, so it
 # counts as `human` (left alone) rather than `bot`.
+# Our own reply is posted with the PR author's token, so it is a non-Bot
+# comment. When <replied> is true, a thread whose first comment is a Bot's and
+# whose only non-Bot comment is the PR author's (login compared in lower case,
+# without a trailing [bot]) is still `bot`: the retry after a failed resolve
+# must be able to finish. Any other non-Bot comment makes it `human`.
 thread_verdict() {
+  local replied="$2"
   if [ -z "$threads" ] && [ -z "$threads_err" ]; then
     if ! threads="$("$wd/gh-list-threads" "$pr" 2>"$tmp/err")"; then
       threads=""; threads_err="gh-list-threads failed: $(first_line "$(cat "$tmp/err")")"
@@ -123,12 +133,22 @@ thread_verdict() {
     fi
   fi
   if [ -n "$threads_err" ]; then verdict="missing:$threads_err"; return; fi
-  verdict="$(jq -r --arg id "$1" '
+  if [ "$replied" = true ] && [ -z "$pr_author" ]; then
+    if ! pr_author="$(gh_mise pr view "$pr" --json author --jq '.author.login // ""' 2>"$tmp/err")" || [ -z "$pr_author" ]; then
+      pr_author=""; verdict="missing:cannot read the PR author: $(first_line "$(cat "$tmp/err")")"; return
+    fi
+  fi
+  verdict="$(jq -r --arg id "$1" --arg replied "$replied" --arg author "$pr_author" '
+    def norm: (. // "") | ascii_downcase | sub("\\[bot\\]$"; "");
     (first(.[] | select(.id == $id)) // null) as $t
     | if $t == null then "missing:thread not in gh-list-threads output"
       elif ($t.comments.nodes | length) >= 30 then "human"
-      elif any($t.comments.nodes[]; (.author.__typename // "") != "Bot") then "human"
-      else "bot" end' <<<"$threads" 2>/dev/null)" || verdict="missing:cannot read the gh-list-threads output"
+      else ($t.comments.nodes | map(select((.author.__typename // "") != "Bot"))) as $nb
+        | if ($nb | length) == 0 then "bot"
+          elif $replied == "true" and ($nb | length) == 1 and (($t.comments.nodes[0].author.__typename // "") == "Bot")
+               and (($nb[0].author.login | norm) == ($author | norm)) then "bot"
+          else "human" end
+      end' <<<"$threads" 2>/dev/null)" || verdict="missing:cannot read the gh-list-threads output"
 }
 
 label() {  # label <state>
@@ -180,7 +200,7 @@ while IFS= read -r item; do
 
   tid="$(jq -r '.pr.id' <<<"$item")"
   if [ "$kind" = thread ]; then
-    thread_verdict "$tid"
+    thread_verdict "$tid" "$p_reply"
     case "$verdict" in
       human) human_json="$(jq -c --arg id "$id" --arg t "$tid" '. + [{id: $id, thread: $t}]' <<<"$human_json")"; continue ;;
       missing:*) add_failed "$id" verify "${verdict#missing:}"; continue ;;

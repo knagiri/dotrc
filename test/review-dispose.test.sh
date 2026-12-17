@@ -38,6 +38,11 @@ if [ "$1 $2 $4" = "pr view --json" ] && [ "$5" = body ]; then
   jq -n --rawfile b "$STUB/body" '{body: $b}'
   exit 0
 fi
+if [ "$1 $2 $4 $5" = "pr view --json author" ]; then
+  echo "gh $*" >>"$STUB/log"
+  echo "Example-Author"
+  exit 0
+fi
 echo "unexpected gh $*" >>"$STUB/log"; exit 1
 EOF
 cat >"$stub/path/mise" <<'EOF'
@@ -60,6 +65,9 @@ cat >"$stub/gh-reply-thread" <<'EOF'
 [ ! -e "$STUB/fail-reply-$1" ] || { echo "reply boom $1" >&2; exit 1; }
 [ ! -e "$STUB/reply-exit2" ] || { echo "not a bot thread" >&2; exit 2; }
 printf 'reply|%s|%s\n' "$1" "$(cat "$2")" >>"$STUB/log"
+# the reply is posted with the PR author's token: it shows up as a User comment
+jq -c --arg id "$1" 'map(if .id == $id then .comments.nodes += [{author: {login: "example-author", __typename: "User"}, body: "reply"}] else . end)' \
+  "$STUB/threads.json" >"$STUB/threads.json.new" && mv "$STUB/threads.json.new" "$STUB/threads.json"
 EOF
 cat >"$stub/gh-resolve-thread" <<'EOF'
 #!/usr/bin/env bash
@@ -205,6 +213,17 @@ suite() {
   if [ "$rc1" -eq 2 ] && [ "$rc" -eq 0 ] && [ "$(count '^reply|')" -eq 1 ] && [ "$(count '^resolve|')" -eq 1 ]; then
     pass retry_does_not_double_reply
   else nope "retry_does_not_double_reply: rc1=$rc1 rc=$rc log=$(cat "$stub/log")"; fi
+
+  # --- a person joins after our reply: the retry leaves the thread alone ---
+  reset "" "[$(bot_thread T1)]" "$(it rejected thread T1 "no")"
+  touch "$stub/fail-resolve"
+  run
+  rm -f "$stub/fail-resolve"
+  jq -c 'map(.comments.nodes += [{author: {login: "example-person", __typename: "User"}, body: "z"}])' "$stub/threads.json" >"$stub/t.new" && mv "$stub/t.new" "$stub/threads.json"
+  run
+  if [ "$rc" -eq 0 ] && [ "$(count '^resolve|')" -eq 0 ] && [ "$(jq -c '[.human_left[].thread]' <<<"$out")" = '["T1"]' ]; then
+    pass person_after_reply_is_human
+  else nope "person_after_reply_is_human: rc=$rc out=$out log=$(cat "$stub/log")"; fi
 
   # --- mentions_neutralized: reply, body line and issue ---
   reset "" "[$(bot_thread T1)]" "$(it rejected thread T1 "ask @example-user and @example-org/team, mail a@example.com")" \
@@ -357,6 +376,13 @@ suite() {
     { rdr_line F10 N10 x rejected "ten"; rdr_line F2 NODE2 x rejected "two"; } >"$tmp/l3"
     rdr_upsert "$tmp/q4" "$tmp/l3" >"$tmp/q5"
     [ "$(rdr_read "$tmp/q5" | jq -c '[.[].id]')" = '["F2","F10"]' ] || exit 13
+    # an unclosed begin marker quoted AFTER the section: the section is still read and kept single
+    printf '%s\nmemo: <!-- review-dispose:begin --> is the marker\n' "$(cat "$tmp/q5")" >"$tmp/a"
+    [ "$(rdr_read "$tmp/a" | jq -c '[.[].id]')" = '["F2","F10"]' ] || exit 16
+    rdr_upsert "$tmp/a" "$tmp/l" >"$tmp/a2"
+    [ "$(grep -c 'review-dispose:end' "$tmp/a2")" -eq 1 ] || exit 17
+    [ "$(grep -c '^- <!-- rd:' "$tmp/a2")" -eq 2 ] || exit 18
+    grep -qF 'memo: <!-- review-dispose:begin --> is the marker' "$tmp/a2" || exit 19
     # an unreadable body file is an error, not an empty body
     if rdr_read "$tmp/does-not-exist" >/dev/null 2>&1; then exit 14; fi
     if rdr_upsert "$tmp/does-not-exist" "$tmp/l" >/dev/null 2>&1; then exit 15; fi
@@ -382,7 +408,8 @@ try_mutant() {  # try_mutant <name> <file under bin> <sed args...>
   if (bin="$mutants_dir"; suite >/dev/null 2>&1); then nope "mutant $name survived"; else pass "mutant $name caught"; fi
 }
 try_mutant progress_not_recorded review-dispose 's|rl_set_progress "\$1" "\$2" \|\||true \|\||'
-try_mutant human_not_detected review-dispose 's|any(\$t.comments.nodes\[\]; (.author.__typename // "") != "Bot")|false|'
+try_mutant human_not_detected review-dispose 's|else "human" end|else "bot" end|'
+try_mutant own_reply_counted_as_human review-dispose 's|elif \$replied == "true" and|elif false and|'
 try_mutant truncated_thread_trusted review-dispose 's|(\$t.comments.nodes \| length) >= 30|false|'
 try_mutant backticks_kept lib/review-dispose-record.sh 's|gsub("`"; "\\u0027") \| ||'
 try_mutant mentions_not_neutralized lib/review-dispose-record.sh 's|"`@\\(.n)`"|"@\\(.n)"|'

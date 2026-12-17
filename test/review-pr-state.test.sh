@@ -59,6 +59,8 @@ echo "await $*" >>"$FIX/log"
 jq -n --arg h "$(cat "$FIX/head")" --arg ci "$(cat "$FIX/await-ci")" \
   '{pr: 7, head: $h, base_time: "2026-01-01T00:00:00Z", ci: $ci, has_failure: false, participants: [],
     timed_out: false, waited_seconds: 90, last_activity_at: "2026-01-01T09:00:00Z"}'
+# a push lands while waiting: the PR's head moves after the wait returns
+[ ! -e "$FIX/await-moves" ] || echo 7777777777777777777777777777777777777777 >"$FIX/head"
 EOF
 cat >"$wrappers/gh-pr-comments" <<'EOF'
 #!/usr/bin/env bash
@@ -94,6 +96,13 @@ thr() { # <id> <first-author-type> <resolved> [<second-author-type>]
                           body: "x", path: "src/foo.sh", line: 3}]
                         + (if $t2 == "" then [] else [{author: {login: "example-person", __typename: $t2}, body: "y", path: "src/foo.sh", line: 3}] end))}}'
 }
+thr_replied() { # <id> [<extra-user-login>] -- a bot thread with our reply (the PR author) and maybe one more user
+  jq -cn --arg id "$1" --arg x "${2:-}" '
+    {id: $id, isResolved: false, isOutdated: false,
+     comments: {nodes: ([{author: {login: "example-bot", __typename: "Bot"}, body: "x", path: "src/foo.sh", line: 3},
+                         {author: {login: "Example-Author", __typename: "User"}, body: "reply", path: "src/foo.sh", line: 3}]
+                        + (if $x == "" then [] else [{author: {login: $x, __typename: "User"}, body: "y", path: "src/foo.sh", line: 3}] end))}}'
+}
 run_() { # <id> <status> <conclusion> [<workflow_id> <run_number> <superseded>]
   jq -cn --argjson id "$1" --arg s "$2" --arg c "$3" --argjson w "${4:-1}" --argjson n "${5:-1}" --argjson sup "${6:-false}" \
     '{name: "ci", source: "actions", status: $s, conclusion: (if $c == "" then null else $c end),
@@ -121,7 +130,7 @@ record() { local p; p="$(state_dir)/pr-record.json"; [ -f "$p" ] && cat "$p"; }
 reset() {
   git -C "$repo" reset -q --hard "$H1"
   rm -rf "$(state_dir)"
-  : >"$fix/log"; rm -f "$fix/mergeable-seq" "$fix/await-nohead" "$fix/checks-sha"
+  : >"$fix/log"; rm -f "$fix/mergeable-seq" "$fix/await-nohead" "$fix/await-moves" "$fix/checks-sha"
   printf '%s\n' "$H1" >"$fix/head"
   echo MERGEABLE >"$fix/mergeable"
   echo completed >"$fix/await-ci"
@@ -443,6 +452,18 @@ suite() {
   apply '{"review": 1, "changes": [{"id": "F1", "state": "deferred", "reason": "later", "issue": {"title": "t", "body": "b"}}]}'
   next
   if [ "$action" = converged ]; then pass joined_thread_with_issue_not_disposed; else nope "joined_thread_with_issue_not_disposed out=$out"; fi
+  # our own reply (the PR author's comment) does not make a thread a person's once progress.reply is set
+  reset; set_threads "[$(thr_replied TH1)]"; next
+  apply '{"review": 1, "changes": [{"id": "F1", "state": "rejected", "reason": "no"}]}'
+  progress F1 '{"reply": true}'
+  next
+  if [ "$action" = dispose ]; then pass own_reply_thread_still_disposed; else nope "own_reply_thread_still_disposed out=$out"; fi
+  # another user in the thread besides the PR author: left to the person
+  reset; set_threads "[$(thr_replied TH1 example-person)]"; next
+  apply '{"review": 1, "changes": [{"id": "F1", "state": "rejected", "reason": "no"}]}'
+  progress F1 '{"reply": true}'
+  next
+  if [ "$action" = converged ]; then pass other_user_after_reply_left_to_person; else nope "other_user_after_reply_left_to_person out=$out"; fi
   # a thread with 30 comments may hide a person: left alone as review-dispose does
   reset
   set_threads "[$(jq -cn '{id: "TH1", isResolved: false, isOutdated: false, comments: {nodes: [range(30) | {author: {login: "example-bot", __typename: "Bot"}, body: "x", path: "a", line: 1}]}}')]"
@@ -454,6 +475,10 @@ suite() {
   reset; touch "$fix/await-nohead"; next
   if [ "$action" = stop ] && [[ "$(jq -r .reason <<<"$out")" == *gh-await-reviews* ]]; then pass await_without_head_stops
   else nope "await_without_head_stops out=$out"; fi
+  # a push lands during the wait: exit 1, no action
+  reset; touch "$fix/await-moves"; next
+  if [ "$rc" -eq 1 ] && [ -z "$out" ] && grep -q 'push landed during the wait' "$tmp/err"; then pass push_during_wait_fails
+  else nope "push_during_wait_fails rc=$rc out=$out err=$(cat "$tmp/err")"; fi
   # checks for another head than the PR's: exit 1
   reset; echo 5555555555555555555555555555555555555555 >"$fix/checks-sha"; next
   if [ "$rc" -eq 1 ] && grep -q 'another head' "$tmp/err"; then pass checks_for_other_head_fails
@@ -508,6 +533,8 @@ try_mutant local_record_not_checked -e 's/if ! rl_local_record_valid "\$base"; t
 try_mutant no_change_not_stopped -e "s/'.last != null and .last.head == \$h and/'false and/"
 try_mutant cancelled_not_counted -e 's/and .conclusion == "cancelled" and (.superseded | not)/and false/'
 try_mutant long_thread_not_left -e 's/(.comments.nodes | length) >= 30 or //'
+try_mutant own_reply_counted_as_person -e 's/elif (.id | IN(\$replied\[\])) and/elif false and/'
+try_mutant push_during_wait_ignored -e 's/\[ "\$head" = "\$aw_head" \] \\/true \\/'
 try_mutant human_thread_not_left -e 's/(.pr.id | IN(\$people\[\]) | not)/true/'
 
 exit "$fail"
