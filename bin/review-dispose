@@ -73,7 +73,7 @@ usage() { echo "usage: review-dispose <PR-number>" >&2; exit "${1:-1}"; }
 case "${1:-}" in -h|--help) usage 0 ;; esac
 [ $# -eq 1 ] || usage 1
 pr="$1"
-[[ "$pr" =~ ^[0-9]+$ ]] || { echo "review-dispose: PR number must be numeric (got: $pr)" >&2; exit 1; }
+[[ "$pr" =~ ^[1-9][0-9]*$ ]] || { echo "review-dispose: PR number must be numeric (got: $pr)" >&2; exit 1; }
 
 wd="${REVIEW_WRAPPER_DIR:-$here}"
 root="$(gh_mise_main_root)" || { echo "review-dispose: not in a git checkout gh can be run from" >&2; exit 1; }
@@ -108,7 +108,9 @@ progress() {  # progress <id> <json>; a list that cannot be written stops the ru
 }
 first_line() { head -n 1 <<<"$1"; }
 
-# thread_verdict <thread-id> -- prints `bot`, `human` or `missing:<why>`.
+# thread_verdict <thread-id> -- sets $verdict to `bot`, `human` or `missing:<why>`.
+# It is called without a subshell so the gh-list-threads output it fetches stays
+# in $threads and gh-list-threads runs once per run, not once per thread.
 # gh-list-threads returns the first 30 comments of a thread; a thread that has
 # that many may have more, and a person among the rest would go unseen, so it
 # counts as `human` (left alone) rather than `bot`.
@@ -116,15 +118,17 @@ thread_verdict() {
   if [ -z "$threads" ] && [ -z "$threads_err" ]; then
     if ! threads="$("$wd/gh-list-threads" "$pr" 2>"$tmp/err")"; then
       threads=""; threads_err="gh-list-threads failed: $(first_line "$(cat "$tmp/err")")"
+    elif ! jq -e 'type == "array"' <<<"$threads" >/dev/null 2>&1; then
+      threads=""; threads_err="gh-list-threads did not return a JSON array"
     fi
   fi
-  [ -z "$threads_err" ] || { echo "missing:$threads_err"; return; }
-  jq -r --arg id "$1" '
+  if [ -n "$threads_err" ]; then verdict="missing:$threads_err"; return; fi
+  verdict="$(jq -r --arg id "$1" '
     (first(.[] | select(.id == $id)) // null) as $t
     | if $t == null then "missing:thread not in gh-list-threads output"
       elif ($t.comments.nodes | length) >= 30 then "human"
       elif any($t.comments.nodes[]; (.author.__typename // "") != "Bot") then "human"
-      else "bot" end' <<<"$threads"
+      else "bot" end' <<<"$threads" 2>/dev/null)" || verdict="missing:cannot read the gh-list-threads output"
 }
 
 label() {  # label <state>
@@ -149,6 +153,7 @@ file_issue() {  # file_issue <id> <item-json> -- sets $step_err on failure
   issues_json="$(jq -c --arg id "$id" --arg u "$url" '. + [{id: $id, url: (if $u == "filed" then null else $u end)}]' <<<"$issues_json")"
 }
 
+pr_items="$(jq -c '.items[] | select(.pr != null)' <<<"$list")" || exit 1
 while IFS= read -r item; do
   id="$(jq -r '.id' <<<"$item")"
   state="$(jq -r '.state' <<<"$item")"
@@ -175,7 +180,7 @@ while IFS= read -r item; do
 
   tid="$(jq -r '.pr.id' <<<"$item")"
   if [ "$kind" = thread ]; then
-    verdict="$(thread_verdict "$tid")"
+    thread_verdict "$tid"
     case "$verdict" in
       human) human_json="$(jq -c --arg id "$id" --arg t "$tid" '. + [{id: $id, thread: $t}]' <<<"$human_json")"; continue ;;
       missing:*) add_failed "$id" verify "${verdict#missing:}"; continue ;;
@@ -230,16 +235,18 @@ while IFS= read -r item; do
     # Finished after the body edit below; the steps so far are kept for the report.
     printf '%s\n' "$steps" >"$tmp/steps-$id"
   fi
-done < <(jq -c '.items[] | select(.pr != null)' <<<"$list")
+done <<<"$pr_items"
 
 if [ "${#body_ids[@]}" -gt 0 ]; then
   err_msg=""
   if ! gh_mise pr view "$pr" --json body >"$tmp/view.json" 2>"$tmp/err"; then
     err_msg="gh pr view failed: $(first_line "$(cat "$tmp/err")")"
-  elif ! jq -j '.body // ""' "$tmp/view.json" >"$tmp/body.old" 2>/dev/null; then
-    err_msg="gh pr view returned no body"
+  elif ! jq -j 'if has("body") and ((.body | type) == "string" or .body == null) then (.body // "") else error("no usable .body") end' \
+         "$tmp/view.json" >"$tmp/body.old" 2>"$tmp/err"; then
+    err_msg="gh pr view returned no usable body: $(first_line "$(cat "$tmp/err")")"
+  elif ! rdr_upsert "$tmp/body.old" "$body_lines" >"$tmp/body.new" 2>"$tmp/err"; then
+    err_msg="cannot merge the section into the PR body: $(first_line "$(cat "$tmp/err")")"
   else
-    rdr_upsert "$tmp/body.old" "$body_lines" >"$tmp/body.new"
     rc=0; "$wd/gh-pr-edit-body" "$pr" "$tmp/body.new" >/dev/null 2>"$tmp/err" || rc=$?
     [ "$rc" -eq 0 ] || err_msg="gh-pr-edit-body exit $rc: $(first_line "$(cat "$tmp/err")")"
   fi

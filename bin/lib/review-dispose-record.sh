@@ -15,9 +15,10 @@
 #   ...
 #   <!-- review-dispose:end -->
 #
-# - Everything outside the first `begin` marker and the first `end` marker after
-#   it is never changed. With no markers, the section is appended at the end of
-#   the body, after a blank line. Text a person or bot wrote outside the markers
+# - Everything outside the last `begin` marker and the first `end` marker after
+#   it is never changed. With no `end` after the last `begin` (no markers, or an
+#   unclosed `begin` quoted in the body), the section is appended at the end of
+#   the body, after a blank line; the text around a quoted marker is kept. Text a person or bot wrote outside the markers
 #   is never read as a record.
 # - One line per item. A line is a record only when it starts with
 #   `- <!-- rd:` followed by a JSON object and ` -->`. The object holds the
@@ -68,19 +69,21 @@ rdr_line() {
         '{id: $id, pr: $pr, updatedAt: $t, state: $s}')" "$5"
 }
 
-# rdr_split <body-file> -- split the body at the first section; sets
+# rdr_split <body-file> -- split the body at the section (the last `begin` and
+# the first `end` after it); returns 1 when the file cannot be read. Sets
 # rdr_pre, rdr_inner, rdr_post and rdr_has (1 when a complete section exists).
 # The text is taken byte for byte: a trailing newline survives.
 rdr_split() {
   local body rest
-  body="$(cat -- "$1"; printf x)"; body="${body%x}"
+  body="$(cat -- "$1" && printf x)" || { echo "review-dispose-record: cannot read $1" >&2; return 1; }
+  body="${body%x}"
   rdr_pre="$body"; rdr_inner=""; rdr_post=""; rdr_has=0
   case "$body" in
     *"$RDR_BEGIN"*)
-      rest="${body#*"$RDR_BEGIN"}"
+      rest="${body##*"$RDR_BEGIN"}"
       case "$rest" in
         *"$RDR_END"*)
-          rdr_pre="${body%%"$RDR_BEGIN"*}"
+          rdr_pre="${body%"$RDR_BEGIN"*}"
           rdr_inner="${rest%%"$RDR_END"*}"
           rdr_post="${rest#*"$RDR_END"}"
           rdr_has=1 ;;
@@ -91,7 +94,7 @@ rdr_split() {
 # rdr_read <body-file> -- print the records of the section as a JSON array
 # [{id, pr, updatedAt, state}], in body order. No section: [].
 rdr_read() {
-  rdr_split "$1"
+  rdr_split "$1" || return 1
   printf '%s' "$rdr_inner" | jq -Rs '
     split("\n")
     | map(select(startswith("- <!-- rd:"))
@@ -103,7 +106,7 @@ rdr_read() {
 # <lines-file> (record lines) merged into the section.
 rdr_upsert() {
   local merged block
-  rdr_split "$1"
+  rdr_split "$1" || return 1
   merged="$(jq -rn --rawfile old <(printf '%s' "$rdr_inner") --rawfile new "$2" '
     def lines: split("\n") | map(select(startswith("- <!-- rd:")));
     def rid: try (capture("^- <!-- rd:(?<j>\\{.*?\\}) -->").j | fromjson | .id) catch null;

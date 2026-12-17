@@ -34,6 +34,7 @@ cat >"$stub/path/gh" <<'EOF'
 #!/usr/bin/env bash
 if [ "$1 $2 $4" = "pr view --json" ] && [ "$5" = body ]; then
   echo "gh $*" >>"$STUB/log"
+  if [ -e "$STUB/no-body-key" ]; then echo '{}'; exit 0; fi
   jq -n --rawfile b "$STUB/body" '{body: $b}'
   exit 0
 fi
@@ -50,11 +51,14 @@ EOF
 cat >"$stub/gh-list-threads" <<'EOF'
 #!/usr/bin/env bash
 echo "list-threads $1" >>"$STUB/log"
+[ ! -e "$STUB/fail-list-threads" ] || { echo "list boom" >&2; exit 1; }
 cat "$STUB/threads.json"
 EOF
 cat >"$stub/gh-reply-thread" <<'EOF'
 #!/usr/bin/env bash
 [ ! -e "$STUB/fail-reply" ] || { echo "reply boom" >&2; exit 1; }
+[ ! -e "$STUB/fail-reply-$1" ] || { echo "reply boom $1" >&2; exit 1; }
+[ ! -e "$STUB/reply-exit2" ] || { echo "not a bot thread" >&2; exit 2; }
 printf 'reply|%s|%s\n' "$1" "$(cat "$2")" >>"$STUB/log"
 EOF
 cat >"$stub/gh-resolve-thread" <<'EOF'
@@ -74,6 +78,7 @@ printf 'issue|%s\n' "$*" >>"$STUB/log"
 cp "${@: -1}" "$STUB/last-issue-body" 2>/dev/null || true
 n="$(grep -c '^issue|' "$STUB/log")"
 url="https://github.com/example-org/example-issues/issues/9$n"
+if [ -e "$STUB/issue-exit" ]; then echo "issue boom" >&2; exit "$(cat "$STUB/issue-exit")"; fi
 if [ -e "$STUB/issue-exit4" ]; then echo "filed $url (follow-up failed)" >&2; exit 4; fi
 echo "$url"
 EOF
@@ -92,7 +97,7 @@ it() {
 # reset <body> <threads-json-array> <item>... -- fresh stub state, fresh list
 reset() {
   local body="$1" threads="$2"; shift 2
-  rm -f "$stub"/log "$stub"/fail-* "$stub"/issue-exit4 "$stub"/last-issue-body
+  rm -f "$stub"/log "$stub"/fail-* "$stub"/no-body-key "$stub"/issue-exit "$stub"/reply-exit2 "$stub"/issue-exit4 "$stub"/last-issue-body
   : >"$stub/log"
   printf '%s' "$body" >"$stub/body"
   printf '%s\n' "$threads" >"$stub/threads.json"
@@ -267,10 +272,64 @@ suite() {
     pass body_failure_retried
   else nope "body_failure_retried: rc1=$rc1 p1=$p1 rc=$rc"; fi
 
+  # --- a failing item does not stop the others (contract: one failure, the rest go on) ---
+  reset "" "[$(bot_thread T1),$(bot_thread T2)]" "$(it rejected thread T1 "no")" "$(it rejected thread T2 "no")"
+  touch "$stub/fail-reply-T1"
+  run
+  if [ "$rc" -eq 2 ] && [ "$(jq -c '[.failed[] | [.id, .step]]' <<<"$out")" = '[["F1","reply"]]' ] \
+    && [ "$(jq -c '[.done[].id]' <<<"$out")" = '["F2"]' ] && [ "$(count '^resolve|T2$')" -eq 1 ] && [ "$(count '^resolve|T1$')" -eq 0 ]; then
+    pass one_failure_others_continue
+  else nope "one_failure_others_continue: rc=$rc out=$out log=$(cat "$stub/log")"; fi
+
+  # --- gh-reply-thread exit 2: human_left, no resolve, not failed ---
+  reset "" "[$(bot_thread T1)]" "$(it rejected thread T1 "no")"
+  touch "$stub/reply-exit2"
+  run
+  if [ "$rc" -eq 0 ] && [ "$(jq -c '[.human_left[].thread]' <<<"$out")" = '["T1"]' ] && [ "$(jq '.failed | length' <<<"$out")" -eq 0 ] \
+    && [ "$(count '^resolve|')" -eq 0 ]; then
+    pass reply_exit2_is_human_left
+  else nope "reply_exit2_is_human_left: rc=$rc out=$out log=$(cat "$stub/log")"; fi
+
+  # --- gh-issue-file exit 1 / 3: failed at `issue`, nothing else is sent ---
+  for code in 1 3; do
+    reset "" "[$(bot_thread T1)]" "$(it deferred thread T1 "later" "$issue_json")" "$(it deferred review R1 "later" "$issue_json")"
+    echo "$code" >"$stub/issue-exit"
+    run
+    if [ "$rc" -eq 2 ] && [ "$(jq -c '[.failed[] | .step]' <<<"$out")" = '["issue","issue"]' ] \
+      && [ "$(progress_of F1 | jq -r .issue)" = null ] && [ "$(progress_of F2 | jq -r .issue)" = null ] \
+      && [ "$(count '^reply|')" -eq 0 ] && [ "$(count '^resolve|')" -eq 0 ] && [ "$(count '^edit|')" -eq 0 ]; then
+      pass "issue_file_exit_${code}_stops_item"
+    else nope "issue_file_exit_${code}_stops_item: rc=$rc out=$out log=$(cat "$stub/log")"; fi
+  done
+
+  # --- gh-list-threads fails: threads fail at verify, a review still reaches the body ---
+  reset "" "[$(bot_thread T1)]" "$(it rejected thread T1 "no")" "$(it rejected review R1 "no")"
+  touch "$stub/fail-list-threads"
+  run
+  if [ "$rc" -eq 2 ] && [ "$(jq -c '[.failed[] | [.id, .step]]' <<<"$out")" = '[["F1","verify"]]' ] \
+    && [ "$(jq -c '[.done[].id]' <<<"$out")" = '["F2"]' ] && [ "$(count '^edit|')" -eq 1 ] && [ "$(count '^reply|')" -eq 0 ]; then
+    pass list_threads_failure_only_blocks_threads
+  else nope "list_threads_failure_only_blocks_threads: rc=$rc out=$out log=$(cat "$stub/log")"; fi
+
+  # --- gh-list-threads runs once however many threads there are ---
+  reset "" "[$(bot_thread T1),$(bot_thread T2)]" "$(it rejected thread T1 "no")" "$(it rejected thread T2 "no")"
+  run
+  if [ "$rc" -eq 0 ] && [ "$(count '^list-threads')" -eq 1 ] && [ "$(count '^resolve|')" -eq 2 ]; then
+    pass list_threads_called_once
+  else nope "list_threads_called_once: rc=$rc log=$(cat "$stub/log")"; fi
+
+  # --- a view without .body is reported as a failure and nothing is written back ---
+  reset "keep" "[]" "$(it rejected review R1 "no")"
+  touch "$stub/no-body-key"
+  run
+  if [ "$rc" -eq 2 ] && [ "$(jq -r '.failed[0].step' <<<"$out")" = body ] && [[ "$(jq -r '.failed[0].error' <<<"$out")" == *"no usable body"* ]] \
+    && [ "$(count '^edit|')" -eq 0 ] && [ "$(cat "$stub/body")" = keep ]; then
+    pass missing_body_key_reported
+  else nope "missing_body_key_reported: rc=$rc out=$out"; fi
+
   # --- record lines: the reader returns what was written; text outside the section is ignored ---
   (
-    . "$real_bin/lib/review-dispose-record.sh"
-    reset "Third party: <!-- review-dispose:begin -->" "[]" "$(it rejected review R1 "no")" >/dev/null
+    . "$bin/lib/review-dispose-record.sh"
     : >"$tmp/l"; rdr_line F2 NODE2 2026-01-02T03:04:05Z rejected "t" >>"$tmp/l"
     printf -- '- <!-- rd:{"id":"F8","pr":"FAKE","updatedAt":"x","state":"fixed"} --> fake\n' >"$tmp/b"
     rdr_upsert "$tmp/b" "$tmp/l" >"$tmp/b2"
@@ -279,6 +338,28 @@ suite() {
     [ "$(rdr_read "$tmp/b3" | jq -c '[.[] | .id]')" = '["F2"]' ] || exit 2
     [ "$(rdr_read "$tmp/b3" | jq -r '.[0].pr')" = NODE2 ] || exit 3
     [ "$(printf 'a <b> & @user\nsecond' | rdr_text)" = 'a &lt;b&gt; &amp; `@user` second' ] || exit 4
+    # an unclosed begin marker quoted in the body: the text around it survives two upserts
+    printf 'Intro: <!-- review-dispose:begin --> is the marker\nhuman text between\nend of body\n' >"$tmp/q"
+    rdr_upsert "$tmp/q" "$tmp/l" >"$tmp/q2"
+    rdr_upsert "$tmp/q2" "$tmp/l" >"$tmp/q3"
+    grep -qF 'Intro: <!-- review-dispose:begin --> is the marker' "$tmp/q3" || exit 5
+    grep -qF 'human text between' "$tmp/q3" || exit 6
+    grep -qF 'end of body' "$tmp/q3" || exit 7
+    [ "$(grep -c '^- <!-- rd:' "$tmp/q3")" -eq 1 ] || exit 8
+    [ "$(cat "$tmp/q2")" = "$(cat "$tmp/q3")" ] || exit 9
+    # an existing id is replaced (state and text), not doubled
+    rdr_line F2 NODE2 2026-01-03T00:00:00Z fixed "new text" >"$tmp/l2"
+    rdr_upsert "$tmp/q3" "$tmp/l2" >"$tmp/q4"
+    [ "$(grep -c '^- <!-- rd:' "$tmp/q4")" -eq 1 ] || exit 10
+    grep -qF 'new text' "$tmp/q4" && ! grep -qF -- '--> t' "$tmp/q4" || exit 11
+    [ "$(rdr_read "$tmp/q4" | jq -r '.[0].state')" = fixed ] || exit 12
+    # ordered by the number in the id: F2 before F10
+    { rdr_line F10 N10 x rejected "ten"; rdr_line F2 NODE2 x rejected "two"; } >"$tmp/l3"
+    rdr_upsert "$tmp/q4" "$tmp/l3" >"$tmp/q5"
+    [ "$(rdr_read "$tmp/q5" | jq -c '[.[].id]')" = '["F2","F10"]' ] || exit 13
+    # an unreadable body file is an error, not an empty body
+    if rdr_read "$tmp/does-not-exist" >/dev/null 2>&1; then exit 14; fi
+    if rdr_upsert "$tmp/does-not-exist" "$tmp/l" >/dev/null 2>&1; then exit 15; fi
   ) ; rrc=$?
   if [ "$rrc" -eq 0 ]; then pass record_roundtrip; else nope "record_roundtrip: step $rrc"; fi
 
