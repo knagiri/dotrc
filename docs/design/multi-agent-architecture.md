@@ -226,7 +226,7 @@ hook 側では次の 2 つのフィルタを必ず通す。
 
 ### `agent-worktree`（委譲）と `agent-spinoff`（切り出し）
 
-worktree 作成（`<main-top>/.worktrees/<name>`）・`git fetch`・base 解決・`--seed`・`.claude/worktree-seed`（`.agent/worktree-seed` 併用）・`/.delegate/` exclude 登録・`mise exec -C` は両 agent で共通化する（[claude-tmux-worktree.md](claude-tmux-worktree.md)）。
+worktree 作成（`<main-top>/.worktrees/<name>`）・`git fetch`・base 解決・`--seed`・`dotrc.worktreeSeed`（未設定の repo では旧来の `.claude/worktree-seed` / `.agent/worktree-seed`）・`/.delegate/` exclude 登録・`mise exec -C` は両 agent で共通化する（[claude-tmux-worktree.md](claude-tmux-worktree.md)）。
 
 | 項目 | `--agent claude` | `--agent agy` |
 |---|---|---|
