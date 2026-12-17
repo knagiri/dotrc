@@ -241,3 +241,27 @@ rl_set_progress() {
     | if $i == null or .items[$i].pr == null then error("rl_set_progress: \($id) is not a PR item") else . end
     | .items[$i].pr.progress += $pg' <<<"$cur" | rl_write "$p"
 }
+
+# rl_base_name <ref> -- print the branch name a base ref stands for, with
+# `refs/heads/`, `refs/remotes/origin/` and `origin/` stripped, so a base
+# given as `origin/main` and a PR's baseRefName `main` compare equal.
+rl_base_name() {
+  local r="$1"
+  r="${r#refs/heads/}"
+  r="${r#refs/remotes/origin/}"
+  r="${r#origin/}"
+  printf '%s\n' "$r"
+}
+
+# rl_local_record_valid <base> -- true when the local convergence record
+# exists and names the current HEAD and <base> (compared by rl_base_name).
+# A record for another HEAD is stale: a commit after the review was not
+# reviewed. Any error reads as not valid.
+rl_local_record_valid() {
+  local p head
+  p="$(rl_local_record_path)" || return 1
+  [ -f "$p" ] || return 1
+  head="$(git rev-parse --verify -q HEAD)" || return 1
+  jq -e --arg h "$head" --arg b "$(rl_base_name "$1")" \
+    'type == "object" and .head == $h and .base == $b' "$p" >/dev/null 2>&1
+}

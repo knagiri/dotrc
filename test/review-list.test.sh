@@ -150,4 +150,21 @@ before="$(rl "$repo" rl_list)"
 rl "$repo" rl_add_items 'not json' >/dev/null 2>&1
 if [ "$(rl "$repo" rl_list)" = "$before" ]; then pass bad_input_keeps_list; else nope bad_input_keeps_list; fi
 
+# --- base names and the local record ------------------------------------------
+names="$(for r in main origin/main refs/heads/main refs/remotes/origin/main feature/base origin/feature/base; do rl "$repo" rl_base_name "$r"; done | paste -sd' ')"
+if [ "$names" = "main main main main feature/base feature/base" ]; then pass base_name_strips_prefixes; else nope "base_name_strips_prefixes: $names"; fi
+
+rec="$(rl "$repo" rl_local_record_path)"
+if rl "$repo" rl_local_record_valid main; then nope local_record_absent_invalid; else pass local_record_absent_invalid; fi
+jq -n --arg h "$(git -C "$repo" rev-parse HEAD)" '{head: $h, base: "main", approve_gate: "ok"}' >"$rec"
+v1=0; rl "$repo" rl_local_record_valid origin/main || v1=$?
+v2=0; rl "$repo" rl_local_record_valid develop || v2=$?
+git -C "$repo" commit -q --allow-empty -m after-review
+v3=0; rl "$repo" rl_local_record_valid main || v3=$?
+if [ "$v1" = 0 ] && [ "$v2" != 0 ] && [ "$v3" != 0 ]; then
+  pass local_record_valid_head_and_base
+else
+  nope "local_record_valid_head_and_base: same=$v1 other_base=$v2 new_head=$v3"
+fi
+
 exit "$fail"
