@@ -63,6 +63,13 @@ allowed-tools: Bash(agent-worktree *), Bash(agent-stop-bg *), Bash(agent-queue w
   この節は `implement-and-review` が実装役へ転記し、レビュー役へは `pr-review-loop` の `<SCOPE>` 経由で
   届ける（`implement-and-review` 手順 2・手順 4）。
   実例: dotrc/docs/incidents/delegate-escalates-derivable-decisions.md
+- **一般的な外向き・破壊的操作の禁止はプロンプトに書かない。** やってはいけない操作は `gh-*` wrapper・
+  settings の deny・token 権限の仕組みで止める。`## やること（WHAT）` の制約欄や `## 設計（HOW）` に
+  「PR にコメント・reply を投稿しない」「auto-merge の設定を変えない」のような一般的な禁止を書くと、
+  `pr-review-loop` の bot 処置 reply や `implement-and-review` の push 前 auto-merge 無効化など正規の
+  skill 手順と衝突して委譲先が止まる。プロンプトに書く制約は、タスク固有の確定仕様・合意済み文面・
+  編集箇所の限定と、検証方法の注意（「本番に向けて動作確認しない」等）に限る。
+  実例: dotrc/docs/incidents/delegate-generic-prohibition-blocked-review.md
 - **add-only 例外**: 「worktree だけ作って」など、明示的に初期タスクを伴わない要求の
   ときに限り `--` 無しで呼ぶ。判断に迷ったら session 起動を選ぶ。
 - 起動後は fire-and-forget。起動成否の二重検証はしない（重複 session・dir 既存・name 検証は
@@ -148,7 +155,7 @@ allowed-tools: Bash(agent-worktree *), Bash(agent-stop-bg *), Bash(agent-queue w
    implement-and-review を使って以下のタスクを進めてください。
 
    ## やること（WHAT）
-   <目的 / 背景 / 制約 / 期待成果物 を自己完結で>
+   <目的 / 背景 / タスク固有の制約（確定仕様・合意済み文面・編集箇所の限定） / 期待成果物 を自己完結で>
 
    ## 設計（HOW）
    <確定した設計。非自明なら --seed した spec / 実装計画を相対パスで指し、
