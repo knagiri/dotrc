@@ -539,19 +539,19 @@ pc_run() {  # pc_run <bindir>
   PC_DIR="$pcdir" PATH="$pcdir/bin:$PATH" "$1/gh-pr-comments" 42 2>/dev/null
 }
 rm -f "$pcdir"/*.json
-pc_page reviews '[{"id":"PRR_1","author":{"login":"example-bot","__typename":"Bot"},"state":"COMMENTED","body":"r","commit":{"oid":"aaa"},"submittedAt":"2020-01-01T00:00:00Z","updatedAt":"2020-01-01T00:01:00Z"},
+pc_page reviews '[{"id":"PRR_1","author":{"login":"example-bot","__typename":"Bot"},"state":"COMMENTED","body":"r","commit":{"oid":"aaa"},"comments":{"totalCount":3},"submittedAt":"2020-01-01T00:00:00Z","updatedAt":"2020-01-01T00:01:00Z"},
                   {"id":"PRR_2","author":null,"state":"APPROVED","body":"","commit":null,"submittedAt":"2020-01-01T00:02:00Z","updatedAt":"2020-01-01T00:02:00Z"}]' >"$pcdir/reviews-1.json"
 pc_page comments '[{"id":"IC_1","author":{"login":"alice","__typename":"User"},"body":"c","createdAt":"2020-01-01T00:03:00Z","updatedAt":"2020-01-01T00:04:00Z"}]' >"$pcdir/comments-1.json"
 out="$(pc_run "$bindir")"; rc=$?
 # pr_comments_graphql_shape
 if [ "$rc" -eq 0 ] && printf '%s' "$out" | jq -e '
     (keys == ["comments", "reviews"])
-    and (.reviews | map(keys) | all(. == ["author", "body", "commit", "id", "state", "submittedAt", "updatedAt"]))
+    and (.reviews | map(keys) | all(. == ["author", "body", "commentCount", "commit", "id", "state", "submittedAt", "updatedAt"]))
     and (.comments | map(keys) | all(. == ["author", "body", "createdAt", "id", "updatedAt"]))
     and ([.reviews[], .comments[]] | map(.author | keys) | all(. == ["login", "type"]))
     and .reviews[0] == {id: "PRR_1", author: {login: "example-bot", type: "Bot"}, state: "COMMENTED", body: "r",
-                        commit: "aaa", submittedAt: "2020-01-01T00:00:00Z", updatedAt: "2020-01-01T00:01:00Z"}
-    and .reviews[1].author == {login: null, type: null} and .reviews[1].commit == null
+                        commit: "aaa", commentCount: 3, submittedAt: "2020-01-01T00:00:00Z", updatedAt: "2020-01-01T00:01:00Z"}
+    and .reviews[1].author == {login: null, type: null} and .reviews[1].commit == null and .reviews[1].commentCount == 0
     and .comments[0] == {id: "IC_1", author: {login: "alice", type: "User"}, body: "c",
                          createdAt: "2020-01-01T00:03:00Z", updatedAt: "2020-01-01T00:04:00Z"}' >/dev/null; then
   echo "ok: gh-pr-comments prints {reviews, comments} in the GraphQL shape"
