@@ -68,7 +68,7 @@ PR への読み書きは `bin/` の次のラッパーだけで行い、raw な `
 
 | ラッパー | 契約 |
 |---|---|
-| `gh-await-reviews <PR>` | 自動レビューを polling で待ち、現 HEAD 宛の activity だけを数えて `last_activity_at` 等を返す（read-only `gh pr view`） |
+| `gh-await-reviews <PR>` | 現 HEAD の CI（Actions の run）の完了と、HEAD 宛ての activity を出した参加者の完了を polling で待ち、`head` / `ci` / `participants` / `last_activity_at` 等を返す（read-only。待ち方と出力の正典は `bin/gh-await-reviews` のヘッダ） |
 | `gh-list-threads <PR>` | review thread を `isResolved` 付きで、envelope を剥がした配列で返す（read-only な reviewThreads query。未解決は `select(.isResolved == false)` で絞る） |
 | `gh-resolve-thread <id>` | `resolveReviewThread` mutation だけを撃つ |
 | `gh-reply-thread <id> <body-file>` | thread の起点コメントの author が `Bot` のときだけ `addPullRequestReviewThreadReply` を撃つ。thread でない id・引数不備は exit 1、起点が Bot でない thread は exit 2（いずれも mutation 前に拒否）。resolve はしない |
@@ -79,19 +79,20 @@ thread の resolve は reply コメントの投稿とは別物で、`gh-commands
 ## orchestrator ループ
 
 0. **自動レビューの待機と検出**: `gh-await-reviews <PR>` を実行する（内部で polling するので `sleep` は不要）。
-   返る JSON の `head_sha` / `expected` / `observed` / `missing` / `last_activity_at` を保持する。`last_activity_at` を
+   返る JSON の `head` / `ci` / `participants` / `timed_out` / `last_activity_at` を保持する。`last_activity_at` を
    `LAST_SEEN` として記録する（これはイテレーション 1 の分。以降は手順 2.a-0 で毎イテレーション更新する）。
    あわせて `gh pr view <PR> --json baseRefName --jq .baseRefName` を `BASE` として記録する（レビュー役が読む
    diff の base。手順 2.a-0 で `LAST_SEEN` と同時に更新し、手順 3.a で照合する）。取得が失敗または空なら
    収束とせず手順 4（停止・報告）へ（空の `BASE` は 3.a の照合が空同士で一致し、`base=` 付きの収束行を出してしまう）。
-   `observed` / `last_activity_at` は **現 HEAD（`head_sha`）宛の activity だけ**から計算される（review は
-   宛先 commit が HEAD のもの、standalone comment は HEAD commit より新しいもの）。前 commit 宛の review で
-   settle しないので、push 直後に呼んでも新 HEAD 宛の review を待つ。
-   `missing` が非空でも **収束をブロックしない**（bot が無効化されている repo で永久に止まるため）。報告に使うだけ。
-   `expected` が空（= `expected_unknown: true`）でも **「レビュー bot 無し」と断定しない**。Copilot 等の
-   pending review はこの repo の reviewRequests に一切現れないため、`expected` が空でも「bot が無効化
-   されている」のか「bot は居るがまだ何も投稿していないだけ」なのかを区別できないという意味しか持たない。
-   実際に届いた review はレビュー役が `gh-pr-comments` で読む（`reviewer-prompt.md` 手順 2）前提を維持する。
+   `participants` は HEAD に commit status を作った者と、HEAD 宛の review・push 後の comment を出した者
+   （PR の author を除く）で、`last_activity_at` は後者の最新時刻になる。前 commit 宛ての activity は
+   `participants` にも `last_activity_at` にも入らない。細部は `bin/gh-await-reviews` のヘッダを参照する。
+   `head` が `null` のとき（全 poll で PR を読めなかった）は収束とせず手順 4（停止・報告）へ進む。
+   `timed_out: true`（CI が終わらない `ci: timed_out`、参加者が終わらない、PR を読めない `head: null` のいずれかで
+   上限に達した）でも `head` が取れていれば **収束をブロックしない**。報告に使う。
+   `participants` が空でも「レビュー bot 無し」とは限らない（CI の完了後に初めて投稿する reviewer は
+   拾えない）。実際に届いた review はレビュー役が `gh-pr-comments` で読む（`reviewer-prompt.md` 手順 2）
+   前提を維持する。
 1. `owner` / `repo` を取得: `gh repo view --json owner,name --jq '.owner.login + " " + .name'`。
    あわせて過去の修正指示の記録 `PRIOR_FIXES`（手順 2.a-2）と未決の blocker の記録 `OPEN_BLOCKERS`
    （手順 2.a-1.5）を空で始める（いずれも手順 3.a で手順 2 へ戻っても初期化しない）。
@@ -99,7 +100,7 @@ thread の resolve は reply コメントの投稿とは別物で、`gh-commands
 
    a-0. **`LAST_SEEN` の更新**: イテレーション 2 以降は、レビュー役を dispatch する**前**に
       `gh-await-reviews <PR>` を実行し、返る `last_activity_at` を `LAST_SEEN` に代入する
-      （`<DETECTION_REPORT>` も返ってきた最新の内容に差し替える。`BASE` も手順 0 と同じコマンドで読み直す。取得が失敗または空なら収束とせず手順 4（停止・報告）へ）。イテレーション 1 は手順 0 が
+      （`<DETECTION_REPORT>` も返ってきた最新の内容に差し替える。`BASE` も手順 0 と同じコマンドで読み直す。取得が失敗または空、あるいは返った `head` が `null` なら収束とせず手順 4（停止・報告）へ）。イテレーション 1 は手順 0 が
       この待機そのものなので、手順 0 で記録した値をそのまま使い、再実行はしない。
       **更新はイテレーションの開始時に打つ。終了時ではない。** 終了時に打つと、レビュー役が読み終えた
       後に届いたレビューまで「見た」ことにして飲み込み、手順 3.a が取りこぼす。開始時に打てば
@@ -107,11 +108,9 @@ thread の resolve は reply コメントの投稿とは別物で、`gh-commands
       逆に手順 0 でしか打たないと、修正役の push が呼んだ bot の再レビューは必ず `LAST_SEEN` より
       新しくなるので、レビュー役が既に読み終えたレビューに対して手順 3.a が毎回「遅着」と判定し、
       5 回の上限を余計に 1 回消費する。
-      コストは現 HEAD 宛の activity の有無で分かれる: HEAD 宛の activity が既にあり quiet window
-      （既定 30s）を過ぎていればほぼ即 return する。修正役の push 直後は HEAD 宛の activity が届くまで
-      待機し、bot が新 push を review しない設定の repo では timeout（既定 600s）まで伸びうる
-      （`timed_out: true` は収束をブロックしない）。review が一度も無い場合は grace（既定 60s）と
-      floor（既定 90s）の両方を満たすまで 60〜90 秒前後ブロックする（`bin/gh-await-reviews` 参照）。
+      コストは `--since` の有無と CI・参加者の状態で決まる: ここでは `--since` を渡さないので、CI や
+      参加者の状態に関係なく、毎回呼び出しから少なくとも 90 秒（`GH_AWAIT_REVIEWS_SEARCH`）かかる。
+      修正役の push 直後は、これに加えて CI の完了と参加者の完了まで待ち、上限は 600 秒（`timed_out: true` は収束をブロックしない。`bin/gh-await-reviews` 参照）。
 
    a-0.5. **専門レビュー（イテレーション 1 のみ・クロスレビュー優先）**: レビュー役を dispatch する直前に、
       該当する特化専門レビュー 4 観点を **`agent-review-once review` でクロスレビュー実行**する（`AGENT_ROLE_REVIEW`
@@ -176,7 +175,7 @@ thread の resolve は reply コメントの投稿とは別物で、`gh-commands
       返ってきた各 subagent の最終メッセージを、agent 名を見出しにして連結し `<SPECIALIST_FINDINGS>` とする（取捨選択しない）。
 
       **失敗の扱い**: フォールバック先の plugin / subagent も使えない・失敗したときは再 dispatch せず、その観点を
-      落として先へ進む。クロスレビューの失敗・フォールバック・skip のいずれも収束を止めず（手順 0 の `missing` と同じ扱い）、
+      落として先へ進む。クロスレビューの失敗・フォールバック・skip のいずれも収束を止めず（手順 0 の `timed_out` と同じ扱い）、
       5 回の上限にも a-1 の再 dispatch 枠にも数えない。実行した経路（`agent-review-once(<agent>)` かフォールバック）・
       観点・skip / 失敗と理由は記録し、手順 3.b / 4 の最終サマリに載せる。
       `<SPECIALIST_FINDINGS>` には落ちた観点を「（失敗: <観点名>）」と書き、全滅・skip のときは
@@ -301,24 +300,24 @@ thread の resolve は reply コメントの投稿とは別物で、`gh-commands
    a. もう一度 `gh-await-reviews <PR>` を実行する。返った `last_activity_at` が `LAST_SEEN`
       （＝最後のレビュー役を dispatch した地点）より**新しければ、レビュー役が読んだ後に新しい review が
       届いている**。手順 2 に戻る（合計 5 イテレーションの上限は超えない。`LAST_SEEN` は戻り先の手順 2.a-0 で
-      更新される）。返った `head_sha` が、最後のレビュー役を dispatch する前の `gh-await-reviews`（手順 0 / 2.a-0）が
-      返した `head_sha` と違うときも、レビュー役が読んでいない commit があるので同じく手順 2 に戻る（新 HEAD 宛の
+      更新される）。返った `head` が、最後のレビュー役を dispatch する前の `gh-await-reviews`（手順 0 / 2.a-0）が
+      返した `head` と違うときも、レビュー役が読んでいない commit があるので同じく手順 2 に戻る（新 HEAD 宛の
       activity がまだ無いと `last_activity_at` は null のままで、時刻の比較では気づけず、未レビューの HEAD に
-      `approve_gate` 付きの収束行が付くため）。`gh pr view <PR> --json baseRefName --jq .baseRefName` の取得が失敗または空なら、収束とせず手順 4（停止・報告）へ。取得できた値が `BASE` と
+      `approve_gate` 付きの収束行が付くため）。返った `head` が `null` のとき、または `gh pr view <PR> --json baseRefName --jq .baseRefName` の取得が失敗または空なら、収束とせず手順 4（停止・報告）へ。取得できた値が `BASE` と
       違うとき（base が付け替えられた）も同じく手順 2 に戻る（head が同じでも PR の diff が変わり、レビュー役が
       読んだ diff ではなくなるため）。いずれも同じなら b へ進む。上限に達していて手順 2 に戻れないときは、収束とせず手順 4（停止・報告）へ。
    b. **収束の最終サマリ出力**: 全イテレーションの「指摘→対応」（レビュー役の仕分けと修正役の変更）、最後の検出
-      レポート（読んだもの／`missing` だったもの）、手順 2.a-0.5 で dispatch した専門レビュー agent と
+      レポート（`participants` と、終わらなかった参加者）、手順 2.a-0.5 で dispatch した専門レビュー agent と
       skip / 失敗したもの、gate に残した findings（`GATED_CARRYOVER` の累積）、bot の指摘への処置
       （各イテレーションの `pr_dispositions` と修正役の `dispositions_done` / `dispositions_failed`）、
       2 巡目以降で実施した過去修正指示の一次情報検証（`<PRIOR_FIXES>` が空なら未実施の旨）、途中の巡で
       一度でも `OPEN_BLOCKERS` に載った項目とその扱い（解消した巡と根拠、レビュー役が言及しなかった巡）を
       **session の最終メッセージとして出力**する。PR には投稿しない。
-      末尾に、a で得た `head_sha` と `LAST_SEEN`、a で照合した `BASE`、最後のレビュー verdict（2.c でループを
+      末尾に、a で得た `head` と `LAST_SEEN`、a で照合した `BASE`、最後のレビュー verdict（2.c でループを
       抜けた巡のもの）の `approve_gate` を次の形でそのまま書く（`pr-automerge` の入力になる）。
 
       ```
-      収束: head_sha=<head_sha> last_seen=<LAST_SEEN> base=<BASE> approve_gate=<ok|ng:<理由>>
+      収束: head_sha=<head> last_seen=<LAST_SEEN> base=<BASE> approve_gate=<ok|ng:<理由>>
       ```
 
       `LAST_SEEN` が null（HEAD 宛の activity が無かった）のときは `last_seen=null` と書く。
@@ -331,7 +330,7 @@ thread の resolve は reply コメントの投稿とは別物で、`gh-commands
    （却下済み分は `GATED_CARRYOVER`、`blocker: true` の未解決分は `OPEN_BLOCKERS` を参照。レビュー役が
    言及しなかった巡・途中で解消した項目の根拠も載せる）/ 修正役が直さなかった findings（`unfixed`）/
    実行できなかった処置（`dispositions_failed`）/ 議論待ち thread / 最後のレビュー verdict の `ci_status` /
-   最後の検出レポートで `missing` だった reviewer / 手順 2.a-0.5 で dispatch した専門レビュー agent と
+   最後の検出レポートで終わらなかった参加者（`participants` の `done: false`） / 手順 2.a-0.5 で dispatch した専門レビュー agent と
    skip / 失敗したもの / bot の指摘への処置 / 2 巡目以降で実施した過去修正指示の一次情報検証
    （`<PRIOR_FIXES>` が空なら未実施の旨）/ 停止理由・残課題を箇条書きで要約し、
    **session の最終メッセージとして出力**する。収束していないので呼び出し側は `pr-automerge` を呼ばない。

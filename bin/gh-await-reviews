@@ -1,237 +1,260 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# gh-await-reviews <PR#> -- block until the PR's automated reviews have settled,
-# then print a detection report as JSON. Prints the report and exits 0 even on
-# timeout: a missing reviewer is information, not an error.
+# gh-await-reviews <PR#> [--since <ISO8601>] -- wait until the PR's CI has
+# finished and everyone who acted on the current HEAD has gone quiet, then print
+# a report as JSON. Prints the report and exits 0 also when it gives up at the
+# overall cap: a reviewer that never finishes is information, not an error.
 #
-# Waiting and tracking are different problems. We can only *wait* for a reviewer
-# detectable BEFORE it posts. In this repo Copilot's pending review does NOT
-# surface in reviewRequests (measured: empty across the whole pre-arrival window)
-# nor as a check, so today nothing is predictable and `expected` stays empty --
-# the REQ machinery below is kept as a forward-compatible hook. Everyone --
-# Copilot, CodeRabbit, claude, humans -- is knowable only after the fact, so they
-# are *tracked*: any participant other than the PR author who appears in
-# reviews/comments is recorded and resets the quiet timer. No bot/human
-# classification is attempted; gh does not expose is_bot here, and login
-# heuristics are brittle.
+# The rule knows no bot by name and reads no notification text. A bot and a
+# person are told apart nowhere in here; both are "participants".
 #
-# Quiet is measured from real submittedAt/createdAt timestamps rather than from
-# when this script started, so an already-reviewed PR returns immediately.
+# Two lower bounds. Activity older than the activity floor is about an earlier
+# push and is ignored. The floor is the latest of
+#   - --since (the push time a caller recorded), or the HEAD commit's
+#     committedDate when --since is not given,
+#   - the PR's createdAt (a branch pushed before its PR existed gets its first
+#     bot reviews only once the PR is opened), and
+#   - if HEAD moved while waiting, the last poll that still saw the old HEAD (the
+#     push came after it). A review or comment between that poll and the poll
+#     that saw the new HEAD is therefore still counted.
+# The wait base, which the CI and search waits are measured from, is the latest of
+#   - the activity floor,
+#   - when --since is not given, the moment this script started: the commit time
+#     says nothing about when it was pushed, and a push made long after the
+#     commit may have no runs registered yet on the first poll, and
+#   - if HEAD moved while waiting, the moment this script first saw the new HEAD:
+#     the push happened no later than that, and its runs may not be registered
+#     yet.
+# The wait base is what the output reports as base_time.
 #
-# Only activity aimed at the current HEAD counts. Right after a fix push, the
-# PR still carries the previous commit's review, already old enough to pass the
-# quiet window; counting it would settle instantly, and the new commit's review
-# would land minutes later as a "late" review that costs the caller a whole
-# extra review round. So a review counts only when its commit.oid equals
-# headRefOid, and a standalone comment (which carries no commit) only when it
-# is newer than the HEAD commit's committedDate. headRefOid is re-read every
-# poll so a push made while waiting is followed. Presence is judged separately
-# from arrival: a Copilot review on *any* commit means this PR has Copilot, so
-# `expected` stays non-empty until a HEAD-targeted Copilot review arrives or
-# the timeout fires. A repo whose bot does not re-review new pushes therefore
-# waits out the full timeout on every call after a push; the caller treats
-# `timed_out` as information, not as a merge blocker.
+# On each poll, for the current HEAD:
+# 1. CI is the GitHub Actions runs on HEAD (from gh-pr-checks; commit statuses
+#    are not CI here, see 2). Zero runs is not "done": right after a push the
+#    runs are not registered yet, so "0 pending" holds on the first look. CI is
+#    `completed` once at least one run exists and none is unfinished, and `none`
+#    once no run has appeared $ci_absent_s after the wait base. The search for
+#    participants lasts until CI is completed or none, and never less than
+#    $search_s after the wait base, so a repo whose CI finishes at once still
+#    gets that long to show who reviews it. A failing CI does not stop the wait:
+#    the failure and the reviews are fixed together, so both are returned.
+# 2. A participant is anyone other than the PR author who, on HEAD, created a
+#    commit status, or posted / edited a review (on the HEAD commit) or a
+#    standalone comment after the activity floor. Commit-status creators come from
+#    REST, where an app's login ends in `[bot]`; comment authors come from
+#    GraphQL, where it does not. Both are lowercased and stripped of `[bot]`
+#    before they are matched, so one app is one participant.
+# 3. A participant with a commit status on HEAD is done when none of its
+#    statuses (the latest per context) is pending and $status_quiet_s have
+#    passed since its last status update or activity -- a review is often posted
+#    right after the status completes. A participant without one is done after
+#    $quiet_s of silence since its last activity.
+# 4. It returns when the search is over and every participant is done, or at
+#    $timeout_s after it started.
 #
-# An empty `expected` is ambiguous: it can mean "no review bot on this repo" or
-# "a bot is present but hasn't posted anything yet (an unpredictable reviewer
-# may still be booting)". Settling on it right after PR creation is therefore
-# unsound (see $expected_floor_s), and the report carries `expected_unknown` so
-# callers do not read `expected: []` as proof that no bot will review.
+# Output:
+#   {pr, head, base_time, ci, has_failure, participants, timed_out,
+#    waited_seconds, last_activity_at}
+# - head: the HEAD oid that was waited on (null if it could never be read).
+# - base_time: the wait base as ISO-8601 UTC (null if HEAD could never be read).
+# - ci: `none` | `completed` | `timed_out` (the cap hit before CI finished, or
+#   before it could be told that there is none).
+# - has_failure: gh-pr-checks' has_failure on HEAD at the last poll (Actions runs
+#   and commit statuses).
+# - participants: [{login, signal: "status"|"activity", done, last_activity_at}];
+#   signal is `status` when the participant has a commit status on HEAD.
+# - last_activity_at: the newest creation or edit time of a counted review or
+#   comment, over all participants; commit-status times are not included.
+#   null when there is none.
 #
-# Wrapped so the reviewer agent needs no `sleep` grant. Allowlist as
-# `Bash(gh-await-reviews *)`. Requires jq (see bin/list-install.sh).
+# Remembering a HEAD that was already waited on is the caller's job; every call
+# waits afresh.
 #
-# Usage: gh-await-reviews <PR-number>
+# A poll whose gh calls fail, whose CI report is for another HEAD than the PR
+# view (a push landed between the two reads), or whose data cannot be parsed,
+# decides nothing; the next poll tries again, up to the cap. If no poll ever
+# succeeds, the report at the cap has head: null, base_time: null, ci: timed_out.
+#
+# Wrapped so the caller needs no `sleep` grant. Allowlist as
+# `Bash(gh-await-reviews *)`. Requires jq (see bin/list-install.sh). Calls
+# gh-pr-checks and gh-pr-comments next to this file.
+#
+# Usage: gh-await-reviews <PR-number> [--since <ISO8601>]
 
-usage() { echo "usage: gh-await-reviews <PR-number>" >&2; exit "${1:-1}"; }
+usage() { echo "usage: gh-await-reviews <PR-number> [--since <ISO8601>]" >&2; exit "${1:-1}"; }
 
-[ $# -eq 1 ] || usage 1
-case "$1" in -h|--help) usage 0 ;; esac
+case "${1:-}" in -h|--help) usage 0 ;; esac
+[ $# -eq 1 ] || [ $# -eq 3 ] || usage 1
 pr="$1"
 if [[ ! "$pr" =~ ^[0-9]+$ ]]; then
   echo "gh-await-reviews: PR number must be numeric (got: $pr)" >&2
   exit 1
 fi
+since_epoch=""
+if [ $# -eq 3 ]; then
+  [ "$2" = "--since" ] || usage 1
+  if [[ ! "$3" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$ ]] \
+    || ! since_epoch=$(date -u -d "$3" +%s 2>/dev/null); then
+    echo "gh-await-reviews: --since must be an ISO 8601 time (got: $3)" >&2
+    exit 1
+  fi
+fi
 
+num_env() {  # num_env <var> <default> -> the variable's value, which must be a non-negative integer
+  local v="${!1:-$2}"
+  if [[ ! "$v" =~ ^[0-9]+$ ]]; then echo "gh-await-reviews: $1 must be a non-negative integer (got: $v)" >&2; exit 1; fi
+  printf '%s' "$v"
+}
+timeout_s=$(num_env GH_AWAIT_REVIEWS_TIMEOUT 600)         # overall cap
+search_s=$(num_env GH_AWAIT_REVIEWS_SEARCH 90)            # shortest search for participants (N)
+ci_absent_s=$(num_env GH_AWAIT_REVIEWS_CI_ABSENT 90)      # no run by then -> no CI
+quiet_s=$(num_env GH_AWAIT_REVIEWS_QUIET 30)              # silence that ends a participant without a status (Q)
+status_quiet_s=$(num_env GH_AWAIT_REVIEWS_STATUS_QUIET 10) # silence after its statuses complete
+poll_s=$(num_env GH_AWAIT_REVIEWS_POLL 15)
+
+# Tests run on a simulated clock: GH_AWAIT_REVIEWS_CLOCK_FILE holds the current
+# epoch, and a poll's wait advances it instead of sleeping. It only reads and
+# writes that one number.
+clock_file="${GH_AWAIT_REVIEWS_CLOCK_FILE:-}"
+now_epoch() {
+  if [ -n "$clock_file" ]; then
+    local v; v=$(<"$clock_file")
+    [[ "$v" =~ ^[0-9]+$ ]] || { echo "gh-await-reviews: bad clock file value: $v" >&2; exit 1; }
+    printf '%s' "$v"
+  else date -u +%s; fi
+}
+wait_poll() {
+  if [ -n "$clock_file" ]; then printf '%s\n' "$(( $(now_epoch) + poll_s ))" >"$clock_file"
+  else sleep "$poll_s"; fi
+}
+
+here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 # Every gh call goes through gh_mise so the repo's mise-provided env (GH_TOKEN)
 # is loaded even in a non-interactive process; see bin/lib/gh-mise.sh.
-. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/gh-mise.sh"
+. "$here/lib/gh-mise.sh"
 gh_mise_use "$(gh_mise_repo_root)"
 
-timeout_s=${GH_AWAIT_REVIEWS_TIMEOUT:-600}   # overall ceiling
-quiet_s=${GH_AWAIT_REVIEWS_QUIET:-30}        # silence after the last activity
-grace_s=${GH_AWAIT_REVIEWS_GRACE:-60}        # floor when nothing is expected and nothing posted
-poll_s=${GH_AWAIT_REVIEWS_POLL:-15}
-# Floor, measured from the later of PR creation and the HEAD commit's
-# committedDate, below which an empty `expected` may not be settled on. The HEAD
-# commit time is only a proxy for the push (a commit made well before its push
-# already satisfies the floor on arrival), so the HEAD-targeted activity filter
-# described in the header is what actually closes the post-push gap; the floor
-# just keeps a freshly pushed PR from being declared bot-free instantly. As the header comment says, Copilot's pending review never
-# surfaces in reviewRequests in this repo, so an empty `expected` never means
-# "registration hasn't finished" -- it means nothing has been observed *yet*.
-# The floor exists so the script doesn't conclude "no automated review" before
-# an unpredictable reviewer has had a realistic chance to actually post; it
-# does not guarantee `expected` fills in by the time it elapses (Copilot may
-# still stay silent), and once it elapses an empty `expected` is accepted as
-# the best available signal, not proof the ambiguity was resolved.
-#
-# Measured on a PR in another repo (dotrc's own PR history hasn't yet produced
-# one slow enough to exercise this floor): settled at 63s with an empty
-# expected/observed, yet a Copilot review landed shortly after -- i.e. 63s was
-# too short for Copilot to have posted, not evidence reviewRequests was still
-# registering.
-expected_floor_s=${GH_AWAIT_REVIEWS_EXPECTED_FLOOR:-90}
-
-# One gh call per poll. Emits, per line:
-#   CRT<TAB><iso8601>            when the PR was created
-#   HED<TAB><sha>                headRefOid
-#   HDT<TAB><iso8601>            the HEAD commit's committedDate
-#   REQ<TAB><login>              a pending review request (pre-arrival signal)
-#   RVW<TAB><login>              someone other than the author reviewed *some* commit
-#   ACT<TAB><login><TAB><iso8601> a HEAD-targeted review, or a comment newer than
-#                                the HEAD commit, by someone other than the author
-# The HEAD commit is looked up by oid and falls back to the last listed commit.
-# An empty headRefOid / committedDate disables the corresponding filter (fail
-# open to counting everything) rather than dropping every activity.
-snapshot() {
-  gh_mise pr view "$pr" --json author,createdAt,headRefOid,commits,reviewRequests,reviews,comments --jq '
-    .author.login as $a
-    | (.headRefOid // "") as $h
-    | ((.commits // []) | ((map(select(.oid == $h)) | last) // last)) as $hc
-    | (($hc // {}).committedDate // "") as $hd
-    | "CRT\t" + (.createdAt // ""),
-      "HED\t" + $h,
-      "HDT\t" + $hd,
-      ([.reviewRequests[]?.login // empty] | .[] | "REQ\t" + .),
-      ([.reviews[]? | .author.login | select(. != $a)] | unique | .[] | "RVW\t" + .),
-      (([.reviews[]?  | select($h == "" or .commit.oid == $h)
-                      | {l: .author.login, t: .submittedAt}]
-      + [.comments[]? | select($hd == "" or (.createdAt // "") > $hd)
-                      | {l: .author.login, t: .createdAt}])
-       | .[] | select(.l != $a) | "ACT\t" + .l + "\t" + (.t // ""))
-  '
+# One poll's raw material, as four JSON documents on stdout (PR view, CI report,
+# commit statuses on HEAD, reviews and comments). Non-0 if any read fails.
+fetch() {
+  local meta head checks statuses comments
+  meta=$(gh_mise pr view "$pr" --json author,createdAt,headRefOid,commits --jq '
+    (.headRefOid // "") as $h
+    | {author: (.author.login // null), createdAt, head: $h,
+       headDate: (((.commits // []) | ((map(select(.oid == $h)) | last) // last) // {}).committedDate // null)}') \
+    || return 1
+  head=$(printf '%s' "$meta" | jq -r '.head // ""') || return 1
+  if [[ ! "$head" =~ ^[0-9a-f]{7,40}$ ]]; then
+    echo "gh-await-reviews: PR $pr: unexpected head value: $head" >&2
+    return 1
+  fi
+  checks=$("$here/gh-pr-checks" "$pr") || return 1
+  # The CI report must be for the HEAD this poll reads; a push between the two
+  # reads makes the poll decide nothing.
+  [ "$(printf '%s' "$checks" | jq -r '.sha // ""')" = "$head" ] || {
+    echo "gh-await-reviews: PR $pr: CI report is for another HEAD than $head" >&2
+    return 1
+  }
+  statuses=$(gh_mise api "repos/{owner}/{repo}/commits/$head/statuses?per_page=100" --paginate \
+    --jq '[.[] | {id, context, state, creator: (.creator.login // null), updated_at}]' \
+    | jq -cs 'add // []') || return 1
+  comments=$("$here/gh-pr-comments" "$pr") || return 1
+  printf '%s\n%s\n%s\n%s\n' "$meta" "$checks" "$statuses" "$comments"
 }
 
-started=$(date -u +%s)
-expect_copilot=0
-copilot_at=""
-created_at=""
-head_sha=""
-head_at=""
-last_ts=""
-observed=""   # "<login><TAB><ts>" per line, may repeat a login
-
-# jq builds the report so logins and timestamps get escaped properly and the
-# observed list is deduplicated (latest timestamp wins per login).
-emit() {  # $1 = settled|timed_out
-  printf '%s' "$observed" | jq -Rsc \
-    --argjson pr "$pr" \
-    --arg status "$1" \
-    --argjson waited "$(( $(date -u +%s) - started ))" \
-    --argjson expect_copilot "$expect_copilot" \
-    --arg copilot_at "$copilot_at" \
-    --arg head_sha "$head_sha" '
-    (split("\n") | map(select(. != "") | split("\t") | {login: .[0], at: .[1]})
-      | group_by(.login) | map(max_by(.at))) as $observed
-    | (if $expect_copilot == 1
-       then [{name: "copilot", signal: "review_request",
-              arrived: ($copilot_at != ""),
-              at: (if $copilot_at == "" then null else $copilot_at end)}]
-       else [] end) as $expected
+# Judges one poll. Reads the four documents from fetch on stdin; prints the
+# report with an extra `done` key.
+judge() {  # judge <now> <head_seen_epoch|""> <started> <act_floor_epoch|"">
+  jq -n --argjson pr "$pr" --argjson now "$1" --arg head_seen "$2" --argjson started "$3" --arg act_floor "$4" \
+    --arg since "$since_epoch" --argjson search "$search_s" --argjson ci_absent "$ci_absent_s" \
+    --argjson quiet "$quiet_s" --argjson status_quiet "$status_quiet_s" '
+    # GitHub timestamps are second-precision UTC; drop any fraction before parsing.
+    # An unparseable value reads as null and is ignored rather than aborting.
+    def ep: if type == "string" then (try (sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch null) else null end;
+    def iso: if . == null then null else todateiso8601 end;
+    def norm: if . == null then null else ascii_downcase | sub("\\[bot\\]$"; "") end;
+    input as $meta | input as $checks | input as $statuses | input as $comments
+    | ($meta.author | norm) as $author
+    | ($meta.head) as $head
+    | ([ (if $since != "" then ($since | tonumber) else ($meta.headDate | ep) end),
+         ($meta.createdAt | ep),
+         (if $act_floor != "" then ($act_floor | tonumber) else null end) ]
+       | map(select(. != null)) | max // $now) as $act_base
+    | ([ $act_base, (if $head_seen != "" then ($head_seen | tonumber) else null end),
+         (if $since == "" then $started else null end) ]
+       | map(select(. != null)) | max) as $wait_base
+    # CI: Actions runs only (fetch has checked the report is on this HEAD).
+    | ([$checks.checks[]? | select(.source == "actions")]) as $runs
+    | (if ($runs | length) == 0
+       then (if $now - $wait_base >= $ci_absent then "none" else "waiting" end)
+       elif any($runs[]; .status != "completed") then "pending"
+       else "completed" end) as $ci
+    | (($ci == "none" or $ci == "completed") and $now - $wait_base >= $search) as $searched
+    # Activity on HEAD by anyone but the PR author, newer than the base time.
+    | ([ ($comments.reviews[]? | select(.commit == $head)
+          | {login: .author.login, t: ([.submittedAt, .updatedAt] | map(ep) | max)}),
+         ($comments.comments[]?
+          | {login: .author.login, t: ([.createdAt, .updatedAt] | map(ep) | max)}) ]
+       | map(select(.login != null and (.login | norm) != $author and .t != null and .t >= $act_base))) as $acts
+    # Commit statuses on HEAD by anyone but the PR author; the latest per context decides.
+    | ([$statuses[]? | select(.creator != null and (.creator | norm) != $author)]) as $sts
+    | ([$acts[].login] + [$sts[].creator] | map(norm) | unique) as $keys
+    | [ $keys[] as $k
+        | ([$acts[] | select((.login | norm) == $k)]) as $a
+        | ([$sts[] | select((.creator | norm) == $k)]) as $s
+        | ($a | map(.t) | max) as $alast
+        | (if ($s | length) > 0
+           then ($s | group_by(.context) | map(max_by([(.updated_at | ep // 0), (.id // 0)]))
+                 | any(.[]; .state == "pending")) as $pending
+                | ([$alast, ($s | map(.updated_at | ep) | max)] | map(select(. != null)) | max) as $last
+                | {signal: "status", done: (($pending | not) and ($last == null or $now - $last >= $status_quiet))}
+           else {signal: "activity", done: ($now - $alast >= $quiet)} end) as $j
+        | {login: (($a[0].login) // $k), signal: $j.signal, done: $j.done, last_activity_at: ($alast | iso)} ] as $participants
+    | ($now - $started) as $waited
     | {pr: $pr,
-       head_sha: (if $head_sha == "" then null else $head_sha end),
-       settled: ($status == "settled"),
-       timed_out: ($status == "timed_out"),
+       head: (if $head == "" then null else $head end),
+       base_time: ($wait_base | iso),
+       ci: (if $ci == "none" or $ci == "completed" then $ci else "timed_out" end),
+       has_failure: ($checks.has_failure // false),
+       participants: $participants,
+       timed_out: false,
        waited_seconds: $waited,
-       expected: $expected,
-       expected_unknown: (($expected | length) == 0),
-       observed: $observed,
-       missing: [$expected[] | select(.arrived | not) | .name],
-       last_activity_at: (($observed | map(.at) | max) // null)}
-  '
+       last_activity_at: ($acts | map(.t) | max | iso),
+       done: ($searched and all($participants[]; .done))}'
 }
 
-# False while an empty `expected` is still too fresh to be believed. Fails open
-# (settle allowed) when the PR age is unknown, so a parse failure cannot hang
-# the caller.
-#
-# created_epoch is resolved into a plain variable *before* the arithmetic
-# comparison below. Inlining `$(date ... "$created_at" +%s)` directly inside
-# `$(( ))` is a trap: under `set -euo pipefail`, an unparseable created_at
-# makes `date` fail and print nothing, so the arithmetic expression becomes
-# `now - ` -- a bash *expansion* error, which is fatal even in a subshell-free
-# context and kills the whole script before it ever prints the JSON report
-# (violates the "prints and exits 0 even on timeout/error" contract at the
-# top of this file). Resolving to a variable first lets us `return 0` (fail
-# open) on a bad parse instead of crashing.
-#
-# (The same inline-date trap applies to the quiet-window check in the main
-# loop below -- see the comment there instead of duplicating it here.)
-expected_settled() {
-  [ "$expect_copilot" -eq 0 ] || return 0
-  local created_epoch="" head_epoch="" base_epoch
-  if [ -n "$created_at" ]; then
-    created_epoch=$(date -u -d "$created_at" +%s 2>/dev/null) || created_epoch=""
-  fi
-  if [ -n "$head_at" ]; then
-    head_epoch=$(date -u -d "$head_at" +%s 2>/dev/null) || head_epoch=""
-  fi
-  # Whichever of the two parsed; the later one when both did.
-  base_epoch=${created_epoch:-$head_epoch}
-  if [ -n "$head_epoch" ] && [ "$head_epoch" -gt "$base_epoch" ]; then
-    base_epoch=$head_epoch
-  fi
-  [ -n "$base_epoch" ] || return 0
-  [ $(( now - base_epoch )) -ge "$expected_floor_s" ]
-}
-
+started=$(now_epoch)
+head_seen=""     # when a HEAD change was first seen, as epoch
+act_floor=""     # when the previous HEAD was last seen, as epoch (the push came after)
+last_poll=""     # the last successful poll, as epoch
+prev_head=""
+report=""
 while :; do
-  observed=""
-  head_sha=""
-  head_at=""
-  while IFS=$'\t' read -r kind login ts; do
-    case "$kind" in
-      CRT) created_at="$login" ;;
-      HED) head_sha="$login" ;;
-      HDT) head_at="$login" ;;
-      REQ|RVW) case "$login" in *[Cc]opilot*) expect_copilot=1 ;; esac ;;
-      ACT) observed+="$login"$'\t'"$ts"$'\n' ;;
-    esac
-  done < <(snapshot)
-
-  # A copilot review that already landed proves copilot was expected, even
-  # though the review request has since disappeared from reviewRequests. RVW
-  # above covers reviews on earlier commits; copilot_at below is HEAD-only.
-  copilot_at=$(printf '%s' "$observed" | awk -F'\t' 'tolower($1) ~ /copilot/ {print $2}' | sort | tail -n1)
-  if [ -n "$copilot_at" ]; then expect_copilot=1; fi
-
-  # ISO-8601 UTC sorts lexicographically, so plain sort finds the newest.
-  last_ts=$(printf '%s' "$observed" | cut -f2 | grep -v '^$' | sort | tail -n1 || true)
-
-  now=$(date -u +%s)
-  waited=$(( now - started ))
-
-  if [ "$expect_copilot" -eq 0 ] && [ -z "$last_ts" ]; then
-    # Nothing predicted and nobody has spoken. Don't conclude "no automated
-    # review" instantly -- an unpredictable reviewer may still be booting.
-    if [ "$waited" -ge "$grace_s" ] && expected_settled; then emit settled; exit 0; fi
-  elif [ "$expect_copilot" -eq 0 ] || [ -n "$copilot_at" ]; then
-    # Everything we can wait for has arrived; wait out the quiet window so a
-    # reviewer that posts a summary first and inline comments second is caught.
-    #
-    # last_ts is resolved to last_epoch first, not inlined in `$(( ))` -- see
-    # the comment above expected_settled() for why inlining `date` here would
-    # be fatal under `set -euo pipefail` on a bad parse. Fails open (quiet
-    # window treated as elapsed) so an unparseable timestamp still reaches
-    # `emit` instead of crashing before any JSON is printed.
-    last_epoch=$(date -u -d "$last_ts" +%s 2>/dev/null) || last_epoch=""
-    if { [ -z "$last_epoch" ] || [ $(( now - last_epoch )) -ge "$quiet_s" ]; } && expected_settled; then
-      emit settled; exit 0
+  now=$(now_epoch)
+  if raw=$(fetch) \
+    && head=$(printf '%s\n' "$raw" | jq -rn 'input.head') \
+    && new_seen="$head_seen" && new_floor="$act_floor" \
+    && { if [ -n "$prev_head" ] && [ "$head" != "$prev_head" ]; then new_seen="$now"; new_floor="$last_poll"; fi; } \
+    && new_report=$(printf '%s\n' "$raw" | judge "$now" "$new_seen" "$started" "$new_floor") \
+    && is_done=$(printf '%s' "$new_report" | jq -r '.done'); then
+    prev_head="$head" head_seen="$new_seen" act_floor="$new_floor" last_poll="$now" report="$new_report"
+    if [ "$is_done" = true ]; then
+      printf '%s' "$report" | jq 'del(.done)'
+      exit 0
     fi
+  else
+    echo "gh-await-reviews: a read or parse for PR $pr failed; retrying on the next poll" >&2
   fi
-
-  if [ "$waited" -ge "$timeout_s" ]; then emit timed_out; exit 0; fi
-  sleep "$poll_s"
+  if [ $(( now - started )) -ge "$timeout_s" ]; then
+    if [ -n "$report" ]; then
+      printf '%s' "$report" | jq --argjson w "$(( now - started ))" \
+        'del(.done) | .timed_out = true | .waited_seconds = $w'
+    else
+      jq -n --argjson pr "$pr" --argjson w "$(( now - started ))" \
+        '{pr: $pr, head: null, base_time: null, ci: "timed_out", has_failure: false, participants: [],
+          timed_out: true, waited_seconds: $w, last_activity_at: null}'
+    fi
+    exit 0
+  fi
+  wait_poll
 done
