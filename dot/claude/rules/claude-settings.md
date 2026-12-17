@@ -89,7 +89,7 @@ permission rule の置き場所は 3 つあり、伝播の経路がそれぞれ�
 
 | 置き場所 | 伝播経路 | 何を置くか |
 |---|---|---|
-| `~/.claude/settings.json`（共通元は dotrc の `dot/claude/settings.json`） | `bin/dotrc-settings-sync` により、main checkout の共通設定とマシンローカルの overlay から実ファイルとして生成される（[dotrc-deploy.md](./dotrc-deploy.md) §2〜§3）。`dot/claude/settings.json` を直接編集しても（linked worktree を含む）、`bin/deploy.sh`・`bin/dotrc-settings-sync` または main working tree の既定ブランチでの `githooks/post-merge` による同期まで live には反映されない | 複数 repo で使う共通設定 |
+| `~/.claude/settings.json`（共通元は dotrc の `dot/claude/settings.json`） | `bin/dotrc-settings-sync` により、main checkout の共通設定とマシンローカルの overlay から実ファイルとして生成される（[dotrc-deploy.md](./dotrc-deploy.md) §2〜§3）。`dot/claude/settings.json` を編集しても、`bin/deploy.sh`・`bin/dotrc-settings-sync` または main working tree の既定ブランチでの `githooks/post-merge` による同期まで live には反映されない。`bin/deploy.sh` と `--repo` 無しの `bin/dotrc-settings-sync` は main checkout しか読まないため、linked worktree での編集は main checkout へ統合して同期するまで live に反映されない | 複数 repo で使う共通設定 |
 | `<repo>/.claude/settings.json` | **repo の git 管理下**。branch を checkout すれば載る | repo 固有で、worktree へ伝播させたいもの |
 | `<repo>/.claude/settings.local.json` | 管理外 | その checkout 限りの一時的なもの |
 
