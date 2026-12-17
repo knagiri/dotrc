@@ -532,7 +532,7 @@ try_mutant sort_only_after_four -e 's/\[ "\$pushes" -ge "\$MAX_PUSHES" \] && sor
 try_mutant local_record_not_checked -e 's/if ! rl_local_record_valid "\$base"; then/if false; then/'
 try_mutant no_change_not_stopped -e "s/'.last != null and .last.head == \$h and/'false and/"
 try_mutant cancelled_not_counted -e 's/and .conclusion == "cancelled" and (.superseded | not)/and false/'
-try_mutant long_thread_not_left -e 's/(.comments.nodes | length) >= 30 or //'
+try_mutant long_thread_not_left -e 's/select((.comments.nodes | length) >= 30$/select((.comments.nodes | length) >= 100000/'
 try_mutant own_reply_counted_as_person -e 's/elif (.id | IN(\$replied\[\])) and/elif false and/'
 try_mutant push_during_wait_ignored -e 's/\[ "\$head" = "\$aw_head" \] \\/true \\/'
 try_mutant human_thread_not_left -e 's/(.pr.id | IN(\$people\[\]) | not)/true/'
