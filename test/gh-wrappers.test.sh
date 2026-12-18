@@ -540,7 +540,8 @@ pc_run() {  # pc_run <bindir>
 }
 rm -f "$pcdir"/*.json
 pc_page reviews '[{"id":"PRR_1","author":{"login":"example-bot","__typename":"Bot"},"state":"COMMENTED","body":"r","commit":{"oid":"aaa"},"comments":{"totalCount":3},"submittedAt":"2020-01-01T00:00:00Z","updatedAt":"2020-01-01T00:01:00Z"},
-                  {"id":"PRR_2","author":null,"state":"APPROVED","body":"","commit":null,"submittedAt":"2020-01-01T00:02:00Z","updatedAt":"2020-01-01T00:02:00Z"}]' >"$pcdir/reviews-1.json"
+                  {"id":"PRR_2","author":null,"state":"APPROVED","body":"","commit":null,"submittedAt":"2020-01-01T00:02:00Z","updatedAt":"2020-01-01T00:02:00Z"},
+                  {"id":"PRR_3","author":null,"state":"APPROVED","body":"","commit":null,"comments":{"totalCount":0},"submittedAt":"2020-01-01T00:02:00Z","updatedAt":"2020-01-01T00:02:00Z"}]' >"$pcdir/reviews-1.json"
 pc_page comments '[{"id":"IC_1","author":{"login":"alice","__typename":"User"},"body":"c","createdAt":"2020-01-01T00:03:00Z","updatedAt":"2020-01-01T00:04:00Z"}]' >"$pcdir/comments-1.json"
 out="$(pc_run "$bindir")"; rc=$?
 # pr_comments_graphql_shape
@@ -551,7 +552,8 @@ if [ "$rc" -eq 0 ] && printf '%s' "$out" | jq -e '
     and ([.reviews[], .comments[]] | map(.author | keys) | all(. == ["login", "type"]))
     and .reviews[0] == {id: "PRR_1", author: {login: "example-bot", type: "Bot"}, state: "COMMENTED", body: "r",
                         commit: "aaa", commentCount: 3, submittedAt: "2020-01-01T00:00:00Z", updatedAt: "2020-01-01T00:01:00Z"}
-    and .reviews[1].author == {login: null, type: null} and .reviews[1].commit == null and .reviews[1].commentCount == 0
+    and .reviews[1].author == {login: null, type: null} and .reviews[1].commit == null and .reviews[1].commentCount == null
+    and ([.reviews[] | select(.id == "PRR_3")] | .[0].commentCount == 0)
     and .comments[0] == {id: "IC_1", author: {login: "alice", type: "User"}, body: "c",
                          createdAt: "2020-01-01T00:03:00Z", updatedAt: "2020-01-01T00:04:00Z"}' >/dev/null; then
   echo "ok: gh-pr-comments prints {reviews, comments} in the GraphQL shape"

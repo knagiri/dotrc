@@ -19,7 +19,9 @@ set -euo pipefail
 #   none).
 # - commentCount is the number of inline (thread) comments made in that review
 #   (GraphQL `comments { totalCount }`); a review that only has a body or a
-#   state, such as an approval, has 0.
+#   state, such as an approval, has 0. null when the count could not be read
+#   (it is not turned into 0, so a caller never takes an unread count as "no
+#   inline comments").
 # - updatedAt moves when a body is edited (a walkthrough rewritten on each push),
 #   so "newer than T" questions should use it, not createdAt / submittedAt alone.
 #
@@ -68,7 +70,7 @@ reviews="$(gh_mise api graphql \
   --jq '[.data.repository.pullRequest.reviews.nodes[]
          | {id, author: {login: (.author.login // null), type: (.author.__typename // null)},
             state, body, commit: (.commit.oid // null),
-            commentCount: (.comments.totalCount // 0), submittedAt, updatedAt}]')"
+            commentCount: (.comments.totalCount // null), submittedAt, updatedAt}]')"
 
 comments="$(gh_mise api graphql \
   -f query='query($owner:String!,$repo:String!,$pr:Int!,$endCursor:String){
