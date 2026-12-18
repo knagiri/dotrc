@@ -57,8 +57,11 @@ set -euo pipefail
 #
 # Exit code: 0 every item that could be handled is finished (nothing to do and
 #   human_left items count as finished) / 2 at least one step failed; run again
-#   to continue from there / 1 bad arguments, a list that cannot be read or
-#   written, or a checkout where gh cannot be set up (nothing sent).
+#   to continue from there / 1 either (a) before anything is sent: bad
+#   arguments, a list that cannot be read or written, or a checkout where gh
+#   cannot be set up (nothing sent), or (b) in the middle of the run: recording
+#   a step's progress failed after its API call succeeded (what was sent is in
+#   the report on stdout; running again may repeat it).
 #
 # Usage: review-dispose <PR-number>
 

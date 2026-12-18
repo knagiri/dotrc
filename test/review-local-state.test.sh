@@ -398,6 +398,62 @@ else
   nope "draft_copied_to_io_dir: $d"
 fi
 
+# --- more than one JSON value in an output file is an API / tool failure ----------------
+new_repo two-values
+act="$(rls start --base main)"
+rev "$NOTHING$NOTHING"; tv1="$(f .action)/$(f .review)/$(in_f .retry.attempt)"
+rev "$NOTHING"; tv2="$(f .action)"
+if [ "$tv1" = run_reviewer/1/1 ] && [ "$tv2" = converged ]; then pass reviewer_two_values_restarts
+else nope "reviewer_two_values_restarts: first=$tv1 then=$tv2"; fi
+new_repo fixer-two-values
+act="$(rls start --base main)"; rev "$NEW_FIX"
+o="$(f .output)"; git -C "$repo" commit -q --allow-empty -m fix
+printf '%s%s' '{"fixed":["F1"],"unfixed":[]}' '{"fixed":[],"unfixed":[]}' >"$o"
+act="$(rls fixer-done "$o")" ; ftv_rc=$?
+if [ "$ftv_rc" = 0 ] && is fixer_two_values_counts_as_failure run_reviewer 2 && [ "$(state_of F1)" = to_fix ]; then pass fixer_two_values_counts_as_failure
+else nope "fixer_two_values_counts_as_failure: rc=$ftv_rc act=$act"; fi
+
+# --- narrowed review keeps a security item for the fixer -----------------------------------
+new_repo narrow-security
+act="$(rls start --base main --narrow)"
+rev "$(out_with "$(new_item to_fix high security)")"
+if is narrow_keeps_security_to_fix run_fixer 1; then pass narrow_keeps_security_to_fix; fi
+new_repo narrow-security-3
+act="$(rls start --base main)"
+rev "$NEW_FIX_OTHER"; fix_all
+rev "$NEW_FIX_OTHER"; fix_all
+rev "$(out_with "$(new_item to_fix high security)")"
+if is narrow_from_review_3_keeps_security run_fixer 3; then pass narrow_from_review_3_keeps_security; fi
+
+# --- approve_gate forms ------------------------------------------------------------------
+gate_ok=1; gi=0
+for pair in 'ok|ok' 'ng:no_tests|ng:no_tests' 'ng:a=b|ng:判定なし' 'ng:|ng:判定なし' 'ng:a b|ng:判定なし'; do
+  want="${pair#*|}"; g="${pair%%|*}"
+  gi=$((gi + 1)); new_repo "gate$gi"
+  act="$(rls start --base main)"
+  rev "$(jq -cn --arg g "$g" '{approve_gate: $g, changes: [], new_items: []}')"
+  got="$(jq -r .approve_gate "$(rl rl_local_record_path)" 2>/dev/null)"
+  [ "$got" = "$want" ] || { nope "approve_gate ($g): want $want got $got"; gate_ok=0; }
+done
+[ "$gate_ok" = 1 ] && pass approve_gate_forms
+
+# --- a wrong-shaped output three times stops; it shares the budget with API failures ------
+BADSHAPE='{"approve_gate":"ok","changes":{"id":"F1"}}'
+new_repo shape-budget
+act="$(rls start --base main)"
+rev "$BADSHAPE"; sb1="$(f .action)"
+rev "$BADSHAPE"; sb2="$(f .action)"
+rev "$BADSHAPE"; sb3="$(f .action)"
+if [ "$sb1" = run_reviewer ] && [ "$sb2" = run_reviewer ] && [ "$sb3" = stop ]; then pass wrong_shape_three_times_stops
+else nope "wrong_shape_three_times_stops: $sb1 $sb2 $sb3"; fi
+new_repo shape-mixed-budget
+act="$(rls start --base main)"
+rev_fail; sm1="$(f .action)"
+rev "$BADSHAPE"; sm2="$(f .action)"
+rev "$BADSHAPE"; sm3="$(f .action)"
+if [ "$sm1" = run_reviewer ] && [ "$sm2" = run_reviewer ] && [ "$sm3" = stop ]; then pass api_failure_and_wrong_shape_share_budget
+else nope "api_failure_and_wrong_shape_share_budget: $sm1 $sm2 $sm3"; fi
+
 # --- out of order calls change nothing ----------------------------------------------
 new_repo order
 rc=0; rls reviewer-done "$tmp/none.json" >/dev/null 2>&1 || rc=$?

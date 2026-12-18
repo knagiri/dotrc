@@ -34,19 +34,21 @@
 # still counted, and an approval of an older head did not see the current diff,
 # so it is counted too.
 #
-# Returns 1 with a message on stderr when the input is not the expected JSON.
+# Returns 1 with a message on stderr when the input is not exactly one JSON
+# object of the expected shape (empty input and several values included).
 rp_last_seen() {
   local author="${1:-}" head="${2:-}"
   [ -n "$author" ] || { echo "review-pr: rp_last_seen needs the PR author" >&2; return 1; }
-  jq -c --arg author "$author" --arg head "$head" '
+  jq -cn --arg author "$author" --arg head "$head" '
     def norm: (. // "") | ascii_downcase | sub("\\[bot\\]$"; "");
     def theirs: ((.author.login // null) == null) or ((.author.login | norm) != ($author | norm));
     def ts(a; b): [a, b] | map(select(. != null)) | max;
     def approval_for_head:
       $head != "" and .state == "APPROVED"
       and .commit == $head and .commentCount == 0;
-    ( [ (.reviews[]  | select(theirs and (approval_for_head | not)) | ts(.submittedAt; .updatedAt)),
-        (.comments[] | select(theirs)                               | ts(.createdAt; .updatedAt)) ]
-      | map(select(. != null)) | max ) // null
+    ([inputs] | if length == 1 then .[0] else error("expected one JSON value") end) as $d
+    | ( [ ($d.reviews[]  | select(theirs and (approval_for_head | not)) | ts(.submittedAt; .updatedAt)),
+          ($d.comments[] | select(theirs)                               | ts(.createdAt; .updatedAt)) ]
+        | map(select(. != null)) | max ) // null
   ' || { echo "review-pr: rp_last_seen could not read the comments JSON" >&2; return 1; }
 }

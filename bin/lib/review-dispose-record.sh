@@ -116,7 +116,7 @@ rdr_upsert() {
     ($new | lines | map({id: rid, line: .}) | map(select(.id != null))) as $n
     | ($old | lines | map({id: rid, line: .}) | map(select(.id != null))
        | map(select(.id as $i | ($n | map(.id) | index($i)) == null))) as $o
-    | ($o + $n) | sort_by(.id | num) | map(.line) | join("\n")')"
+    | ($o + $n) | sort_by(.id | num) | map(.line) | join("\n")')" || return 1
   block="$RDR_BEGIN"$'\n'"$RDR_HEADING"$'\n\n'"$merged"$'\n'"$RDR_END"
   if [ "$rdr_has" = 1 ]; then
     printf '%s%s%s' "$rdr_pre" "$block" "$rdr_post"

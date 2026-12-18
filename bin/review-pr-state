@@ -95,6 +95,11 @@ set -euo pipefail
 #          did not report `none`)                           -> stop (the same
 #                                                              HEAD is not
 #                                                              waited on again)
+#        the wait on this head timed out with a participant
+#          that was not done (state await)                  -> stop (no
+#                                                              convergence
+#                                                              on a bot that
+#                                                              did not finish)
 #        CI failing with nothing left to do                 -> stop
 #        mergeable not MERGEABLE                            -> stop
 #        local HEAD is not the PR's head                    -> stop
@@ -108,9 +113,10 @@ set -euo pipefail
 #      dispositions left the PR as it was (a CI failure unrelated to the PR,
 #      a disposition failing each time) -> stop.
 #      CI here is the Actions runs on the head read now (gh-pr-checks), so a
-#      run that finished after a wait timed out counts; `none` (no run at all)
-#      is taken only from the wait on this head. A failing commit status also
-#      counts as a CI failure (gh-pr-checks' rules).
+#      run that finished after a wait timed out counts, and so does a commit
+#      status that is still pending; `none` (no run at all) is taken only from
+#      the wait on this head. A failing commit status also counts as a CI
+#      failure (gh-pr-checks' rules).
 #   converged writes the PR convergence record (rl_pr_record_path)
 #     {pr, head, base, last_seen, approve_gate}
 #   with base the PR's baseRefName, last_seen from rp_last_seen (no approval
@@ -119,7 +125,7 @@ set -euo pipefail
 #   record exists only for a head that met every condition above.
 #
 # State: <rl_dir>/pr-state-<PR>.json
-#   {pr, pushes, await: {head, ci} | null,
+#   {pr, pushes, await: {head, ci, timed_out, open} | null,
 #    last: {head, action, unprocessed, signature} | null}
 # plus the files of bin/lib/review-list.sh (list, records, waited-head) and
 # push.json of bin/review-push. They live in the git dir of the worktree.
@@ -257,7 +263,9 @@ if [ "$waited" != "$head" ]; then
   printf '%s\n' "$aw_head" >"$waited_path.tmp" && mv -f "$waited_path.tmp" "$waited_path" \
     || die 3 "cannot write $waited_path"
   st="$(jq -c --arg h "$aw_head" --arg ci "$(jq -r '.ci // ""' <<<"$aw")" \
-    '.await = {head: $h, ci: $ci}' <<<"$st")"
+    --argjson to "$(jq -c '(.timed_out // false) == true' <<<"$aw")" \
+    --argjson open "$(jq -c '[(.participants // [])[] | select(.done != true)] | length' <<<"$aw")" \
+    '.await = {head: $h, ci: $ci, timed_out: $to, open: $open}' <<<"$st")"
   save_state
   read_pr
   [ "$head" = "$aw_head" ] \
@@ -421,7 +429,8 @@ facts="$(jq -n --slurpfile lf "$tmp/list.json" --slurpfile tf "$tmp/threads.json
      unprocessed: ($left | length),
      signature: ($left | map({id, state, updatedAt: (.pr.updatedAt // null), progress: (.pr.progress // null)}) | sort_by(.id)),
      runs: ($runs | length),
-     ci_pending: any($runs[]; .status != "completed"),
+     ci_pending: (any($runs[]; .status != "completed")
+                  or any($k.checks[]; .source == "status" and .status == "pending")),
      failures: ($run_fail + $status_fail),
      cancelled: $cancelled}')" || die 1 "cannot evaluate the list and the checks"
 f() { jq -r ".$1" <<<"$facts"; }
@@ -430,10 +439,12 @@ sig="$(jq -c '.signature' <<<"$facts")"
 ci_failures=$(( $(f failures) + $(f cancelled) ))
 ci_done=false ci_none=false
 if [ "$(f runs)" -gt 0 ]; then
-  [ "$(f ci_pending)" = true ] || ci_done=true
+  ci_done=true
 elif jq -e --arg h "$head" '.await != null and .await.head == $h and .await.ci == "none"' <<<"$st" >/dev/null; then
   ci_done=true ci_none=true
 fi
+# A run or commit status still pending is not done, whether or not Actions runs exist.
+[ "$(f ci_pending)" != true ] || ci_done=false
 
 # no_change_check -- stop when the previous round got nowhere.
 no_change_check() {
@@ -466,6 +477,9 @@ if [ "$(f dispose)" -gt 0 ]; then
 fi
 if [ "$ci_done" != true ]; then
   emit stop "CI が完了していない（この HEAD では待ち直さない）"
+fi
+if jq -e --arg h "$head" '.await != null and .await.head == $h and .await.timed_out == true and (.await.open // 0) > 0' <<<"$st" >/dev/null; then
+  emit stop "bot の review の待機が時間切れになり、done でない participant が $(jq -r '.await.open' <<<"$st") 件残っている（この HEAD では待ち直さない）"
 fi
 if [ "$ci_failures" -gt 0 ]; then
   emit stop "CI が失敗しているが、未処置の項目が無い（コードの修正では直らないと仕分けられた等）"

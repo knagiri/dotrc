@@ -40,6 +40,8 @@ if [ "$1 $2 $4" = "pr view --json" ] && [ "$5" = body ]; then
 fi
 if [ "$1 $2 $4 $5" = "pr view --json author" ]; then
   echo "gh $*" >>"$STUB/log"
+  [ ! -e "$STUB/fail-author" ] || exit 1
+  if [ -e "$STUB/empty-author" ]; then echo ""; exit 0; fi
   echo "Example-Author"
   exit 0
 fi
@@ -73,6 +75,8 @@ cat >"$stub/gh-resolve-thread" <<'EOF'
 #!/usr/bin/env bash
 [ ! -e "$STUB/fail-resolve" ] || { echo "resolve boom" >&2; exit 1; }
 printf 'resolve|%s\n' "$1" >>"$STUB/log"
+# lock-after-resolve names a directory made read-only once a resolve succeeded
+[ ! -e "$STUB/lock-after-resolve" ] || chmod a-w "$(cat "$STUB/lock-after-resolve")"
 EOF
 cat >"$stub/gh-pr-edit-body" <<'EOF'
 #!/usr/bin/env bash
@@ -87,6 +91,7 @@ cp "${@: -1}" "$STUB/last-issue-body" 2>/dev/null || true
 n="$(grep -c '^issue|' "$STUB/log")"
 url="https://github.com/example-org/example-issues/issues/9$n"
 if [ -e "$STUB/issue-exit" ]; then echo "issue boom" >&2; exit "$(cat "$STUB/issue-exit")"; fi
+if [ -e "$STUB/issue-exit4-nourl" ]; then echo "filed (follow-up failed)" >&2; exit 4; fi
 if [ -e "$STUB/issue-exit4" ]; then echo "filed $url (follow-up failed)" >&2; exit 4; fi
 echo "$url"
 EOF
@@ -105,7 +110,7 @@ it() {
 # reset <body> <threads-json-array> <item>... -- fresh stub state, fresh list
 reset() {
   local body="$1" threads="$2"; shift 2
-  rm -f "$stub"/log "$stub"/fail-* "$stub"/no-body-key "$stub"/issue-exit "$stub"/reply-exit2 "$stub"/issue-exit4 "$stub"/last-issue-body
+  rm -f "$stub"/log "$stub"/fail-* "$stub"/no-body-key "$stub"/issue-exit "$stub"/reply-exit2 "$stub"/issue-exit4 "$stub"/issue-exit4-nourl "$stub"/fail-author "$stub"/empty-author "$stub"/lock-after-resolve "$stub"/last-issue-body
   : >"$stub/log"
   printf '%s' "$body" >"$stub/body"
   printf '%s\n' "$threads" >"$stub/threads.json"
@@ -202,6 +207,42 @@ suite() {
   if [ "$(count '^issue|')" -eq 1 ] && [ "$(progress_of F1 | jq -r .issue)" = "https://github.com/example-org/example-issues/issues/91" ]; then
     pass issue_exit4_not_refiled
   else nope "issue_exit4_not_refiled: log=$(cat "$stub/log")"; fi
+
+  # --- exit 4 without a URL on stderr: progress.issue is `filed`, url null, no re-file ---
+  reset "" "[$(bot_thread T1)]" "$(it deferred thread T1 "later" "$issue_json")"
+  touch "$stub/issue-exit4-nourl"
+  run
+  rm -f "$stub/issue-exit4-nourl"
+  run2out="$out"
+  run
+  if [ "$(count '^issue|')" -eq 1 ] && [ "$(progress_of F1 | jq -r .issue)" = filed ] \
+    && [ "$(jq -c '.issues' <<<"$run2out")" = '[{"id":"F1","url":null}]' ]; then
+    pass issue_exit4_without_url_is_filed
+  else nope "issue_exit4_without_url_is_filed: out=$run2out log=$(cat "$stub/log")"; fi
+
+  # --- progress cannot be recorded after an API call: stop at once, report, exit 1 ---
+  reset "" "[$(bot_thread T1),$(bot_thread T2)]" "$(it fixed thread T1 "ok")" "$(it fixed thread T2 "ok")"
+  state_d="$(cd "$repo" && . "$real_bin/lib/review-list.sh" && rl_dir)"
+  printf '%s\n' "$state_d" >"$stub/lock-after-resolve"
+  run
+  chmod u+w "$state_d"; rm -f "$stub/lock-after-resolve"
+  if [ "$rc" -eq 1 ] && [ "$(count '^resolve|')" -eq 1 ] && [ "$(count '^resolve|T2$')" -eq 0 ] \
+    && jq -e '.done' <<<"$out" >/dev/null 2>&1 && grep -q 'cannot record progress' "$stub/stderr"; then
+    pass progress_write_failure_stops_run
+  else nope "progress_write_failure_stops_run: rc=$rc out=$out log=$(cat "$stub/log") err=$(cat "$stub/stderr")"; fi
+
+  # --- the PR author cannot be read when retrying a replied thread: not resolved, failed ---
+  for mode in fail-author empty-author; do
+    reset "" "[$(bot_thread T1)]" "$(it rejected thread T1 "no")"
+    touch "$stub/fail-resolve"
+    run
+    rm -f "$stub/fail-resolve"
+    touch "$stub/$mode"
+    run
+    if [ "$rc" -eq 2 ] && [ "$(count '^resolve|')" -eq 0 ] && [ "$(jq -r '.failed[0].step' <<<"$out")" = verify ]; then
+      pass "unreadable_author_${mode}_not_resolved"
+    else nope "unreadable_author_${mode}_not_resolved: rc=$rc out=$out log=$(cat "$stub/log")"; fi
+  done
 
   # --- retry_does_not_double_reply: resolve fails after the reply ---
   reset "" "[$(bot_thread T1)]" "$(it rejected thread T1 "no")"
@@ -386,6 +427,8 @@ suite() {
     # an unreadable body file is an error, not an empty body
     if rdr_read "$tmp/does-not-exist" >/dev/null 2>&1; then exit 14; fi
     if rdr_upsert "$tmp/does-not-exist" "$tmp/l" >/dev/null 2>&1; then exit 15; fi
+    # an unreadable lines file makes jq fail: an error, not an emptied section
+    if rdr_upsert "$tmp/q5" "$tmp/does-not-exist" >"$tmp/q6" 2>/dev/null; then exit 20; fi
   ) ; rrc=$?
   if [ "$rrc" -eq 0 ]; then pass record_roundtrip; else nope "record_roundtrip: step $rrc"; fi
 
@@ -411,6 +454,9 @@ try_mutant progress_not_recorded review-dispose 's|rl_set_progress "\$1" "\$2" \
 try_mutant human_not_detected review-dispose 's|else "human" end|else "bot" end|'
 try_mutant own_reply_counted_as_human review-dispose 's|elif \$replied == "true" and|elif false and|'
 try_mutant truncated_thread_trusted review-dispose 's|(\$t.comments.nodes \| length) >= 30|false|'
+try_mutant jq_failure_swallowed lib/review-dispose-record.sh 's/\(| join.*\)" || return 1$/\1"/'
+try_mutant empty_author_trusted review-dispose 's/ || \[ -z "\$pr_author" \]; then/; then/'
+try_mutant filed_url_kept_as_filed review-dispose 's/(if \$u == "filed" then null else \$u end)/$u/'
 try_mutant backticks_kept lib/review-dispose-record.sh 's|gsub("`"; "\\u0027") \| ||'
 try_mutant mentions_not_neutralized lib/review-dispose-record.sh 's|"`@\\(.n)`"|"@\\(.n)"|'
 

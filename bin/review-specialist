@@ -126,13 +126,13 @@ if [ "${1:-}" = fallback-done ]; then
       why="missing or unreadable"
     elif ! under_temp_root "$f"; then
       why="not under /tmp or ~/.claude/jobs"
-    elif ! jq -e --argjson ps "$allowed_json" '
-          type == "array" and all(.[];
+    elif ! jq -es --argjson ps "$allowed_json" '
+          length == 1 and (.[0] | type == "array" and all(.[];
             type == "object" and (.perspective | type == "string" and IN($ps[]))
             and (.title | type) == "string" and (.detail | type) == "string"
             and ((.severity_label // "") | type) == "string"
             and ((.file // "") | type) == "string"
-            and (.line == null or (.line | type) == "number"))' "$f" >/dev/null 2>&1; then
+            and (.line == null or (.line | type) == "number")))' "$f" >/dev/null 2>&1; then
       why="not a JSON array of findings"
     fi
     if [ -n "$why" ]; then

@@ -237,6 +237,21 @@ if [ "$fd_rc" -eq 0 ] && jq -e '.added == 0 and (.dropped | length == 4) and all
 else
   nope "fallback-done schema (rc=$fd_rc out=$fd_out)"
 fi
+# A file holding two JSON values is dropped as a whole (validation and reading
+# must see the same value), and the run still ends with exit 0.
+reset_list
+two_dir="$(mktemp -d)"
+good='[{"perspective":"pr-test-analyzer","title":"T","detail":"D"}]'
+printf '%s\n%s\n' 'not an array' "$good" >"$two_dir/bad-then-good.json"
+printf '%s\n%s\n' "$good" "$good" >"$two_dir/good-then-good.json"
+fd_out="$(cd "$repo" && "$bin" fallback-done "$two_dir/bad-then-good.json" "$two_dir/good-then-good.json" 2>/dev/null)"; fd_rc=$?
+rm -rf "$two_dir"
+if [ "$fd_rc" -eq 0 ] && jq -e '.added == 0 and (.dropped | length == 2)' <<<"$fd_out" >/dev/null \
+   && [ "$(list | jq '.items | length')" = 0 ]; then
+  pass "fallback-done drops a file with two JSON values and still exits 0"
+else
+  nope "fallback-done two values (rc=$fd_rc out=$fd_out)"
+fi
 # --new-dir failing: the review still runs on the whole range, with the reason; an
 # empty range is told apart with `git diff --quiet` (no diff file to look at).
 nd="$tmp/stubs-nodir"; mkdir -p "$nd"

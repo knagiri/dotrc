@@ -65,10 +65,10 @@ case "$rc" in
     case "$hook_err" in
       *"no hooks found"*) echo "$no_check" ;;
       *"is not a git command"*) old_git ;;
-      *) echo "review-push: git hook list failed (exit $rc)" >&2 ;;
+      *) echo "review-push: git hook list failed (exit $rc): $(head -n 1 <<<"$hook_err")" >&2 ;;
     esac ;;
   129) old_git ;;
-  *) echo "review-push: git hook list failed (exit $rc)" >&2 ;;
+  *) echo "review-push: git hook list failed (exit $rc): $(head -n 1 <<<"$hook_err")" >&2 ;;
 esac
 
 head="$(git rev-parse HEAD)"

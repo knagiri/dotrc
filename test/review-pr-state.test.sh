@@ -56,9 +56,15 @@ cat >"$wrappers/gh-await-reviews" <<'EOF'
 #!/usr/bin/env bash
 echo "await $*" >>"$FIX/log"
 [ ! -e "$FIX/await-nohead" ] || { echo '{"head": null, "ci": "none"}'; exit 0; }
-jq -n --arg h "$(cat "$FIX/head")" --arg ci "$(cat "$FIX/await-ci")" \
-  '{pr: 7, head: $h, base_time: "2026-01-01T00:00:00Z", ci: $ci, has_failure: false, participants: [],
-    timed_out: false, waited_seconds: 90, last_activity_at: "2026-01-01T09:00:00Z"}'
+# await-timeout holds the done flag of one participant; the wait then timed out
+parts='[]'; to=false
+if [ -e "$FIX/await-timeout" ]; then
+  to=true
+  parts="$(jq -cn --argjson d "$(cat "$FIX/await-timeout")" '[{login: "example-bot", signal: "activity", done: $d, last_activity_at: null}]')"
+fi
+jq -n --arg h "$(cat "$FIX/head")" --arg ci "$(cat "$FIX/await-ci")" --argjson p "$parts" --argjson to "$to" \
+  '{pr: 7, head: $h, base_time: "2026-01-01T00:00:00Z", ci: $ci, has_failure: false, participants: $p,
+    timed_out: $to, waited_seconds: 90, last_activity_at: "2026-01-01T09:00:00Z"}'
 # a push lands while waiting: the PR's head moves after the wait returns
 [ ! -e "$FIX/await-moves" ] || echo 7777777777777777777777777777777777777777 >"$FIX/head"
 EOF
@@ -109,6 +115,7 @@ run_() { # <id> <status> <conclusion> [<workflow_id> <run_number> <superseded>]
       run_number: $n, workflow_id: $w, id: $id, superseded: $sup}'
 }
 status_fail() { jq -cn --arg c "${1:-failure}" '{name: "example-status", source: "status", status: "completed", conclusion: $c, run_number: null, workflow_id: null, id: null, superseded: false}'; }
+status_pending() { jq -cn '{name: "example-status", source: "status", status: "pending", conclusion: null, run_number: null, workflow_id: null, id: null, superseded: false}'; }
 status_() { jq -cn '{name: "example-status", source: "status", status: "completed", conclusion: "success", run_number: null, workflow_id: null, id: null, superseded: false}'; }
 set_comments() { jq -cn --argjson r "$1" --argjson c "$2" '{reviews: $r, comments: $c}' >"$fix/comments.json"; }
 set_threads() { printf '%s\n' "$1" >"$fix/threads.json"; }
@@ -130,7 +137,7 @@ record() { local p; p="$(state_dir)/pr-record.json"; [ -f "$p" ] && cat "$p"; }
 reset() {
   git -C "$repo" reset -q --hard "$H1"
   rm -rf "$(state_dir)"
-  : >"$fix/log"; rm -f "$fix/mergeable-seq" "$fix/await-nohead" "$fix/await-moves" "$fix/checks-sha"
+  : >"$fix/log"; rm -f "$fix/await-timeout" "$fix/mergeable-seq" "$fix/await-nohead" "$fix/await-moves" "$fix/checks-sha"
   printf '%s\n' "$H1" >"$fix/head"
   echo MERGEABLE >"$fix/mergeable"
   echo completed >"$fix/await-ci"
@@ -264,6 +271,25 @@ suite() {
   next
   if [ "$action" = stop ] && [ -z "$(record)" ]; then pass ci_rejected_failing_stops; else nope "ci_rejected_failing_stops out=$out"; fi
 
+  # a commit status still pending is not completed CI, with or without Actions runs
+  reset; set_checks "[$(run_ 101 completed success), $(status_pending)]"; next
+  if [ "$action" = stop ] && [[ "$(jq -r .reason <<<"$out")" == *CI\ が完了していない* ]] && [ -z "$(record)" ]; then pass pending_status_stops
+  else nope "pending_status_stops out=$out"; fi
+  reset; set_checks "[$(status_pending)]"; echo none >"$fix/await-ci"; next
+  if [ "$action" = stop ] && [[ "$(jq -r .reason <<<"$out")" == *CI\ が完了していない* ]]; then pass pending_status_without_runs_stops
+  else nope "pending_status_without_runs_stops out=$out"; fi
+
+  # --- a wait that timed out with a participant not done does not converge ---
+  reset; echo false >"$fix/await-timeout"; next
+  if [ "$action" = stop ] && [[ "$(jq -r .reason <<<"$out")" == *時間切れ* ]] && [ -z "$(record)" ]; then pass await_timeout_open_participant_stops
+  else nope "await_timeout_open_participant_stops out=$out"; fi
+  next  # the same head is not waited on again; the stored result still stops
+  if [ "$action" = stop ] && [[ "$(jq -r .reason <<<"$out")" == *時間切れ* ]] && [ "$(awaits)" -eq 1 ]; then pass await_timeout_stops_on_same_head
+  else nope "await_timeout_stops_on_same_head out=$out awaits=$(awaits)"; fi
+  reset; echo true >"$fix/await-timeout"; next
+  if [ "$action" = converged ]; then pass await_timeout_all_done_converges
+  else nope "await_timeout_all_done_converges out=$out"; fi
+
   # --- mergeable_unknown_refetched ---------------------------------------------------------
   reset; printf 'UNKNOWN\nUNKNOWN\nMERGEABLE\n' >"$fix/mergeable-seq"; next
   if [ "$action" = converged ]; then pass mergeable_unknown_refetched
@@ -361,6 +387,35 @@ suite() {
   reset; set_checks "[$(run_ 101 completed cancelled 1 2), $(run_ 100 completed success 1 1)]"; next
   if [ "$action" = converged ]; then pass cancelled_with_earlier_result_converges
   else nope "cancelled_with_earlier_result_converges out=$out"; fi
+
+  # a success of another workflow does not hide a cancelled run
+  reset; set_checks "[$(run_ 101 completed cancelled 1 2), $(run_ 102 completed success 2 1)]"; next
+  if [ "$action" = stop ] && [[ "$(jq -r .reason <<<"$out")" == *cancelled* ]]; then pass cancelled_not_hidden_by_other_workflow
+  else nope "cancelled_not_hidden_by_other_workflow out=$out"; fi
+  # a cancelled run a newer run replaced counts for nothing
+  reset; set_checks "[$(run_ 101 completed cancelled 1 1 true), $(run_ 102 completed success 1 2)]"; next
+  if [ "$action" = converged ]; then pass superseded_cancelled_converges
+  else nope "superseded_cancelled_converges out=$out"; fi
+  reset; set_checks "[$(run_ 101 completed cancelled 1 1 true)]"; next
+  if [ "$action" = converged ]; then pass superseded_cancelled_only_converges
+  else nope "superseded_cancelled_only_converges out=$out"; fi
+
+  # --- fixed thread: resolve only, no reply ---
+  reset; set_threads "[$(thr TH1 Bot false)]"; next
+  apply '{"review": 1, "changes": [{"id": "F1", "state": "fixed", "fix": "do it"}]}'
+  progress F1 '{"reply": false, "resolve": false}'
+  next
+  a1="$action"
+  progress F1 '{"resolve": true}'
+  next
+  if [ "$a1" = dispose ] && [ "$action" = converged ]; then pass fixed_thread_needs_resolve_only
+  else nope "fixed_thread_needs_resolve_only a1=$a1 out=$out"; fi
+
+  # --- rp_last_seen reads exactly one JSON object ---
+  rc=0; printf '' | (. "$real_bin/lib/review-pr.sh"; rp_last_seen example-author) >/dev/null 2>&1 || rc=$?
+  if [ "$rc" -eq 1 ]; then pass rp_last_seen_empty_input_fails; else nope "rp_last_seen_empty_input_fails rc=$rc"; fi
+  rc=0; printf '{"reviews":[],"comments":[]}{"reviews":[],"comments":[]}' | (. "$real_bin/lib/review-pr.sh"; rp_last_seen example-author) >/dev/null 2>&1 || rc=$?
+  if [ "$rc" -eq 1 ]; then pass rp_last_seen_two_values_fail; else nope "rp_last_seen_two_values_fail rc=$rc"; fi
 
   # --- last_seen_excludes_author_and_status ------------------------------------------------------------
   reset
@@ -525,7 +580,6 @@ try_mutant() { # try_mutant <name> <sed args...>
 try_mutant waited_head_ignored -e 's|if \[ "\$waited" != "\$head" \]; then|if true; then|'
 try_mutant since_for_any_head -e "s#'.head == \$h and (.time#'(.time#"
 try_mutant empty_review_kept -e 's/(\$c.reviews\[\] | select(bot and (.body | blank | not))/($c.reviews[] | select(bot)/'
-try_mutant ci_pending_counts_done -e 's/\[ "\$(f ci_pending)" = true \] || ci_done=true/ci_done=true/'
 try_mutant unknown_not_refetched -e 's/\[ "\$mergeable" = UNKNOWN \] && \[ "\$i" -lt "\$tries" \] || break/break/'
 try_mutant narrow_from_second_push -e 's/\[ "\$pushes" -ge 1 \] && narrow=true/[ "$pushes" -ge 2 ] \&\& narrow=true/'
 try_mutant sort_only_after_four -e 's/\[ "\$pushes" -ge "\$MAX_PUSHES" \] && sort_only=true/[ "$pushes" -ge 4 ] \&\& sort_only=true/'
@@ -535,6 +589,12 @@ try_mutant cancelled_not_counted -e 's/and .conclusion == "cancelled" and (.supe
 try_mutant long_thread_not_left -e 's/select((.comments.nodes | length) >= 30$/select((.comments.nodes | length) >= 100000/'
 try_mutant own_reply_counted_as_person -e 's/elif (.id | IN(\$replied\[\])) and/elif false and/'
 try_mutant push_during_wait_ignored -e 's/\[ "\$head" = "\$aw_head" \] \\/true \\/'
+try_mutant pending_status_not_pending -e 's/or any(\$k.checks\[\]; .source == "status" and .status == "pending")/or false/'
+try_mutant ci_pending_counts_done -e 's/^\[ "\$(f ci_pending)" != true \] || ci_done=false$/:/'
+try_mutant await_timeout_ignored -e 's/and .await.timed_out == true and/and .await.timed_out == false and/'
+try_mutant await_open_ignored -e 's/\[(.participants \/\/ \[\])\[\] | select(.done != true)\] | length/0/'
+try_mutant cancelled_other_workflow_hides -e 's/any(\$runs\[\]; .workflow_id == \$w and .id != \$i/any($runs[]; .id != $i/'
+try_mutant fixed_thread_needs_reply -e 's/(.state == "fixed" and (.pr.progress.resolve | not))/(.state == "fixed" and false)/'
 try_mutant human_thread_not_left -e 's/(.pr.id | IN(\$people\[\]) | not)/true/'
 
 exit "$fail"
