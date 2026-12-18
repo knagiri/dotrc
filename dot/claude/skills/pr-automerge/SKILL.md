@@ -40,8 +40,8 @@ allowlist（grant）の変更は agent に委譲してよい。ただし **grant
 `bin/lib/gh-request-approval.sh`（`gra_path_reason` の保護パス等）と `bin/lib/grant-gate.sh`
 （settings 系ファイル全体、`SKILL.md`・`agents/**/*.md`・`.?claude/commands/**/*.md` の
 frontmatter と新規/削除/改名/コピー、mode `120000` の symlink、fail-closed 条件）で、
-dotrc ではさらに `bin/lib/approve-dotrc.sh` の対象が加わる（他 repo の workflow 判定は各 repo
-次第）。push 済み SHA は `gh-request-approval --preview <pushed-SHA>`（advice でありゲート本体
+dotrc の approve workflow と `--preview` ではさらに `bin/lib/approve-dotrc.sh` の対象が加わる
+（pre-check は対象外。他 repo の workflow 判定は各 repo 次第）。push 済み SHA は `gh-request-approval --preview <pushed-SHA>`（advice でありゲート本体
 ではない。dotrc 以外の repo 固有対象は判定せず、exit 1 は判定不能で 4 と同じ扱い。正典は dotrc
 の `bin/gh-request-approval` ヘッダ）でも確かめられる。settings は hooks/env も実行内容に効くため
 ファイル全体が対象で、意味判断だと想定とゲート判定が食い違う。
