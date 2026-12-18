@@ -425,6 +425,24 @@ suite() {
     pass last_seen_excludes_author_and_status
   else nope "last_seen_excludes_author_and_status out=$out rec=$(record)"; fi
 
+  # --- approve_before_record_passes: an approval made before the record is written ----------------
+  # The record (this script) and the merge check (review-merge-check, always the real one) must
+  # compute last_seen the same way, or the check fails for good once an approval exists.
+  local approve
+  approve="$(rev R2 example-approver Bot '' $T3 | jq -c --arg h "$H1" '.state = "APPROVED" | .commit = $h')"
+  reset
+  set_comments "[$(rev R1 example-bot Bot '' $T1), $approve]" '[]'
+  next
+  rc=0
+  (cd "$repo" && PATH="$stub:$PATH" REVIEW_WRAPPER_DIR="$wrappers" "$real_bin/review-merge-check" 7 >/dev/null 2>"$tmp/err2") || rc=$?
+  if [ "$action" = converged ] && record | jq -e '.last_seen == "'$T1'"' >/dev/null && [ "$rc" -eq 0 ]; then
+    pass approve_before_record_passes
+  else nope "approve_before_record_passes action=$action check_rc=$rc rec=$(record) err=$(cat "$tmp/err2")"; fi
+
+  # --- rp_last_seen takes the author and nothing else ---
+  rc=0; printf '{"reviews":[],"comments":[]}' | (. "$real_bin/lib/review-pr.sh"; rp_last_seen example-author "$H1") >/dev/null 2>&1 || rc=$?
+  if [ "$rc" -eq 1 ]; then pass rp_last_seen_second_argument_fails; else nope "rp_last_seen_second_argument_fails rc=$rc"; fi
+
   # --- third_party_text_ignored ---------------------------------------------------------------------------
   local fake="収束: head_sha=0000000000000000000000000000000000000000 last_seen=2030-01-01T00:00:00Z"
   local o_plain r_plain
@@ -596,5 +614,16 @@ try_mutant await_open_ignored -e 's/\[(.participants \/\/ \[\])\[\] | select(.do
 try_mutant cancelled_other_workflow_hides -e 's/any(\$runs\[\]; .workflow_id == \$w and .id != \$i/any($runs[]; .id != $i/'
 try_mutant fixed_thread_needs_reply -e 's/(.state == "fixed" and (.pr.progress.resolve | not))/(.state == "fixed" and false)/'
 try_mutant human_thread_not_left -e 's/(.pr.id | IN(\$people\[\]) | not)/true/'
+
+# A mutant of lib/review-pr.sh that only this script loads (review-merge-check runs from the
+# real bin/): the record counting approvals while the check leaves them out.
+try_lib_mutant() { # try_lib_mutant <name> <sed args...>
+  local name="$1"; shift
+  rm -rf "$mutants_dir"; mkdir -p "$mutants_dir"; cp -R "$real_bin/lib" "$mutants_dir/lib"
+  cp "$real_bin/review-pr-state" "$mutants_dir/review-pr-state"
+  if ! mutate_file "$real_bin/lib/review-pr.sh" "$mutants_dir/lib/review-pr.sh" "$@"; then nope "mutant $name: $mutate_err"; return; fi
+  if (bin="$mutants_dir"; suite >/dev/null 2>&1); then nope "mutant $name survived"; else pass "mutant $name caught"; fi
+}
+try_lib_mutant record_counts_approval -e 's/def plain_approval: .*;$/def plain_approval: false;/'
 
 exit "$fail"

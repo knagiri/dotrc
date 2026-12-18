@@ -156,47 +156,55 @@ set_comments "$(doc "[$reviewer]" "[$(com Author-Bot User "$fake" $T1 $T1), $(co
 run "$bin/review-merge-check" 42
 if [ "$rc" -eq 0 ] && jq -e '.head == "'$HEAD1'" and .last_seen == "'$T1'"' <<<"$out" >/dev/null; then pass third_party_text_ignored; else nope "third_party_text_ignored rc=$rc out=$out"; fi
 
-# --- --allow-approve ---------------------------------------------------------------
-set_comments "$(doc "[$reviewer]" '[]')"
+# --- approvals without an inline comment are never part of last_seen --------------------
+# The record was written at last_seen T1; an approval at T3 lands afterwards.
 approve="$(rev example-approver Bot APPROVED $HEAD1 0 $T3)"
 set_comments "$(doc "[$reviewer, $approve]" '[]')"
 run "$bin/review-merge-check" 42
-if [ "$rc" -eq 4 ]; then pass approve_without_flag_fails; else nope "approve_without_flag_fails rc=$rc out=$out"; fi
-run "$bin/review-merge-check" 42 --allow-approve
-if [ "$rc" -eq 0 ] && jq -e '.last_seen == "'$T1'"' <<<"$out" >/dev/null; then pass approve_only_review_passes_with_flag; else nope "approve_only_review_passes_with_flag rc=$rc out=$out err=$err"; fi
+if [ "$rc" -eq 0 ] && jq -e '.last_seen == "'$T1'"' <<<"$out" >/dev/null; then pass approve_after_record_passes; else nope "approve_after_record_passes rc=$rc out=$out err=$err"; fi
 
 # the body is a note on the approval: not looked at
 approve_body="$(rev example-approver Bot APPROVED $HEAD1 0 $T3 | jq -c '.body = "Looks good; one nit for later."')"
 set_comments "$(doc "[$reviewer, $approve_body]" '[]')"
-run "$bin/review-merge-check" 42 --allow-approve
-if [ "$rc" -eq 0 ] && jq -e '.last_seen == "'$T1'"' <<<"$out" >/dev/null; then pass approve_with_body_passes_with_flag; else nope "approve_with_body_passes_with_flag rc=$rc out=$out"; fi
+run "$bin/review-merge-check" 42
+if [ "$rc" -eq 0 ] && jq -e '.last_seen == "'$T1'"' <<<"$out" >/dev/null; then pass approve_with_body_passes; else nope "approve_with_body_passes rc=$rc out=$out"; fi
 
 # a person's approval is left out as well, with or without a body
 human_approve="$(rev example-person User APPROVED $HEAD1 0 $T3 | jq -c '.body = "LGTM"')"
 set_comments "$(doc "[$reviewer, $human_approve]" '[]')"
-run "$bin/review-merge-check" 42 --allow-approve
-if [ "$rc" -eq 0 ] && jq -e '.last_seen == "'$T1'"' <<<"$out" >/dev/null; then pass human_approve_passes_with_flag; else nope "human_approve_passes_with_flag rc=$rc out=$out"; fi
+run "$bin/review-merge-check" 42
+if [ "$rc" -eq 0 ] && jq -e '.last_seen == "'$T1'"' <<<"$out" >/dev/null; then pass human_approve_passes; else nope "human_approve_passes rc=$rc out=$out"; fi
 
+# the commit an approval was made on is not looked at: a push after the record is the head comparison's
+set_comments "$(doc "[$reviewer, $(rev example-approver Bot APPROVED $HEAD0 0 $T3)]" '[]')"
+run "$bin/review-merge-check" 42
+if [ "$rc" -eq 0 ] && jq -e '.last_seen == "'$T1'"' <<<"$out" >/dev/null; then pass approve_for_old_head_passes; else nope "approve_for_old_head_passes rc=$rc out=$out"; fi
+set_comments "$(doc "[$reviewer, $(rev example-approver Bot APPROVED null 0 $T3 | jq -c '.commit = null')]" '[]')"
+run "$bin/review-merge-check" 42
+if [ "$rc" -eq 0 ]; then pass approve_without_commit_passes; else nope "approve_without_commit_passes rc=$rc out=$out"; fi
+
+# an approval with an inline comment may hold a finding: counted
 set_comments "$(doc "[$reviewer, $(rev example-approver Bot APPROVED $HEAD1 1 $T3)]" '[]')"
-run "$bin/review-merge-check" 42 --allow-approve
-if [ "$rc" -eq 4 ]; then pass approve_with_thread_fails; else nope "approve_with_thread_fails rc=$rc out=$out"; fi
+run "$bin/review-merge-check" 42
+if [ "$rc" -eq 4 ] && jq -e '.last_seen == "'$T3'"' <<<"$out" >/dev/null; then pass approve_with_thread_fails; else nope "approve_with_thread_fails rc=$rc out=$out"; fi
 
 set_comments "$(doc "[$reviewer, $(rev example-person User APPROVED $HEAD1 1 $T3)]" '[]')"
-run "$bin/review-merge-check" 42 --allow-approve
+run "$bin/review-merge-check" 42
 if [ "$rc" -eq 4 ]; then pass human_approve_with_thread_fails; else nope "human_approve_with_thread_fails rc=$rc out=$out"; fi
 
-set_comments "$(doc "[$reviewer, $(rev example-approver Bot APPROVED $HEAD0 0 $T3)]" '[]')"
-run "$bin/review-merge-check" 42 --allow-approve
-if [ "$rc" -eq 4 ]; then pass approve_for_old_head_fails; else nope "approve_for_old_head_fails rc=$rc out=$out"; fi
-
 set_comments "$(doc "[$reviewer, $(rev example-approver Bot CHANGES_REQUESTED $HEAD1 0 $T3)]" '[]')"
-run "$bin/review-merge-check" 42 --allow-approve
+run "$bin/review-merge-check" 42
 if [ "$rc" -eq 4 ]; then pass non_approved_state_fails; else nope "non_approved_state_fails rc=$rc out=$out"; fi
 
 # a missing commentCount (an older gh-pr-comments) is not "no thread"
 set_comments "$(doc "[$reviewer, $(rev example-approver Bot APPROVED $HEAD1 0 $T3 | jq -c 'del(.commentCount)')]" '[]')"
-run "$bin/review-merge-check" 42 --allow-approve
+run "$bin/review-merge-check" 42
 if [ "$rc" -eq 4 ]; then pass missing_comment_count_fails; else nope "missing_comment_count_fails rc=$rc out=$out"; fi
+
+# the option that used to switch this on is gone
+set_comments "$(doc "[$reviewer]" '[]')"
+run "$bin/review-merge-check" 42 --allow-approve
+if [ "$rc" -eq 1 ] && [ -z "$out" ]; then pass allow_approve_flag_removed; else nope "allow_approve_flag_removed rc=$rc out=$out"; fi
 
 # --- a deleted account (login null) counts as someone else ----------------------------
 set_record "$(base_rec "\"$T1\"")"
@@ -275,9 +283,8 @@ fx_deleted() { set_comments "$(doc "[$reviewer, $(rev example-reviewer Bot COMME
 fx_base()   { set_view "$HEAD1" develop; set_comments "$(doc "[$reviewer]" '[]')"; }
 
 # The author fixtures pass in the original (rc 0), so they are checked the other way round.
-mutant approve_state  lib/review-pr.sh 's/ and \.state == "APPROVED"$//'       fx_state  --allow-approve
-mutant approve_commit lib/review-pr.sh 's/ and \.commit == \$head//'            fx_oldhead --allow-approve
-mutant approve_thread lib/review-pr.sh 's/ and \.commentCount == 0;/;/'         fx_thread --allow-approve
+mutant approve_state  lib/review-pr.sh 's/plain_approval: \.state == "APPROVED" and /plain_approval: /' fx_state
+mutant approve_thread lib/review-pr.sh 's/plain_approval: \(.*\) and \.commentCount == 0;/plain_approval: \1;/' fx_thread
 mutant deleted_counted lib/review-pr.sh 's/def theirs: .*;$/def theirs: ((.author.login \/\/ null) != null) and ((.author.login | norm) != ($author | norm));/' fx_deleted
 mutant base_compare   review-merge-check '/\.base != \$base/d'                  fx_base
 set_view "$HEAD1" main
@@ -293,11 +300,12 @@ mutant_rc0() { # <name> <file> <sed> <fixture-fn> [<check args>]: the original p
 }
 mutant_rc0 author_excluded lib/review-pr.sh 's/def theirs: .*;$/def theirs: true;/' fx_author
 mutant_rc0 author_normalized lib/review-pr.sh 's/ | sub([^)]*)//' fx_suffix
-# Narrowing the approval back to bots, or to reviews without a body, must be caught.
+# Narrowing the approval back to bots, to reviews without a body, or to the current head must be caught.
 fx_human() { fx_approve "$(rev example-person User APPROVED $HEAD1 0 $T3 | jq -c '.body = "LGTM"')"; }
 fx_body()  { fx_approve "$(rev example-approver Bot APPROVED $HEAD1 0 $T3 | jq -c '.body = "Looks good."')"; }
-mutant_rc0 approve_bot_only  lib/review-pr.sh 's/\.state == "APPROVED"$/.state == "APPROVED" and .author.type == "Bot"/' fx_human --allow-approve
-mutant_rc0 approve_body_only lib/review-pr.sh 's/\.state == "APPROVED"$/.state == "APPROVED" and (.body \/\/ "") == ""/'  fx_body  --allow-approve
+mutant_rc0 approve_bot_only  lib/review-pr.sh 's/plain_approval: \.state == "APPROVED"/plain_approval: .state == "APPROVED" and .author.type == "Bot"/' fx_human
+mutant_rc0 approve_body_only lib/review-pr.sh 's/plain_approval: \.state == "APPROVED"/plain_approval: .state == "APPROVED" and (.body \/\/ "") == ""/'  fx_body
+mutant_rc0 approve_head_only lib/review-pr.sh 's/plain_approval: \.state == "APPROVED"/plain_approval: .state == "APPROVED" and .commit == "'$HEAD1'"/'  fx_oldhead
 
 [ "$fail" -eq 0 ] && echo "all passed"
 exit "$fail"

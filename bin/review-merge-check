@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# review-merge-check <PR> [--allow-approve] -- compare the PR as it is now with
+# review-merge-check <PR>                      -- compare the PR as it is now with
 # the PR convergence record, and say whether it may be merged.
 # review-merge-check status <PR>               -- say what became of the merge.
 #
@@ -16,24 +16,16 @@ set -euo pipefail
 # distinguishable from "nothing arrived" otherwise.
 #
 # last_seen is the latest time of a review or a comment someone other than the
-# PR's author wrote (bin/lib/review-pr.sh, rp_last_seen); commit status times
-# are not part of it. Only authors, types, states, commits, counts and times are
+# PR's author wrote, leaving out approvals without an inline comment
+# (bin/lib/review-pr.sh, rp_last_seen); commit status times are not part of it.
+# It is computed by the same function with the same argument (the PR author)
+# as bin/review-pr-state uses when it writes the record: with two definitions,
+# an approval made before the record was written would keep the check failing.
+# Requesting the approval adds such a review after the record, and a person may
+# approve before it; neither moves last_seen. A push after the record is caught
+# by the head comparison. Only authors, types, states, counts and times are
 # read. No body is read, so a line in a comment that looks like a convergence
-# record changes nothing.
-#
-# --allow-approve: reviews matching all of
-#   - made on the PR's current head (commit == headRefOid),
-#   - state APPROVED,
-#   - no inline comment (commentCount == 0)
-# are left out of last_seen now, whether a person or a bot approved and whether
-# the review has a body. Requesting the approval is what adds such a review
-# after the record was written. The approver says the head may be merged, so a
-# body is a note on that approval. The condition reads the state field, not the
-# body, the login or author.type: a verdict that depends on the wording of a
-# notification or the name of a bot would break when either changes. An
-# approval with an inline comment (a finding) and an approval of an older head
-# (it did not see the current diff) are still counted. Without the flag nothing
-# is left out. What was measured: the approve workflow
+# record changes nothing. What was measured: the approve workflow
 # (.github/scripts/approve-agent-pr.sh) gives event=APPROVE with a fixed body;
 # on two merged PRs the review had state APPROVED, commit = the head at that
 # time and no thread, so a condition requiring an empty body would not match it.
@@ -45,7 +37,7 @@ set -euo pipefail
 #   1  bad usage, or the PR / its comments could not be read
 # stdout is always one JSON object once the PR was read:
 #   {ok, reasons: [...], pr, head, base, last_seen, approve_gate}
-# The values are those of now (last_seen after --allow-approve), approve_gate is
+# The values are those of now, approve_gate is
 # the record's (null without a record). Each reason is also printed on stderr.
 #
 # status: prints one of
@@ -59,7 +51,7 @@ set -euo pipefail
 # Sibling wrappers are called from $REVIEW_WRAPPER_DIR (default: the directory
 # of this script). gh goes through gh_mise (bin/lib/gh-mise.sh).
 #
-# Usage: review-merge-check <PR-number> [--allow-approve]
+# Usage: review-merge-check <PR-number>
 #        review-merge-check status <PR-number>
 
 here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
@@ -70,20 +62,14 @@ here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 # shellcheck source=bin/lib/gh-mise.sh
 . "$here/lib/gh-mise.sh"
 
-usage() { echo "usage: review-merge-check <PR-number> [--allow-approve] | status <PR-number>" >&2; exit "${1:-1}"; }
+usage() { echo "usage: review-merge-check <PR-number> | status <PR-number>" >&2; exit "${1:-1}"; }
 die() { echo "review-merge-check: $*" >&2; exit 1; }
 
-mode=check allow=0 pr=""
+mode=check pr=""
 case "${1:-}" in
   -h|--help) usage 0 ;;
   status) mode=status; shift; [ $# -eq 1 ] || usage 1; pr="$1" ;;
-  *)
-    [ $# -ge 1 ] || usage 1
-    pr="$1"; shift
-    for a in "$@"; do
-      case "$a" in --allow-approve) allow=1 ;; *) usage 1 ;; esac
-    done
-    ;;
+  *) [ $# -eq 1 ] || usage 1; pr="$1" ;;
 esac
 [[ "$pr" =~ ^[1-9][0-9]*$ ]] || die "PR number must be numeric (got: $pr)"
 
@@ -106,11 +92,7 @@ author="$(jq -er '.author.login' <<<"$view")" || die "PR $pr has no author"
 
 wrapper_dir="${REVIEW_WRAPPER_DIR:-$here}"
 comments="$("$wrapper_dir/gh-pr-comments" "$pr")" || die "cannot read the comments of PR $pr"
-if [ "$allow" -eq 1 ]; then
-  last_seen="$(rp_last_seen "$author" "$head" <<<"$comments")" || exit 1
-else
-  last_seen="$(rp_last_seen "$author" <<<"$comments")" || exit 1
-fi
+last_seen="$(rp_last_seen "$author" <<<"$comments")" || exit 1
 
 reasons='[]'
 rc=0

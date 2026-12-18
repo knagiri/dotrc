@@ -4,7 +4,7 @@
 #
 # Sourced by the review-* scripts. Needs jq.
 
-# rp_last_seen <pr-author-login> [<head>] -- print the PR's `last_seen` as JSON.
+# rp_last_seen <pr-author-login> -- print the PR's `last_seen` as JSON.
 #
 # Reads the JSON of bin/gh-pr-comments ({reviews, comments}) on stdin. Prints
 # the latest creation or edit time of a review or a comment that someone other
@@ -17,38 +17,34 @@
 # Authors are compared by login lower-cased with a trailing `[bot]` removed, on
 # both sides: GraphQL logins of bots carry no suffix, `gh pr view` and the REST
 # API may. An author whose login is null (a deleted account) is not the PR's
-# author. No text of a body is read; only authors, types, states, commits,
-# counts and times.
+# author. No text of a body is read; only authors, types, states, counts and
+# times.
 #
-# With <head> (40 hex digits) a review is left out of the value when all of
-#   - its commit is <head>,
-#   - its state is APPROVED,
-#   - it carries no inline comment (commentCount is 0; a missing commentCount
-#     does not count as 0).
-# Whoever approved (a person or a bot) and whatever the body says. The approver
-# says the head may be merged, so a body is a note on that approval; an approval
-# requested after the record was written would otherwise always make
-# `last_seen` newer than the record. The verdict rests on the state field only:
-# neither the body nor the login nor author.type is read, so it does not depend
-# on notification wording or bot names. An inline comment is a finding and is
-# still counted, and an approval of an older head did not see the current diff,
-# so it is counted too.
+# An approval without an inline comment is never part of the value: a review
+# whose state is APPROVED and whose commentCount is 0 (a missing commentCount
+# does not count as 0). Whoever approved (a person or a bot), whatever the body
+# says and whichever commit it was made on. An approval says the PR may be
+# merged; it is not something to read and act on, and one that lands before or
+# after the convergence record is written would otherwise keep the record and
+# the check apart. A push after the record is stopped by comparing heads, so
+# the commit of the approval is not looked at. An approval with an inline
+# comment may hold a finding and is counted. The verdict rests on the state and
+# the count only, not on the body, the login or author.type, so it does not
+# depend on notification wording or bot names.
 #
 # Returns 1 with a message on stderr when the input is not exactly one JSON
 # object of the expected shape (empty input and several values included).
 rp_last_seen() {
-  local author="${1:-}" head="${2:-}"
-  [ -n "$author" ] || { echo "review-pr: rp_last_seen needs the PR author" >&2; return 1; }
-  jq -cn --arg author "$author" --arg head "$head" '
+  [ $# -eq 1 ] && [ -n "$1" ] || { echo "review-pr: rp_last_seen needs the PR author (and nothing else)" >&2; return 1; }
+  local author="$1"
+  jq -cn --arg author "$author" '
     def norm: (. // "") | ascii_downcase | sub("\\[bot\\]$"; "");
     def theirs: ((.author.login // null) == null) or ((.author.login | norm) != ($author | norm));
     def ts(a; b): [a, b] | map(select(. != null)) | max;
-    def approval_for_head:
-      $head != "" and .state == "APPROVED"
-      and .commit == $head and .commentCount == 0;
+    def plain_approval: .state == "APPROVED" and .commentCount == 0;
     ([inputs] | if length == 1 then .[0] else error("expected one JSON value") end) as $d
-    | ( [ ($d.reviews[]  | select(theirs and (approval_for_head | not)) | ts(.submittedAt; .updatedAt)),
-          ($d.comments[] | select(theirs)                               | ts(.createdAt; .updatedAt)) ]
+    | ( [ ($d.reviews[]  | select(theirs and (plain_approval | not)) | ts(.submittedAt; .updatedAt)),
+          ($d.comments[] | select(theirs)                             | ts(.createdAt; .updatedAt)) ]
         | map(select(. != null)) | max ) // null
   ' || { echo "review-pr: rp_last_seen could not read the comments JSON" >&2; return 1; }
 }
