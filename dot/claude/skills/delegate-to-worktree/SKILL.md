@@ -166,16 +166,14 @@ allowed-tools: Bash(agent-worktree *), Bash(agent-stop-bg *), Bash(agent-queue w
    3. pr-review-loop で review、merge してよければ pr-automerge で merge
    ```
 
-   変更予定ファイルが repo 側の承認ゲートに当たる作業なら、allowlist を変えるかといった変更の意味で
-   判断せず、進め方の 3 を「pr-review-loop で review まで。pr-automerge は呼ばず、人間の approve を
-   待つ」に書き換える。対象には共通の保護パス（`bin/lib/gh-request-approval.sh`）と
-   `bin/lib/grant-gate.sh`（settings 系ファイル全体・`SKILL.md` / `agents/**/*.md` /
-   `.?claude/commands/**/*.md` の frontmatter と新規/削除/改名/コピー・symlink）に加え、dotrc では
-   `bin/lib/approve-dotrc.sh`（allowlist 済み `bin/<cmd>` 本体や `dot/` のエントリ名一覧変化など
-   パス固定でない条件を含む）も含まれる。判定の詳細は正典 `pr-automerge`「grant 変更を含む PR は
-   auto-merge させない」・`bin/lib/grant-gate.sh`・`bin/lib/gh-request-approval.sh`（dotrc では
-   `.github/scripts/approve-agent-pr.sh` / `bin/lib/approve-dotrc.sh`）、確認は push 済み SHA に対する
-   `bin/gh-request-approval --preview <SHA>`（advice、ゲート本体ではない）を使う。
+   変更が repo 側の承認ゲートに当たる作業なら、allowlist を変えるかといった変更の意味で判断せず、
+   進め方の 3 を「pr-review-loop で review まで。pr-automerge は呼ばず、人間の approve を待つ」に
+   書き換える。保護パスだけでなく settings 系ファイル全体・`SKILL.md` 等の新規/削除/改名/コピー・
+   frontmatter・symlink や、dotrc 固有条件（allowlist 済み `bin/<cmd>` 本体や `dot/` のエントリ名
+   一覧変化などパス固定でない条件）も対象になる。判定対象と dotrc の正典ファイルの詳細は
+   `pr-automerge`「grant 変更を含む PR は auto-merge させない」を参照し、push 済み SHA の確認には
+   `gh-request-approval --preview <SHA>`（advice でありゲート本体ではない。dotrc 以外の repo 固有
+   対象は判定しない）を使う。
 
    末尾の `## 委譲元` 節は書かない。`agent-worktree` が委譲元 session の
    name / id を解決してプロンプト末尾へ自動付加する（`--tmux` 経路でも同じ）。解決できないとき

@@ -83,7 +83,8 @@ parse）に絞る — 追記なら「末尾改行あり / なし / 空ファイ�
 ならず、宣言順に依存した見かけの成功として残るためである（変異テストは他テストへの副作用を見ない）。
 
 登録する前に、偽物の読み出し・上書き・削除・一覧取得・clear など全操作がそのキーで分かれているかを
-実装で確かめる。分かれていなければ共有 harness を使わず、`describe` ごとの `beforeAll` や各テスト内で
-新規生成するなど、共有状態を持たない専用 harness を作る。
+実装で確かめる。分かれていなければ共有 harness を使わず、他 `describe` と分けるなら `describe` ごとの
+`beforeAll`、同一 `describe` 内のテスト間も分けるなら各テスト内で新規生成して専用 harness を作る
+（いずれもモジュール共有の偽物への参照を持たない）。
 
 実例: dotrc/docs/incidents/assumed-effective-contract-unverified.md
