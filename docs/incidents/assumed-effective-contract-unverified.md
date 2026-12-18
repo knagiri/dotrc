@@ -31,7 +31,7 @@
   - 要件が認証方式の主体を限定している場面で、既存の認可ガードを名前で選び、判定コードが別属性の
     機械用アカウントも同じ種別として通すことを見落とした
   - 委譲プロンプトの merge 経路を「allowlist を変えない」という意味で決め、ファイル単位や frontmatter で
-    判定する承認ゲート（`bin/lib/grant-gate.sh` 等）の実際の基準と食い違った
+    判定する承認ゲートの判定器（`bin/lib/grant-gate.sh` 等）の実際の基準と食い違った
   - 下流の検証器に通す変換・ガードを「変換関数の例外」など想定した失敗モードだけで書き、検証器が
     実際に受理する値域の境界値（例外は投げないが検証器が拒否する形式）を突き合わせなかった
 - **不在の空振りと、一部からの全体一般化**:
@@ -66,8 +66,10 @@
   受理条件に基づく境界値 fixture（§3）と、共有 fixture・偽物のキー分離を実装で確かめる節（§6）を
   足した
 - `dot/claude/skills/pr-automerge/SKILL.md` と `dot/claude/skills/delegate-to-worktree/SKILL.md` の
-  本文で、merge 経路の判断を変更の意味ではなく判定器（`bin/lib/grant-gate.sh` /
-  `bin/gh-request-approval --preview`）の基準に揃えた
+  本文で、merge 経路の判断を変更の意味ではなくゲート・判定器（`bin/lib/grant-gate.sh`・
+  `bin/lib/gh-request-approval.sh` の保護パス・dotrc では `.github/scripts/approve-agent-pr.sh` /
+  `bin/lib/approve-dotrc.sh`）の基準に揃え、確認用コマンド（advice）である
+  `bin/gh-request-approval --preview` と書き分けた
 
 ## 反映先
 

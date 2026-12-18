@@ -34,11 +34,17 @@ allowlist（grant）の変更は agent に委譲してよい。ただし **grant
 呼ばず、人間の approve を待つ**。委譲プロンプトでは `pr-review-loop` までは回させ、この skill は
 呼ばせない。merge は人間が approve してから行う。
 
-該当するかの判断は「allowlist を変えるか」といった変更の意味ではなく、判定器（`bin/lib/grant-gate.sh`
-が対象にする settings 系ファイル全体・skill/agent/command の frontmatter・symlink、および repo 側の
-承認ゲートである `bin/gh-request-approval --preview` / `.github/scripts/approve-agent-pr.sh` の保護パス）に
-変更が当たるかで決める。settings ファイルは hooks や env も実行内容に効くためファイル全体が対象に
-なっており、意味だけで判断すると委譲元の想定とゲート判定が食い違う。
+該当するかの判断は「allowlist を変えるか」といった変更の意味ではなく、repo 側の承認ゲート
+（approve workflow。dotrc では `.github/scripts/approve-agent-pr.sh`）が止められる対象に
+当たるかで決める。共通の対象は保護パス（`bin/lib/gh-request-approval.sh` の `gra_path_reason`:
+`.github/`・`.codex/`・`.githooks/`・`**/.claude/`・`**/.agents/`・`.mcp.json`・`CODEOWNERS`・
+`:` 始まり）と `bin/lib/grant-gate.sh`（settings 系ファイル全体、`SKILL.md`・`agents/**/*.md`・
+`.?claude/commands/**/*.md` の frontmatter および新規/削除/改名/コピー、mode `120000` の symlink）で、
+dotrc ではさらに `bin/lib/approve-dotrc.sh`（`bin/lib/` 等の保護対象、settings/hooks/systemd ユニットが
+参照する `bin/<cmd>` 等、link map を変える `dot/` 配下のエントリ一覧変化）が加わる。push 済み SHA なら
+確認用コマンド（advice でありゲート本体ではない）`bin/gh-request-approval --preview <pushed-SHA>` でも
+確かめられる。settings ファイルは hooks や env も実行内容に効くためファイル全体が対象になっており、
+意味だけで判断すると委譲元の想定とゲート判定が食い違う。
 
 review まで止めないのは、merge を見送る理由は review を見送る理由にならないためである。
 review の独立性（author とは別文脈のレビュー役）は grant 変更を含む PR でも同じだけ要り、ここで
