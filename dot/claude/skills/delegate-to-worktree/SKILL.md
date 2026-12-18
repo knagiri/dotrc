@@ -166,9 +166,11 @@ allowed-tools: Bash(agent-worktree *), Bash(agent-stop-bg *), Bash(agent-queue w
    3. pr-review-loop で review、merge してよければ pr-automerge で merge
    ```
 
-   grant（allowlist）変更を含む作業なら、進め方の 3 を「pr-review-loop で review まで。
-   pr-automerge は呼ばず、人間の approve を待つ」に書き換える（正典は `pr-automerge`
-   「grant 変更を含む PR は auto-merge させない」）。
+   変更予定ファイルが人の承認ゲート（`bin/lib/grant-gate.sh` の settings 系ファイル全体・
+   frontmatter・symlink、または repo 側の承認対象パス）に当たる作業なら、allowlist を変えるかと
+   いった変更の意味で判断せず、進め方の 3 を「pr-review-loop で review まで。pr-automerge は
+   呼ばず、人間の approve を待つ」に書き換える（正典は `pr-automerge`「grant 変更を含む PR は
+   auto-merge させない」。判定の詳細は `bin/lib/grant-gate.sh` と `bin/gh-request-approval --preview`）。
 
    末尾の `## 委譲元` 節は書かない。`agent-worktree` が委譲元 session の
    name / id を解決してプロンプト末尾へ自動付加する（`--tmux` 経路でも同じ）。解決できないとき
