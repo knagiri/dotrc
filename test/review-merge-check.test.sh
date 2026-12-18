@@ -206,6 +206,13 @@ set_comments "$(doc "[$reviewer]" '[]')"
 run "$bin/review-merge-check" 42 --allow-approve
 if [ "$rc" -eq 1 ] && [ -z "$out" ]; then pass allow_approve_flag_removed; else nope "allow_approve_flag_removed rc=$rc out=$out"; fi
 
+# a null last_seen with only a plain approval: nothing to compare, so it passes
+set_record "$(base_rec null)"
+set_comments "$(doc "[$(rev example-approver Bot APPROVED $HEAD1 0 $T3)]" '[]')"
+run "$bin/review-merge-check" 42
+if [ "$rc" -eq 0 ] && jq -e '.last_seen == null' <<<"$out" >/dev/null; then pass approve_only_review_keeps_null_passes; else nope "approve_only_review_keeps_null_passes rc=$rc out=$out"; fi
+set_record "$(base_rec "\"$T1\"")"
+
 # --- a deleted account (login null) counts as someone else ----------------------------
 set_record "$(base_rec "\"$T1\"")"
 set_comments "$(doc "[$reviewer, $(rev example-reviewer Bot COMMENTED $HEAD1 0 $T3 | jq -c '.author = {login: null, type: null}')]" '[]')"
@@ -261,14 +268,14 @@ rm -f "$fix/gh-fails"
 # the original must give rc 4 on the fixture (the guard works) and the mutant rc 0.
 mut="$tmp/mut"
 # shellcheck disable=SC2154  # mutate_err is set by mutate_file
-mutant() { # <name> <file under bin/> <sed expr> <fixture-fn> [<check args>]
+mutant() { # <name> <file under bin/> <sed expr> <fixture-fn>
   local name="$1" f="$2" expr="$3" fx="$4"; shift 4
   rm -rf "$mut"; mkdir -p "$mut"; cp -R "$bin/." "$mut/"
   if ! mutate_file "$bin/$f" "$mut/$f" -e "$expr"; then nope "mutant $name: $mutate_err"; return; fi
   "$fx"
   local o m
-  o="$(cd "$repo" && FIX="$fix" REVIEW_WRAPPER_DIR="$tmp/wrappers" PATH="$tmp/stub:$PATH" "$bin/review-merge-check" 42 "$@" >/dev/null 2>&1; echo $?)"
-  m="$(cd "$repo" && FIX="$fix" REVIEW_WRAPPER_DIR="$tmp/wrappers" PATH="$tmp/stub:$PATH" "$mut/review-merge-check" 42 "$@" >/dev/null 2>&1; echo $?)"
+  o="$(cd "$repo" && FIX="$fix" REVIEW_WRAPPER_DIR="$tmp/wrappers" PATH="$tmp/stub:$PATH" "$bin/review-merge-check" 42 >/dev/null 2>&1; echo $?)"
+  m="$(cd "$repo" && FIX="$fix" REVIEW_WRAPPER_DIR="$tmp/wrappers" PATH="$tmp/stub:$PATH" "$mut/review-merge-check" 42 >/dev/null 2>&1; echo $?)"
   if [ "$o" = 4 ] && [ "$m" = 0 ]; then pass "mutant_${name}_caught"; else nope "mutant $name: original rc=$o mutant rc=$m"; fi
 }
 set_view "$HEAD1" main
@@ -289,13 +296,13 @@ mutant deleted_counted lib/review-pr.sh 's/def theirs: .*;$/def theirs: ((.autho
 mutant base_compare   review-merge-check '/\.base != \$base/d'                  fx_base
 set_view "$HEAD1" main
 
-mutant_rc0() { # <name> <file> <sed> <fixture-fn> [<check args>]: the original passes, the mutant must fail with rc 4
+mutant_rc0() { # <name> <file> <sed> <fixture-fn>: the original passes, the mutant must fail with rc 4
   local name="$1" f="$2" expr="$3" fx="$4" o m; shift 4
   rm -rf "$mut"; mkdir -p "$mut"; cp -R "$bin/." "$mut/"
   if ! mutate_file "$bin/$f" "$mut/$f" -e "$expr"; then nope "mutant $name: $mutate_err"; return; fi
   "$fx"
-  o="$(cd "$repo" && FIX="$fix" REVIEW_WRAPPER_DIR="$tmp/wrappers" PATH="$tmp/stub:$PATH" "$bin/review-merge-check" 42 "$@" >/dev/null 2>&1; echo $?)"
-  m="$(cd "$repo" && FIX="$fix" REVIEW_WRAPPER_DIR="$tmp/wrappers" PATH="$tmp/stub:$PATH" "$mut/review-merge-check" 42 "$@" >/dev/null 2>&1; echo $?)"
+  o="$(cd "$repo" && FIX="$fix" REVIEW_WRAPPER_DIR="$tmp/wrappers" PATH="$tmp/stub:$PATH" "$bin/review-merge-check" 42 >/dev/null 2>&1; echo $?)"
+  m="$(cd "$repo" && FIX="$fix" REVIEW_WRAPPER_DIR="$tmp/wrappers" PATH="$tmp/stub:$PATH" "$mut/review-merge-check" 42 >/dev/null 2>&1; echo $?)"
   if [ "$o" = 0 ] && [ "$m" = 4 ]; then pass "mutant_${name}_caught"; else nope "mutant $name: original rc=$o mutant rc=$m"; fi
 }
 mutant_rc0 author_excluded lib/review-pr.sh 's/def theirs: .*;$/def theirs: true;/' fx_author

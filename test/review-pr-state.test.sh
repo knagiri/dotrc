@@ -412,9 +412,9 @@ suite() {
   else nope "fixed_thread_needs_resolve_only a1=$a1 out=$out"; fi
 
   # --- rp_last_seen reads exactly one JSON object ---
-  rc=0; printf '' | (. "$real_bin/lib/review-pr.sh"; rp_last_seen example-author) >/dev/null 2>&1 || rc=$?
+  rc=0; printf '' | (. "$bin/lib/review-pr.sh"; rp_last_seen example-author) >/dev/null 2>&1 || rc=$?
   if [ "$rc" -eq 1 ]; then pass rp_last_seen_empty_input_fails; else nope "rp_last_seen_empty_input_fails rc=$rc"; fi
-  rc=0; printf '{"reviews":[],"comments":[]}{"reviews":[],"comments":[]}' | (. "$real_bin/lib/review-pr.sh"; rp_last_seen example-author) >/dev/null 2>&1 || rc=$?
+  rc=0; printf '{"reviews":[],"comments":[]}{"reviews":[],"comments":[]}' | (. "$bin/lib/review-pr.sh"; rp_last_seen example-author) >/dev/null 2>&1 || rc=$?
   if [ "$rc" -eq 1 ]; then pass rp_last_seen_two_values_fail; else nope "rp_last_seen_two_values_fail rc=$rc"; fi
 
   # --- last_seen_excludes_author_and_status ------------------------------------------------------------
@@ -439,8 +439,13 @@ suite() {
     pass approve_before_record_passes
   else nope "approve_before_record_passes action=$action check_rc=$rc rec=$(record) err=$(cat "$tmp/err2")"; fi
 
+  # --- rp_last_seen needs exactly one non-empty argument ---
+  rc=0; printf '{"reviews":[],"comments":[]}' | (. "$bin/lib/review-pr.sh"; rp_last_seen) >/dev/null 2>&1 || rc=$?
+  if [ "$rc" -eq 1 ]; then pass rp_last_seen_no_argument_fails; else nope "rp_last_seen_no_argument_fails rc=$rc"; fi
+  rc=0; printf '{"reviews":[],"comments":[]}' | (. "$bin/lib/review-pr.sh"; rp_last_seen '') >/dev/null 2>&1 || rc=$?
+  if [ "$rc" -eq 1 ]; then pass rp_last_seen_empty_author_fails; else nope "rp_last_seen_empty_author_fails rc=$rc"; fi
   # --- rp_last_seen takes the author and nothing else ---
-  rc=0; printf '{"reviews":[],"comments":[]}' | (. "$real_bin/lib/review-pr.sh"; rp_last_seen example-author "$H1") >/dev/null 2>&1 || rc=$?
+  rc=0; printf '{"reviews":[],"comments":[]}' | (. "$bin/lib/review-pr.sh"; rp_last_seen example-author "$H1") >/dev/null 2>&1 || rc=$?
   if [ "$rc" -eq 1 ]; then pass rp_last_seen_second_argument_fails; else nope "rp_last_seen_second_argument_fails rc=$rc"; fi
 
   # --- third_party_text_ignored ---------------------------------------------------------------------------
@@ -625,5 +630,7 @@ try_lib_mutant() { # try_lib_mutant <name> <sed args...>
   if (bin="$mutants_dir"; suite >/dev/null 2>&1); then nope "mutant $name survived"; else pass "mutant $name caught"; fi
 }
 try_lib_mutant record_counts_approval -e 's/def plain_approval: .*;$/def plain_approval: false;/'
+try_lib_mutant arg_check_dropped -e 's/\[ \$# -eq 1 \] \&\& //'
+try_lib_mutant empty_author_allowed -e 's/ \&\& \[ -n "\$1" \]//'
 
 exit "$fail"

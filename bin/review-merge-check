@@ -23,8 +23,8 @@ set -euo pipefail
 # an approval made before the record was written would keep the check failing.
 # Requesting the approval adds such a review after the record, and a person may
 # approve before it; neither moves last_seen. A push after the record is caught
-# by the head comparison. Only authors, types, states, counts and times are
-# read. No body is read, so a line in a comment that looks like a convergence
+# by the head comparison. Only author logins, states, comment counts and times
+# are read. No body is read, so a line in a comment that looks like a convergence
 # record changes nothing. What was measured: the approve workflow
 # (.github/scripts/approve-agent-pr.sh) gives event=APPROVE with a fixed body;
 # on two merged PRs the review had state APPROVED, commit = the head at that

@@ -17,16 +17,16 @@
 # Authors are compared by login lower-cased with a trailing `[bot]` removed, on
 # both sides: GraphQL logins of bots carry no suffix, `gh pr view` and the REST
 # API may. An author whose login is null (a deleted account) is not the PR's
-# author. No text of a body is read; only authors, types, states, counts and
-# times.
+# author. No text of a body is read; only author logins, states, comment
+# counts and times.
 #
 # An approval without an inline comment is never part of the value: a review
 # whose state is APPROVED and whose commentCount is 0 (a missing commentCount
 # does not count as 0). Whoever approved (a person or a bot), whatever the body
 # says and whichever commit it was made on. An approval says the PR may be
-# merged; it is not something to read and act on, and one that lands before or
-# after the convergence record is written would otherwise keep the record and
-# the check apart. A push after the record is stopped by comparing heads, so
+# merged; it is not something to read and act on, and one requested after the
+# record was written would otherwise always make last_seen newer than the record.
+# Record and check both call this function, so they share one definition. A push after the record is stopped by comparing heads, so
 # the commit of the approval is not looked at. An approval with an inline
 # comment may hold a finding and is counted. The verdict rests on the state and
 # the count only, not on the body, the login or author.type, so it does not

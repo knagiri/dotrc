@@ -119,10 +119,8 @@ set -euo pipefail
 #      failure (gh-pr-checks' rules).
 #   converged writes the PR convergence record (rl_pr_record_path)
 #     {pr, head, base, last_seen, approve_gate}
-#   with base the PR's baseRefName, last_seen from rp_last_seen with the PR
-#   author as its only argument (approvals without an inline comment are left
-#   out; bin/review-merge-check computes it the same way, so an approval made
-#   before or after the record does not keep the check from matching) and
+#   with base the PR's baseRefName, last_seen from rp_last_seen
+#   (bin/lib/review-pr.sh) and
 #   approve_gate from the local convergence record. Nothing else
 #   writes it, and every other action removes a record of this PR, so the
 #   record exists only for a head that met every condition above.
