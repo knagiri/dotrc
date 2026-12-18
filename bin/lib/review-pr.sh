@@ -23,16 +23,16 @@
 # With <head> (40 hex digits) a review is left out of the value when all of
 #   - its commit is <head>,
 #   - its state is APPROVED,
-#   - its author.type is Bot,
 #   - it carries no inline comment (commentCount is 0; a missing commentCount
 #     does not count as 0).
-# That is the approval the approve workflow gives a head that every gate passed:
-# an approval requested after the record was written would otherwise always make
-# `last_seen` newer than the record. The body is not looked at: telling the
-# workflow's review apart by its wording would make the verdict depend on
-# notification text, and an inline comment (a finding) is still counted. The
-# login is not looked at either. A person's approval is not left out (the type
-# is User); neither is an approval of an older head.
+# Whoever approved (a person or a bot) and whatever the body says. The approver
+# says the head may be merged, so a body is a note on that approval; an approval
+# requested after the record was written would otherwise always make
+# `last_seen` newer than the record. The verdict rests on the state field only:
+# neither the body nor the login nor author.type is read, so it does not depend
+# on notification wording or bot names. An inline comment is a finding and is
+# still counted, and an approval of an older head did not see the current diff,
+# so it is counted too.
 #
 # Returns 1 with a message on stderr when the input is not the expected JSON.
 rp_last_seen() {
@@ -43,7 +43,7 @@ rp_last_seen() {
     def theirs: ((.author.login // null) == null) or ((.author.login | norm) != ($author | norm));
     def ts(a; b): [a, b] | map(select(. != null)) | max;
     def approval_for_head:
-      $head != "" and .state == "APPROVED" and .author.type == "Bot"
+      $head != "" and .state == "APPROVED"
       and .commit == $head and .commentCount == 0;
     ( [ (.reviews[]  | select(theirs and (approval_for_head | not)) | ts(.submittedAt; .updatedAt)),
         (.comments[] | select(theirs)                               | ts(.createdAt; .updatedAt)) ]

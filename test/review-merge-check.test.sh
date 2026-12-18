@@ -165,19 +165,25 @@ if [ "$rc" -eq 4 ]; then pass approve_without_flag_fails; else nope "approve_wit
 run "$bin/review-merge-check" 42 --allow-approve
 if [ "$rc" -eq 0 ] && jq -e '.last_seen == "'$T1'"' <<<"$out" >/dev/null; then pass approve_only_review_passes_with_flag; else nope "approve_only_review_passes_with_flag rc=$rc out=$out err=$err"; fi
 
-# the body is not looked at
-approve_body="$(rev example-approver Bot APPROVED $HEAD1 0 $T3 | jq -c '.body = "Approved by the approve workflow: every gate passed for abc."')"
+# the body is a note on the approval: not looked at
+approve_body="$(rev example-approver Bot APPROVED $HEAD1 0 $T3 | jq -c '.body = "Looks good; one nit for later."')"
 set_comments "$(doc "[$reviewer, $approve_body]" '[]')"
 run "$bin/review-merge-check" 42 --allow-approve
-if [ "$rc" -eq 0 ]; then pass approve_with_body_passes_with_flag; else nope "approve_with_body_passes_with_flag rc=$rc out=$out"; fi
+if [ "$rc" -eq 0 ] && jq -e '.last_seen == "'$T1'"' <<<"$out" >/dev/null; then pass approve_with_body_passes_with_flag; else nope "approve_with_body_passes_with_flag rc=$rc out=$out"; fi
+
+# a person's approval is left out as well, with or without a body
+human_approve="$(rev example-person User APPROVED $HEAD1 0 $T3 | jq -c '.body = "LGTM"')"
+set_comments "$(doc "[$reviewer, $human_approve]" '[]')"
+run "$bin/review-merge-check" 42 --allow-approve
+if [ "$rc" -eq 0 ] && jq -e '.last_seen == "'$T1'"' <<<"$out" >/dev/null; then pass human_approve_passes_with_flag; else nope "human_approve_passes_with_flag rc=$rc out=$out"; fi
 
 set_comments "$(doc "[$reviewer, $(rev example-approver Bot APPROVED $HEAD1 1 $T3)]" '[]')"
 run "$bin/review-merge-check" 42 --allow-approve
 if [ "$rc" -eq 4 ]; then pass approve_with_thread_fails; else nope "approve_with_thread_fails rc=$rc out=$out"; fi
 
-set_comments "$(doc "[$reviewer, $(rev example-approver User APPROVED $HEAD1 0 $T3)]" '[]')"
+set_comments "$(doc "[$reviewer, $(rev example-person User APPROVED $HEAD1 1 $T3)]" '[]')"
 run "$bin/review-merge-check" 42 --allow-approve
-if [ "$rc" -eq 4 ]; then pass approve_by_user_fails; else nope "approve_by_user_fails rc=$rc out=$out"; fi
+if [ "$rc" -eq 4 ]; then pass human_approve_with_thread_fails; else nope "human_approve_with_thread_fails rc=$rc out=$out"; fi
 
 set_comments "$(doc "[$reviewer, $(rev example-approver Bot APPROVED $HEAD0 0 $T3)]" '[]')"
 run "$bin/review-merge-check" 42 --allow-approve
@@ -261,7 +267,6 @@ set_view "$HEAD1" main
 set_record "$(base_rec "\"$T1\"")"
 fx_approve() { set_comments "$(doc "[$reviewer, $1]" '[]')"; }
 fx_state()  { fx_approve "$(rev example-approver Bot CHANGES_REQUESTED $HEAD1 0 $T3)"; }
-fx_user()   { fx_approve "$(rev example-approver User APPROVED $HEAD1 0 $T3)"; }
 fx_oldhead(){ fx_approve "$(rev example-approver Bot APPROVED $HEAD0 0 $T3)"; }
 fx_thread() { fx_approve "$(rev example-approver Bot APPROVED $HEAD1 1 $T3)"; }
 fx_author() { set_comments "$(doc "[$reviewer]" "[$(com Author-Bot User mine $T3 $T3)]")"; }
@@ -270,25 +275,29 @@ fx_deleted() { set_comments "$(doc "[$reviewer, $(rev example-reviewer Bot COMME
 fx_base()   { set_view "$HEAD1" develop; set_comments "$(doc "[$reviewer]" '[]')"; }
 
 # The author fixtures pass in the original (rc 0), so they are checked the other way round.
-mutant approve_state  lib/review-pr.sh 's/\.state == "APPROVED" and //'        fx_state  --allow-approve
-mutant approve_type   lib/review-pr.sh 's/ and \.author\.type == "Bot"//'       fx_user   --allow-approve
+mutant approve_state  lib/review-pr.sh 's/ and \.state == "APPROVED"$//'       fx_state  --allow-approve
 mutant approve_commit lib/review-pr.sh 's/ and \.commit == \$head//'            fx_oldhead --allow-approve
 mutant approve_thread lib/review-pr.sh 's/ and \.commentCount == 0;/;/'         fx_thread --allow-approve
 mutant deleted_counted lib/review-pr.sh 's/def theirs: .*;$/def theirs: ((.author.login \/\/ null) != null) and ((.author.login | norm) != ($author | norm));/' fx_deleted
 mutant base_compare   review-merge-check '/\.base != \$base/d'                  fx_base
 set_view "$HEAD1" main
 
-mutant_rc0() { # <name> <file> <sed> <fixture-fn>: the original passes, the mutant must fail with rc 4
-  local name="$1" f="$2" expr="$3" fx="$4" o m
+mutant_rc0() { # <name> <file> <sed> <fixture-fn> [<check args>]: the original passes, the mutant must fail with rc 4
+  local name="$1" f="$2" expr="$3" fx="$4" o m; shift 4
   rm -rf "$mut"; mkdir -p "$mut"; cp -R "$bin/." "$mut/"
   if ! mutate_file "$bin/$f" "$mut/$f" -e "$expr"; then nope "mutant $name: $mutate_err"; return; fi
   "$fx"
-  o="$(cd "$repo" && FIX="$fix" REVIEW_WRAPPER_DIR="$tmp/wrappers" PATH="$tmp/stub:$PATH" "$bin/review-merge-check" 42 >/dev/null 2>&1; echo $?)"
-  m="$(cd "$repo" && FIX="$fix" REVIEW_WRAPPER_DIR="$tmp/wrappers" PATH="$tmp/stub:$PATH" "$mut/review-merge-check" 42 >/dev/null 2>&1; echo $?)"
+  o="$(cd "$repo" && FIX="$fix" REVIEW_WRAPPER_DIR="$tmp/wrappers" PATH="$tmp/stub:$PATH" "$bin/review-merge-check" 42 "$@" >/dev/null 2>&1; echo $?)"
+  m="$(cd "$repo" && FIX="$fix" REVIEW_WRAPPER_DIR="$tmp/wrappers" PATH="$tmp/stub:$PATH" "$mut/review-merge-check" 42 "$@" >/dev/null 2>&1; echo $?)"
   if [ "$o" = 0 ] && [ "$m" = 4 ]; then pass "mutant_${name}_caught"; else nope "mutant $name: original rc=$o mutant rc=$m"; fi
 }
 mutant_rc0 author_excluded lib/review-pr.sh 's/def theirs: .*;$/def theirs: true;/' fx_author
 mutant_rc0 author_normalized lib/review-pr.sh 's/ | sub([^)]*)//' fx_suffix
+# Narrowing the approval back to bots, or to reviews without a body, must be caught.
+fx_human() { fx_approve "$(rev example-person User APPROVED $HEAD1 0 $T3 | jq -c '.body = "LGTM"')"; }
+fx_body()  { fx_approve "$(rev example-approver Bot APPROVED $HEAD1 0 $T3 | jq -c '.body = "Looks good."')"; }
+mutant_rc0 approve_bot_only  lib/review-pr.sh 's/\.state == "APPROVED"$/.state == "APPROVED" and .author.type == "Bot"/' fx_human --allow-approve
+mutant_rc0 approve_body_only lib/review-pr.sh 's/\.state == "APPROVED"$/.state == "APPROVED" and (.body \/\/ "") == ""/'  fx_body  --allow-approve
 
 [ "$fail" -eq 0 ] && echo "all passed"
 exit "$fail"

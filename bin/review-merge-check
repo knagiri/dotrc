@@ -24,18 +24,19 @@ set -euo pipefail
 # --allow-approve: reviews matching all of
 #   - made on the PR's current head (commit == headRefOid),
 #   - state APPROVED,
-#   - author.type == Bot,
 #   - no inline comment (commentCount == 0)
-# are left out of last_seen now. Requesting the approval is what adds such a
-# review after the record was written. What was measured: the approve workflow
-# (.github/scripts/approve-agent-pr.sh) gives event=APPROVE with the fixed body
-# "Approved by the approve workflow: every gate passed for <sha>."; on two
-# merged PRs the review had author.type Bot, state APPROVED, commit = the head
-# at that time and no thread. So a review with no body does not describe it; the
-# body is deliberately not part of the condition: a verdict that depends on the
-# wording of a notification would break when the wording changes, and an inline
-# comment (a finding) is still counted. The login is not part of it either.
-# Without the flag nothing is left out.
+# are left out of last_seen now, whether a person or a bot approved and whether
+# the review has a body. Requesting the approval is what adds such a review
+# after the record was written. The approver says the head may be merged, so a
+# body is a note on that approval. The condition reads the state field, not the
+# body, the login or author.type: a verdict that depends on the wording of a
+# notification or the name of a bot would break when either changes. An
+# approval with an inline comment (a finding) and an approval of an older head
+# (it did not see the current diff) are still counted. Without the flag nothing
+# is left out. What was measured: the approve workflow
+# (.github/scripts/approve-agent-pr.sh) gives event=APPROVE with a fixed body;
+# on two merged PRs the review had state APPROVED, commit = the head at that
+# time and no thread, so a condition requiring an empty body would not match it.
 #
 # Exit codes (check):
 #   0  they match
