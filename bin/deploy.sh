@@ -254,6 +254,31 @@ else
     fi
 fi
 
+# Machine-local git config (~/.gitconfig).
+# Git reads ~/.config/git/config (linked to dot/git/config; git reads this path
+# when XDG_CONFIG_HOME is unset) first and ~/.gitconfig second, so single-valued
+# settings in ~/.gitconfig win; and when ~/.gitconfig exists, `git config --global`
+# writes there instead of into the tracked dot/git/config
+# (docs/design/machine-local-config-overlay.md).
+# Created with comments only when absent; any existing file or symlink
+# (including a broken one) is left untouched.
+__gitconfig="${HOME}/.gitconfig"
+if [ ! -e "${__gitconfig}" ] && [ ! -L "${__gitconfig}" ]; then
+    if printf '%s\n' \
+        '# Machine-local git config (untracked; overrides ~/.config/git/config).' \
+        '# Put host-specific values here, e.g.:' \
+        '# [user]' \
+        '#     signingkey = ~/.ssh/id_ed25519' \
+        '# Because this file exists, `git config --global` writes here instead of dot/git/config.' \
+        >"${__gitconfig}"; then
+        echo "deploy.sh: created ${__gitconfig}; set user.signingkey (or gpg.ssh.defaultKeyCommand) there (required by gpg.format=ssh and commit.gpgsign=true in dot/git/config)" >&2
+    else
+        echo "deploy.sh: failed to create ${__gitconfig}" >&2
+    fi
+elif [ -L "${__gitconfig}" ] && [ ! -e "${__gitconfig}" ]; then
+    echo "deploy.sh: ${__gitconfig} is a broken symlink; skipped creating ${__gitconfig}" >&2
+fi
+
 # git hook: githooks/post-merge rebuilds bin/agent-queue after a pull that
 # changes src/agent-queue. Linked as a symlink so later edits to the hook take
 # effect without a re-run. `--git-path` resolves to the common dir's hooks/
