@@ -195,6 +195,8 @@
       "Bash(rm -rf .git)",
       "Bash(git push --force-with-lease *)",
       "Bash(git push -f *)",
+      "Bash(review-push --force-with-lease *)",
+      "Bash(review-push -f *)",
       "Bash(docker system prune -af)",
       "Bash(npm publish *)",
       "Edit(/etc/**)",

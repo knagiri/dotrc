@@ -1,12 +1,12 @@
 ---
 name: local-review-loop
-description: ローカルの差分と指摘の一覧を、author とは独立したレビュー役と修正役で収束させる必要があるときに使う（push や PR 上の処置は行わない）。人から頼まれた一回きりのレビューには使わない。
+description: ローカル branch の差分と指摘を、push や PR 操作なしで繰り返しレビュー・修正したいときに使う。人から頼まれた一回きりのレビューには使わない。
 allowed-tools: Read, Grep, Glob, Task
 ---
 
 # local-review-loop
 
-現在の branch のローカル差分と指摘の一覧を、author とは独立したレビュー役と修正役の fresh subagent で繰り返し確認・修正し、ローカルの収束の記録を残す。push・PR 作成・PR 上の処置（reply / resolve / PR 本文の更新 / issue 起票）・merge・専門レビューの実行は行わない。
+現在の branch のローカル差分と指摘の一覧を、author とは独立したレビュー役と修正役の fresh subagent で繰り返し確認・修正し、ローカルの収束の記録を残す。push・PR 作成・PR 上の処置（reply / resolve / PR 本文の更新 / issue 起票）・merge・専門レビューは実行しない。
 
 上限・再起動・絞り込み・収束と停止の判定・一覧の更新・ローカルの収束の記録の書き出しは `bin/review-local-state` が行う。この skill は script が返す `action` に従って subagent を起動し、出力ファイルのパスを script へ渡すことと、最後の報告だけを担う。
 
@@ -16,14 +16,14 @@ allowed-tools: Read, Grep, Glob, Task
 - `--pr <N>`（任意）: PR 番号。指定するとレビュー役が PR 用の追加指示書も読む
 - `--draft <file>`（任意）: PR の title と本文の下書きファイルパス
 - `--narrow`（任意）: レビュー 1 回目から correctness と安全性だけに絞り込む
-- `--sort-only`（任意）: 仕分けだけを行い修正役を起動しない
+- `--sort-only`（任意）: 仕分けだけをして修正役を起動しない
 - 担当領域（`<SCOPE>`）: この変更の担当範囲・判断の基準・確定事項の原文。要約しない。指定が無ければ「限定なし（変更全体が担当）」とする
 
 ## 契約
 
 - 終端は `action` が `converged`（収束）か `stop`（停止）の 2 つだけである。収束の記録は `review-local-state` が git dir に保存するため、値を書き写して後続へ渡さない
 - レビュー役と修正役は、会話履歴を持たない fresh subagent として起動する（`fork` は使わない）。モデル tier を固定し、指示書は別ファイルを `Read` させる（指示書本文や入力ファイルの中身を起動プロンプトへ書き写さない）
-- レビュー役はコードを変更しない。修正役はローカルの commit だけを行い、push や PR 操作は行わない
+- レビュー役はコードを変更しない。修正役はローカルの commit だけをして、push や PR 操作はしない
 - レビュー結果は PR に投稿せず、session の最終メッセージとして出力する
 
 ## 手順
@@ -55,9 +55,9 @@ allowed-tools: Read, Grep, Glob, Task
    - `action` が `"converged"` または `"stop"`:
      繰り返しを終えて手順 3 へ進む。
 
-   `reviewer-done` または `fixer-done` が非 0 で終了したら停止し、stderr の内容を最終メッセージで報告する。
+   subagent（`Task` / `invoke_subagent`）がエラー終了して `output` ファイルを作れなかった場合も含め、終了後は必ず対応する `reviewer-done <output>` または `fixer-done <output>` を呼び、script に失敗回数と再起動・停止を判定させる。`reviewer-done` または `fixer-done` が非 0 で終了したら停止し、stderr の内容を最終メッセージで報告する。
 
-3. **報告**: 最後の `action`（収束か停止か）、`review`（レビュー回数）、`reason`、および各回の `output` ファイルから集計した指摘と結果（重大度 `high` → `medium` → `low` 順。`high` の却下・後回し、`human`、残存 `to_fix`、`follow-up:` 候補を明示する）を session の最終メッセージとして出力する。
+3. **報告**: 最後の `action`（収束か停止か）、`review`（レビュー回数）、`reason`、および集計した指摘と結果（重大度 `high` → `medium` → `low` 順。`high` の却下・後回し、`human`、残存 `to_fix`、`follow-up:` 候補を明示する）を session の最終メッセージとして出力する。集計時は再起動で破棄された `output` ファイルを除外し、最後のレビュー役の `input.items` に最後の受理済み `output`（`changes` / `new_items`、および直後に修正役が走って受理済み出力があればその `fixed` / `unfixed`）を重ねて最終状態を求める。各回の経緯には受理済み `output` だけを使う。
 
 ## subagent への受け渡し形
 

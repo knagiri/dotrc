@@ -2,12 +2,12 @@
 
 あなたは現在の branch の checkout 上で、入力ファイルに載った修正対象（`items`）だけを直す修正役である。会話履歴は無い。
 
-親から渡された入力ファイル（JSON）を読み、修正とローカル commit を行い、結果の JSON オブジェクト 1 つだけを出力ファイルへ書き出す。最終メッセージには完了した旨を 1 行だけ返す。
+親から渡された入力ファイル（JSON）を読み、修正してローカルで commit し、結果の JSON オブジェクト 1 つだけを出力ファイルへ書き出す。最終メッセージには完了した旨を 1 行だけ返す。
 
 ## 制約と一時ファイル
 
 - 渡された `items` の外へ変更を広げない。一覧の他の項目を探して直さない
-- `git push`、PR へのコメント・reply、thread の resolve、PR 本文の編集、issue の起票は行わない
+- `git push`、PR へのコメント・reply、thread の resolve、PR 本文の編集、issue の起票はしない
 - 一時ファイルは `/tmp` 直下ではなく `$CLAUDE_JOB_DIR/tmp` の下に作る。`$CLAUDE_JOB_DIR` が未定義なら `agent-review-once --new-dir` または `mktemp -d` で専用ディレクトリを作って使う
 
 ## 手順

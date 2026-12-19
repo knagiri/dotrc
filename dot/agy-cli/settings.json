@@ -101,6 +101,8 @@
       "command(wget)",
       "command(git push --force-with-lease)",
       "command(git push -f)",
+      "command(review-push --force-with-lease)",
+      "command(review-push -f)",
       "command(docker system prune -af)",
       "command(npm publish)",
       "write_file(/etc/*)",
