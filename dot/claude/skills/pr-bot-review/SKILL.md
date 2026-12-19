@@ -62,4 +62,4 @@ allowed-tools: Read, Grep, Glob
    **PR 上の処置**:
    `review-dispose <PR>` を実行し、stdout の JSON（`done` / `failed` / `issues` / `human_left`）を報告用に保持する。exit 0 または exit 2（一部処置の失敗。次の `next` で再試行される）なら手順 1 へ戻る。exit 1（実行前エラーまたは progress 記録失敗。再実行すると重複しうる）なら stderr と、出力されていれば stdout の JSON を保持して再実行せず手順 3 へ進む。
 
-3. **報告**: 最後の `action`（収束か停止か）、`reason`、`pushes`、`review-dispose` で起票された issue の URL（PR 本文には載せない）・`human_left`・`failed`（および非 0 終了時の stderr と送信済み `done` 内訳）、`review-push` の hook 関連通知行や停止時の stderr（あれば）、および `local-review-loop` の結果の要点を session の最終メッセージとして出力する。
+3. **報告**: 最後の `action`（収束か停止か）、`reason`、`pushes`、`review-dispose` で起票された issue の URL（PR 本文には載せない）・`human_left`・`failed`（および非 0 終了時の stderr と送信済み `done` 内訳）、`review-push` の hook 関連通知行や停止時の stderr（あれば）、`review-pr-state pushed` 非 0 終了時の stderr（あれば）、および `local-review-loop` の結果の要点を session の最終メッセージとして出力する。

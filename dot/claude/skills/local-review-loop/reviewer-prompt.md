@@ -16,7 +16,7 @@
 - `base` / `base_ref` / `merge_base` / `head`: 差分の基準と対象の commit
 - `pr`: PR 番号または `null`
 - `draft`: PR の title と本文の下書きファイルパス、または `null`
-- `items`: 現在の指摘の一覧（配列）。各項目は `{id, sources, location, summary, fix, severity, category, state, reason, changed_at_review, issue, pr}`。`pr` は `null` または `{id, kind, updatedAt, progress: {issue, reply, resolve, body}}`（`kind` は `"review" | "comment" | "thread" | "ci"`、`progress.issue` は URL または `null`、`progress.reply` / `resolve` / `body` は真偽値）
+- `items`: 現在の指摘の一覧（配列）。各項目は `{id, sources, location, summary, fix, severity, category, state, reason, changed_at_review, issue, pr}`。`pr` は `null` または `{id, kind, updatedAt, progress: {issue, reply, resolve, body}}`（`kind` は `"review" | "comment" | "thread" | "ci"`、`progress.issue` は URL・`"filed"`（URL 不明で起票済み）または `null`、`progress.reply` / `resolve` / `body` は真偽値）
 - `output`: 結果 JSON を書き出すパス
 - `retry`: 再起動時の前回エラー情報。`null` でないときは `previous_error` の不備を直して出力する
 

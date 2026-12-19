@@ -57,7 +57,7 @@ allowed-tools: Read, Grep, Glob, Task
 
    subagent（`Task` / `invoke_subagent`）がエラー終了して `output` ファイルを作れなかった場合も含め、終了後は必ず対応する `reviewer-done <output>` または `fixer-done <output>` を呼び、script に失敗回数と再起動・停止を判定させる。`reviewer-done` または `fixer-done` が非 0 で終了したら停止し、stderr の内容を最終メッセージで報告する。
 
-3. **報告**: 最後の `action`（収束か停止か）、`review`（レビュー回数）、`reason`、および集計した指摘と結果（重大度 `high` → `medium` → `low` 順。`high` の却下・後回し、`human`、残存 `to_fix`、`follow-up:` 候補を明示する）を session の最終メッセージとして出力する。集計時は再起動で破棄された `output` ファイルを除外し、最後のレビュー役の `input.items` に最後の受理済み `output`（`changes` / `new_items`、および直後に修正役が走って受理済み出力があればその `fixed` / `unfixed`）を重ねて最終状態を求める。各回の経緯には受理済み `output` だけを使う。
+3. **報告**: 最後の `action`（収束か停止か）、`review`（レビュー回数）、`reason`、および集計した指摘と結果（重大度 `high` → `medium` → `low` 順。`high` の却下・後回し、`human`、残存 `to_fix`、`follow-up:` 候補を明示する）を session の最終メッセージとして出力する。集計時は再起動で破棄された `output` ファイルを除外し、最後のレビュー役の `input.items` を基準に、その同じレビュー回で受理された `output` があればその `changes` / `new_items`（および直後に修正役が走って受理済み出力があればその `fixed` / `unfixed`）を重ねて最終状態を求める（その回の受理済み `output` が無ければ `input.items` をそのまま使う）。各回の経緯には受理済み `output` だけを使う。
 
 ## subagent への受け渡し形
 
