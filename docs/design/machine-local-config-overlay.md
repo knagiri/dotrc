@@ -41,7 +41,7 @@ deploy 側合成の各対象（共通・overlay・live・状態）の配置は�
 
 ### git: `~/.gitconfig` を使い、`[include]` は使わない
 
-git では `$XDG_CONFIG_HOME/git/config` に続けて `~/.gitconfig` が読まれ、単一値の設定では後に読まれた `~/.gitconfig` の値が使われる。さらに `~/.gitconfig` が実在すると、`git config --global` の書き込み先も `~/.gitconfig` になる。ツールの書き込みが tracked の `dot/git/config` に入らなくなるので、この二層の読み込みを採る。`[include]` でローカルファイルを読ませる案は、読み込みは分けられても `git config --global` の書き込み先が tracked 側に残るため採らない。
+git では `${XDG_CONFIG_HOME:-~/.config}/git/config` に続けて `~/.gitconfig` が読まれ（`deploy.sh` がリンクするのは `~/.config/git/config` 固定で、`XDG_CONFIG_HOME` 未設定時に読まれる）、単一値の設定では後に読まれた `~/.gitconfig` の値が使われる。さらに `~/.gitconfig` が実在すると、`git config --global` の書き込み先も `~/.gitconfig` になる。ツールの書き込みが tracked の `dot/git/config` に入らなくなるので、この二層の読み込みを採る。`[include]` でローカルファイルを読ませる案は、読み込みは分けられても `git config --global` の書き込み先が tracked 側に残るため採らない。
 
 署名鍵（`user.signingkey` または `gpg.ssh.defaultKeyCommand`）などホストごとに違う値は `~/.gitconfig` に置く。`gpg.format = ssh` と `commit.gpgsign = true` のように共通設定（`dot/git/config`）に残る値はすべてのホストで共有され、共通設定に無い値は `~/.gitconfig` で補われ、共通設定にある値を変えたいときは `~/.gitconfig` に書いた値で上書きされる。`~/.gitconfig` が存在しないときは、`deploy.sh` により用途をコメントで書いた初期ファイルが作成される。既存のファイルや symlink があるときは変更されない。
 

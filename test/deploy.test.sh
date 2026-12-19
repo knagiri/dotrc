@@ -1078,25 +1078,25 @@ mutate_o deploy-clobber-gitcfg.sh 's|^if \[ ! -e "${__gitconfig}" \] && \[ ! -L 
 mutate_o deploy-clobber-broken-gitcfg.sh 's|^if \[ ! -e "${__gitconfig}" \] && \[ ! -L "${__gitconfig}" \]; then$|if [ ! -e "${__gitconfig}" ]; then|'
 check "the ~/.gitconfig controls really differ from deploy.sh" "$mutate_bad_o"
 
-home_o6="$sandbox/home_o6"; mkdir -p "$home_o6/.config"
-run "$orepo/bin/deploy-nogitcfg.sh" "$home_o6"; rc_o6=$?
+home_o_c1="$sandbox/home_o_c1"; mkdir -p "$home_o_c1/.config"
+run "$orepo/bin/deploy-nogitcfg.sh" "$home_o_c1"; rc_o_c1=$?
 check "control: without the creation block, a missing ~/.gitconfig is not created" \
-  "$(if [ "$rc_o6" -eq 0 ] && [ ! -e "$home_o6/.gitconfig" ] && [ ! -L "$home_o6/.gitconfig" ]
+  "$(if [ "$rc_o_c1" -eq 0 ] && [ ! -e "$home_o_c1/.gitconfig" ] && [ ! -L "$home_o_c1/.gitconfig" ]
      then echo 0; else echo 1; fi)"
 
-home_o7="$sandbox/home_o7"; mkdir -p "$home_o7/.config"
-printf '[user]\n\tname = keep-me\n' >"$home_o7/.gitconfig"
-run "$orepo/bin/deploy-clobber-gitcfg.sh" "$home_o7"; rc_o7=$?
+home_o_c2="$sandbox/home_o_c2"; mkdir -p "$home_o_c2/.config"
+printf '[user]\n\tname = keep-me\n' >"$home_o_c2/.gitconfig"
+run "$orepo/bin/deploy-clobber-gitcfg.sh" "$home_o_c2"; rc_o_c2=$?
 check "control: without the absence check, an existing ~/.gitconfig would be overwritten" \
-  "$(if [ "$rc_o7" -eq 0 ] && ! grep -qF 'keep-me' "$home_o7/.gitconfig"
+  "$(if [ "$rc_o_c2" -eq 0 ] && ! grep -qF 'keep-me' "$home_o_c2/.gitconfig"
      then echo 0; else echo 1; fi)"
 
-home_o8="$sandbox/home_o8"; mkdir -p "$home_o8/.config"
-o8_missing="$sandbox/o8-missing.gitconfig"
-ln -s "$o8_missing" "$home_o8/.gitconfig"
-run "$orepo/bin/deploy-clobber-broken-gitcfg.sh" "$home_o8"; rc_o8=$?
+home_o_c3="$sandbox/home_o_c3"; mkdir -p "$home_o_c3/.config"
+o_c3_missing="$sandbox/o_c3-missing.gitconfig"
+ln -s "$o_c3_missing" "$home_o_c3/.gitconfig"
+run "$orepo/bin/deploy-clobber-broken-gitcfg.sh" "$home_o_c3"; rc_o_c3=$?
 check "control: without ! -L, a broken ~/.gitconfig symlink target would be created" \
-  "$(if [ "$rc_o8" -eq 0 ] && [ -f "$o8_missing" ]
+  "$(if [ "$rc_o_c3" -eq 0 ] && [ -f "$o_c3_missing" ]
      then echo 0; else echo 1; fi)"
 
 exit "$fail"
