@@ -1,0 +1,288 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# review-dispose <PR#> -- carry out the dispositions of the findings list on the
+# PR: resolve the threads of fixed items, reply to and resolve the threads of
+# stale / rejected / deferred items, record the items that cannot be resolved
+# (a review body, a comment) in the PR body, and file the issues of deferred
+# items.
+#
+# Works on the findings list of the cwd's branch (bin/lib/review-list.sh) and
+# looks only at items with `pr != null`:
+#   kind thread   fixed                      -> resolve
+#                 stale|rejected|deferred    -> [file issue] -> reply -> resolve
+#   kind review   fixed|stale|rejected|      -> [file issue] -> a line in the PR
+#   kind comment  deferred                      body section (below)
+#   kind ci       never handled here
+# unsorted, to_fix, human and not_finding items are left alone: a finding that
+# is not a finding is not recorded on the PR at all.
+# `[file issue]` is `gh-issue-file --kind task` for a deferred item whose
+# `issue` is {title, body}; the issue is filed before anything is said on the PR
+# so the reply and the body can say `issue 起票済み`. That is all they say: the
+# number and URL go only to the report on stdout (the issue repo is private, a
+# number in a public PR would link to another issue).
+#
+# Each step is written to the item's pr.progress (rl_set_progress) right after
+# its API call succeeded; a re-run skips the steps already done, so a retry after
+# a failed call never files an issue or posts a reply twice. progress.issue holds
+# the issue URL, or `filed` when gh-issue-file exited 4 (filed, follow-up failed)
+# and no URL could be read from its stderr. If recording a step in the list
+# itself fails the run stops at once (exit 1): going on would repeat the step.
+# One item failing does not stop the others.
+#
+# A thread a person started, or one a person (an author whose type is not Bot,
+# also a deleted account; our own reply, posted as the PR author, does not count)
+# has commented in, gets no reply and no resolve, not
+# even for a fixed item: it is left as it is and reported under `human_left`.
+# The check reads the thread's comments with gh-list-threads; a thread that is
+# not in that list is a failure (nothing is sent).
+#
+# Everything written to the PR that a reviewer or bot supplied (the reason, the
+# summary, the issue's title and body) passes through rdr_neutralize_mentions:
+# every @mention is wrapped in a code span, so nobody is notified. The PR body
+# section, its markers and its line format are in bin/lib/review-dispose-record.sh;
+# nothing outside the markers is changed. The body is read with `gh pr view <PR>
+# --json body` and written back with gh-pr-edit-body, once per run, after all
+# the issues are filed.
+#
+# The sibling wrappers (gh-reply-thread, gh-resolve-thread, gh-pr-edit-body,
+# gh-list-threads, gh-issue-file) are run from $REVIEW_WRAPPER_DIR, by default
+# the directory of this script. gh runs through gh_mise (bin/lib/gh-mise.sh).
+#
+# stdout, one JSON object:
+#   {pr, done: [{id, steps: [issue|reply|resolve|body ...]}],   items finished in this run
+#    failed: [{id, step, error}],        the step that failed; later steps were not tried
+#    issues: [{id, url}],                issues filed in this run (url null when unknown)
+#    human_left: [{id, thread}]}         threads left to a person
+#
+# Exit code: 0 every item that could be handled is finished (nothing to do and
+#   human_left items count as finished) / 2 at least one step failed; run again
+#   to continue from there / 1 either (a) before anything is sent: bad
+#   arguments, a list that cannot be read or written, or a checkout where gh
+#   cannot be set up (nothing sent), or (b) in the middle of the run: recording
+#   a step's progress failed after its API call succeeded (what was sent is in
+#   the report on stdout; running again may repeat it).
+#
+# Usage: review-dispose <PR-number>
+
+here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+# shellcheck source=bin/lib/gh-mise.sh
+. "$here/lib/gh-mise.sh"
+# shellcheck source=bin/lib/review-list.sh
+. "$here/lib/review-list.sh"
+# shellcheck source=bin/lib/review-dispose-record.sh
+. "$here/lib/review-dispose-record.sh"
+
+usage() { echo "usage: review-dispose <PR-number>" >&2; exit "${1:-1}"; }
+case "${1:-}" in -h|--help) usage 0 ;; esac
+[ $# -eq 1 ] || usage 1
+pr="$1"
+[[ "$pr" =~ ^[1-9][0-9]*$ ]] || { echo "review-dispose: PR number must be numeric (got: $pr)" >&2; exit 1; }
+
+wd="${REVIEW_WRAPPER_DIR:-$here}"
+root="$(gh_mise_main_root)" || { echo "review-dispose: not in a git checkout gh can be run from" >&2; exit 1; }
+gh_mise_use "$root"
+
+list="$(rl_list)" || exit 1
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/review-dispose.XXXXXX")" || exit 1
+trap 'rm -rf "$tmp"' EXIT
+
+done_json='[]'; failed_json='[]'; issues_json='[]'; human_json='[]'
+threads=""            # gh-list-threads output, fetched when first needed
+threads_err=""
+pr_author=""          # the PR author, read when a replied thread is checked
+body_ids=()           # items whose line goes into the body this run
+body_lines="$tmp/lines"; : >"$body_lines"
+
+report() {
+  jq -n --arg pr "$pr" --argjson d "$done_json" --argjson f "$failed_json" \
+    --argjson i "$issues_json" --argjson h "$human_json" \
+    '{pr: ($pr | tonumber), done: $d, failed: $f, issues: $i, human_left: $h}'
+}
+add_failed() {  # add_failed <id> <step> <error>
+  failed_json="$(jq -c --arg id "$1" --arg s "$2" --arg e "$3" '. + [{id: $id, step: $s, error: $e}]' <<<"$failed_json")"
+}
+add_done() {  # add_done <id> <steps-json>
+  done_json="$(jq -c --arg id "$1" --argjson s "$2" '. + [{id: $id, steps: $s}]' <<<"$done_json")"
+}
+progress() {  # progress <id> <json>; a list that cannot be written stops the run
+  rl_set_progress "$1" "$2" || {
+    echo "review-dispose: cannot record progress of $1; stopping so no step is repeated" >&2
+    report; exit 1
+  }
+}
+first_line() { head -n 1 <<<"$1"; }
+
+# thread_verdict <thread-id> <replied> -- sets $verdict to `bot`, `human` or
+# `missing:<why>`. <replied> is true when this script already replied to the
+# thread (progress.reply). It is called without a subshell so the
+# gh-list-threads output it fetches stays in $threads and gh-list-threads runs
+# once per run, not once per thread.
+# gh-list-threads returns the first 30 comments of a thread; a thread that has
+# that many may have more, and a person among the rest would go unseen, so it
+# counts as `human` (left alone) rather than `bot`.
+# Our own reply is posted with the PR author's token, so it is a non-Bot
+# comment. When <replied> is true, a thread whose first comment is a Bot's and
+# whose only non-Bot comment is the PR author's (login compared in lower case,
+# without a trailing [bot]) is still `bot`: the retry after a failed resolve
+# must be able to finish. Any other non-Bot comment makes it `human`.
+thread_verdict() {
+  local replied="$2"
+  if [ -z "$threads" ] && [ -z "$threads_err" ]; then
+    if ! threads="$("$wd/gh-list-threads" "$pr" 2>"$tmp/err")"; then
+      threads=""; threads_err="gh-list-threads failed: $(first_line "$(cat "$tmp/err")")"
+    elif ! jq -e 'type == "array"' <<<"$threads" >/dev/null 2>&1; then
+      threads=""; threads_err="gh-list-threads did not return a JSON array"
+    fi
+  fi
+  if [ -n "$threads_err" ]; then verdict="missing:$threads_err"; return; fi
+  if [ "$replied" = true ] && [ -z "$pr_author" ]; then
+    if ! pr_author="$(gh_mise pr view "$pr" --json author --jq '.author.login // ""' 2>"$tmp/err")" || [ -z "$pr_author" ]; then
+      pr_author=""; verdict="missing:cannot read the PR author: $(first_line "$(cat "$tmp/err")")"; return
+    fi
+  fi
+  verdict="$(jq -r --arg id "$1" --arg replied "$replied" --arg author "$pr_author" '
+    def norm: (. // "") | ascii_downcase | sub("\\[bot\\]$"; "");
+    (first(.[] | select(.id == $id)) // null) as $t
+    | if $t == null then "missing:thread not in gh-list-threads output"
+      elif ($t.comments.nodes | length) >= 30 then "human"
+      else ($t.comments.nodes | map(select((.author.__typename // "") != "Bot"))) as $nb
+        | if ($nb | length) == 0 then "bot"
+          elif $replied == "true" and ($nb | length) == 1 and (($t.comments.nodes[0].author.__typename // "") == "Bot")
+               and (($nb[0].author.login | norm) == ($author | norm)) then "bot"
+          else "human" end
+      end' <<<"$threads" 2>/dev/null)" || verdict="missing:cannot read the gh-list-threads output"
+}
+
+label() {  # label <state>
+  case "$1" in fixed) echo 修正済み ;; stale) echo 解消済み ;; rejected) echo 却下 ;; deferred) echo 後回し ;; esac
+}
+
+file_issue() {  # file_issue <id> <item-json> -- sets $step_err on failure
+  local id="$1" item="$2" title out err rc url
+  title="$(jq -r '.issue.title' <<<"$item" | rdr_neutralize_mentions)"
+  jq -r '.issue.body' <<<"$item" | rdr_neutralize_mentions >"$tmp/issue-body"
+  rc=0
+  out="$("$wd/gh-issue-file" --kind task --title "$title" --body-file "$tmp/issue-body" 2>"$tmp/err")" || rc=$?
+  err="$(cat "$tmp/err")"
+  case "$rc" in
+    0) url="$(grep -Eo 'https://[^[:space:]]+' <<<"$out" | tail -n 1 || true)" ;;
+    4) url="$(grep -Eo 'https://[^[:space:]]+' <<<"$err" | tail -n 1 || true)"
+       [ -n "$url" ] || url=filed ;;
+    *) step_err="gh-issue-file exit $rc: $(first_line "$err")"; return 1 ;;
+  esac
+  [ -n "$url" ] || url=filed
+  progress "$id" "$(jq -nc --arg u "$url" '{issue: $u}')"
+  issues_json="$(jq -c --arg id "$id" --arg u "$url" '. + [{id: $id, url: (if $u == "filed" then null else $u end)}]' <<<"$issues_json")"
+}
+
+pr_items="$(jq -c '.items[] | select(.pr != null)' <<<"$list")" || exit 1
+while IFS= read -r item; do
+  id="$(jq -r '.id' <<<"$item")"
+  state="$(jq -r '.state' <<<"$item")"
+  kind="$(jq -r '.pr.kind // ""' <<<"$item")"
+  case "$state" in fixed|stale|rejected|deferred) ;; *) continue ;; esac
+  case "$kind" in thread|review|comment) ;; *) continue ;; esac
+  p_issue="$(jq -r '.pr.progress.issue // ""' <<<"$item")"
+  p_reply="$(jq -r '.pr.progress.reply' <<<"$item")"
+  p_resolve="$(jq -r '.pr.progress.resolve' <<<"$item")"
+  p_body="$(jq -r '.pr.progress.body' <<<"$item")"
+  has_issue="$(jq -r '(.issue != null and .issue.title != null and .issue.body != null)' <<<"$item")"
+  need_issue=false
+  [ "$state" = deferred ] && [ "$has_issue" = true ] && [ -z "$p_issue" ] && need_issue=true
+
+  # What is left to do for this item.
+  if [ "$kind" = thread ]; then
+    todo_other=false
+    if [ "$state" = fixed ]; then [ "$p_resolve" = true ] || todo_other=true
+    else { [ "$p_reply" = true ] && [ "$p_resolve" = true ]; } || todo_other=true; fi
+  else
+    todo_other=false; [ "$p_body" = true ] || todo_other=true
+  fi
+  [ "$need_issue" = true ] || [ "$todo_other" = true ] || continue
+
+  tid="$(jq -r '.pr.id' <<<"$item")"
+  if [ "$kind" = thread ]; then
+    thread_verdict "$tid" "$p_reply"
+    case "$verdict" in
+      human) human_json="$(jq -c --arg id "$id" --arg t "$tid" '. + [{id: $id, thread: $t}]' <<<"$human_json")"; continue ;;
+      missing:*) add_failed "$id" verify "${verdict#missing:}"; continue ;;
+    esac
+  fi
+
+  steps='[]'; step_err=""
+  if [ "$need_issue" = true ]; then
+    if file_issue "$id" "$item"; then steps="$(jq -c '. + ["issue"]' <<<"$steps")"
+    else add_failed "$id" issue "$step_err"; continue; fi
+    p_issue="set"
+  fi
+  # Whether an issue exists for this item (filed now or before): the PR text says so.
+  issue_note=""
+  [ -n "$p_issue" ] && issue_note=" / issue 起票済み"
+
+  reason="$(jq -r '.reason // ""' <<<"$item")"
+  if [ "$kind" = thread ]; then
+    if [ "$state" != fixed ] && [ "$p_reply" != true ]; then
+      text="$(label "$state")"
+      [ -z "$reason" ] || text="$text: $(printf '%s' "$reason" | rdr_text)"
+      printf '%s\n' "$text$issue_note" >"$tmp/reply"
+      rc=0; "$wd/gh-reply-thread" "$tid" "$tmp/reply" >/dev/null 2>"$tmp/err" || rc=$?
+      if [ "$rc" -eq 0 ]; then
+        progress "$id" '{"reply": true}'; steps="$(jq -c '. + ["reply"]' <<<"$steps")"
+      elif [ "$rc" -eq 2 ]; then
+        # The wrapper saw a first comment that is not a Bot's: leave it to a person.
+        human_json="$(jq -c --arg id "$id" --arg t "$tid" '. + [{id: $id, thread: $t}]' <<<"$human_json")"
+        continue
+      else
+        add_failed "$id" reply "gh-reply-thread exit $rc: $(first_line "$(cat "$tmp/err")")"; continue
+      fi
+    fi
+    if [ "$p_resolve" != true ]; then
+      rc=0; "$wd/gh-resolve-thread" "$tid" >/dev/null 2>"$tmp/err" || rc=$?
+      if [ "$rc" -eq 0 ]; then
+        progress "$id" '{"resolve": true}'; steps="$(jq -c '. + ["resolve"]' <<<"$steps")"
+      else
+        add_failed "$id" resolve "gh-resolve-thread exit $rc: $(first_line "$(cat "$tmp/err")")"; continue
+      fi
+    fi
+    add_done "$id" "$steps"
+  else
+    # review / comment: a line in the PR body, written once for all of them below.
+    src="$(jq -r '.sources | join(", ")' <<<"$item" | rdr_text)"
+    summary="$(jq -r '.summary // ""' <<<"$item" | rdr_text)"
+    text="$src（$kind）: $summary — $(label "$state")"
+    [ -z "$reason" ] || text="$text: $(printf '%s' "$reason" | rdr_text)"
+    text="$text$issue_note"
+    rdr_line "$id" "$tid" "$(jq -r '.pr.updatedAt // ""' <<<"$item")" "$state" "$text" >>"$body_lines"
+    body_ids+=("$id")
+    # Finished after the body edit below; the steps so far are kept for the report.
+    printf '%s\n' "$steps" >"$tmp/steps-$id"
+  fi
+done <<<"$pr_items"
+
+if [ "${#body_ids[@]}" -gt 0 ]; then
+  err_msg=""
+  if ! gh_mise pr view "$pr" --json body >"$tmp/view.json" 2>"$tmp/err"; then
+    err_msg="gh pr view failed: $(first_line "$(cat "$tmp/err")")"
+  elif ! jq -j 'if has("body") and ((.body | type) == "string" or .body == null) then (.body // "") else error("no usable .body") end' \
+         "$tmp/view.json" >"$tmp/body.old" 2>"$tmp/err"; then
+    err_msg="gh pr view returned no usable body: $(first_line "$(cat "$tmp/err")")"
+  elif ! rdr_upsert "$tmp/body.old" "$body_lines" >"$tmp/body.new" 2>"$tmp/err"; then
+    err_msg="cannot merge the section into the PR body: $(first_line "$(cat "$tmp/err")")"
+  else
+    rc=0; "$wd/gh-pr-edit-body" "$pr" "$tmp/body.new" >/dev/null 2>"$tmp/err" || rc=$?
+    [ "$rc" -eq 0 ] || err_msg="gh-pr-edit-body exit $rc: $(first_line "$(cat "$tmp/err")")"
+  fi
+  for id in "${body_ids[@]}"; do
+    if [ -n "$err_msg" ]; then
+      add_failed "$id" body "$err_msg"
+    else
+      progress "$id" '{"body": true}'
+      add_done "$id" "$(jq -c '. + ["body"]' "$tmp/steps-$id")"
+    fi
+  done
+fi
+
+report
+[ "$(jq 'length' <<<"$failed_json")" -eq 0 ] || exit 2
+exit 0

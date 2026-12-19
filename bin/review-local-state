@@ -1,0 +1,451 @@
+#!/usr/bin/env bash
+set -euo pipefail
+#
+# review-local-state -- the state machine of one local review loop: it checks
+# what the reviewer and fixer subagents wrote, updates the findings list, and
+# tells the caller what to run next. The caller only relays files; every rule
+# (caps, restarts, narrowing, when to stop) lives here.
+#
+# Usage:
+#   review-local-state start [--base <ref>] [--pr <N>] [--draft <file>]
+#                            [--narrow] [--sort-only]
+#   review-local-state reviewer-done <output-file>
+#   review-local-state fixer-done <output-file>
+#   review-local-state check --base <ref>
+#
+# start, reviewer-done and fixer-done print one JSON line on stdout:
+#   {action: "run_reviewer"|"run_fixer"|"converged"|"stop", review: <N>,
+#    narrow: <bool>, input: <path>|null, output: <path>|null, reason: <string>}
+# For run_reviewer / run_fixer, the subagent reads `input` (JSON) and writes
+# its result to `output`; the caller then passes that same `output` path to
+# reviewer-done / fixer-done. Both paths are in a fresh directory made by
+# `agent-review-once --new-dir` at start (a place a subagent can read and
+# write; the git dir of a linked worktree is not).
+#
+# start
+#   Begins a new loop on the current branch: review 1, counters reset, a fresh
+#   I/O dir, and the local convergence record removed (the record says that the
+#   latest loop converged at that HEAD, so it does not survive a new loop). The
+#   findings list is kept. Prints run_reviewer.
+#   --base: the base to review against. Without it, the branch the symref
+#     origin/HEAD points to, else `origin/main`. The record stores the branch name
+#     with `refs/heads/`, `refs/remotes/origin/` and `origin/` stripped, so it
+#     compares with a PR's baseRefName (rl_base_name in review-list.sh).
+#   --pr: the PR number, passed on to both subagents.
+#   --draft: the PR title/body draft; copied into the I/O dir and named in the
+#     reviewer's input.
+#   --narrow: narrow from review 1 (findings that arrived after a fix was
+#     pushed). Otherwise narrowing starts at review 3. A narrowed review may
+#     leave only correctness / security items in to_fix.
+#   --sort-only: one review, no fixer: after it, any to_fix or human item
+#     stops, otherwise the loop converges.
+#
+# reviewer-done <output-file>
+#   The reviewer's output is
+#     {approve_gate: "ok"|"ng:<reason>",
+#      changes: [{id, state?, reason?, fix?, severity?, category?, location?,
+#                 summary?, issue?}],
+#      new_items: [{location, summary, fix, severity, category, state, reason,
+#                   issue?}]}
+#   Missing, empty or non-JSON output is an API / tool failure. Output of the
+#   wrong shape, a change rl_apply refuses, an item left unsorted, a to_fix
+#   item without `fix`, or (narrowed) a to_fix item that is not correctness /
+#   security is invalid: the list is restored to what it was and the same
+#   review is run again. Both kinds count against one restart budget of 2 per
+#   review; the 3rd failure stops. An approve_gate that is not `ok` or
+#   `ng:<one word without spaces or '='>` becomes `ng:判定なし` (not invalid).
+#   Then, in this order:
+#     to_fix left -> run_fixer, unless this is review 5 or --sort-only: stop
+#     human left  -> stop (waits for a person, including out-of-scope items)
+#     HEAD is not the HEAD the reviewer was started on (reviewer_head, kept in
+#                    the state) -> the next review, or stop at review 5: the
+#                    commit that arrived meanwhile was not reviewed
+#     otherwise   -> converged; writes the local record {head, base,
+#                    approve_gate} to rl_local_record_path
+#
+# fixer-done <output-file>
+#   The fixer's output is {fixed: [<id>...], unfixed: [{id, reason}]}.
+#   Missing, empty, non-JSON or wrong-shaped output is an API / tool failure:
+#   the review is used up and the next one runs; the 2nd failure in a row (a
+#   fixer that returns a result resets the count) stops. Otherwise to_fix
+#   items listed in `fixed` become fixed and those in `unfixed` keep to_fix
+#   with the reason. Whether the fixer changed anything is decided by
+#   comparing HEAD with the HEAD at run_fixer, never by what it says: an
+#   unchanged HEAD with to_fix left stops. Otherwise the next review runs, so
+#   a fresh reviewer checks the fix.
+#
+# check --base <ref>
+#   Exit 0 when the local convergence record exists and matches the current
+#   HEAD and <ref> (normalised as above), 1 otherwise. Prints nothing on stdout;
+#   may print the reason on stderr (detached HEAD). Creates the state directory
+#   when it does not exist.
+#
+# Exit codes: 0 an action was printed (stop included); 1 usage; 2 out of
+# order (no loop started, the loop is not waiting for this subagent, or
+# <output-file> is not the path handed out); 3 git / environment failure
+# (not on a branch, base not found, state not writable). On a non-0 exit
+# nothing is printed on stdout and local-state.json is unchanged. Two things
+# can still have been written: fixer-done may exit 3 after it wrote the fixer's
+# result into the findings list (running it again changes nothing more);
+# reviewer-done may exit 3 (in run_fixer, next_review, emit or the converged
+# record) after rl_apply / rl_add_items wrote its items into the list, and the
+# state stays phase reviewer, so running it again adds new_items a second time;
+# and start removes the local record just before it saves the state (so only a
+# failure of that save leaves the record gone).
+#
+# State: <rl_dir>/local-state.json (see bin/lib/review-list.sh for rl_dir),
+# one loop at a time per branch and worktree:
+#   {review, restarts, fixer_failures, fixer_head, reviewer_head, base, base_ref, pr, draft,
+#    narrow_flag, sort_only, io_dir, phase: "reviewer"|"fixer"|"done",
+#    input, output, last_error, approve_gate}
+
+MAX_REVIEWS=5
+MAX_RESTARTS=2
+MAX_FIXER_FAILURES=2
+NARROW_FROM=3
+
+script_dir="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+# shellcheck source=bin/lib/review-list.sh
+. "$script_dir/lib/review-list.sh"
+
+err() { echo "review-local-state: $*" >&2; }
+die() { local c="$1"; shift; err "$*"; exit "$c"; }
+usage() {
+  cat >&2 <<'EOF'
+usage: review-local-state start [--base <ref>] [--pr <N>] [--draft <file>] [--narrow] [--sort-only]
+       review-local-state reviewer-done <output-file>
+       review-local-state fixer-done <output-file>
+       review-local-state check --base <ref>
+EOF
+  exit 1
+}
+
+st=""   # the state JSON
+sp=""   # its path
+
+sget() { jq -r "$1" <<<"$st"; }
+sset() { st="$(jq -c "$@" <<<"$st")"; }
+save_state() { rl_write "$sp" <<<"$st" || die 3 "cannot write $sp"; }
+
+init_paths() {
+  local d
+  d="$(rl_dir)" || die 3 "no state dir (not in a git checkout, or HEAD is detached)"
+  sp="$d/local-state.json"
+}
+
+load_state() {
+  init_paths
+  [ -f "$sp" ] || die 2 "no loop started on this branch; run start first"
+  st="$(jq -ce 'select(type == "object")' "$sp")" || die 3 "$sp is not a state file"
+}
+
+head_now() { git rev-parse --verify -q HEAD || die 3 "cannot read HEAD"; }
+
+is_narrow() {
+  [ "$(sget .review)" -ge "$NARROW_FROM" ] || [ "$(sget .narrow_flag)" = true ]
+}
+
+# emit <action> <reason> -- print the action line and save the state.
+emit() {
+  local narrow=false input=null output=null
+  is_narrow && narrow=true
+  case "$1" in
+    run_reviewer|run_fixer)
+      input="$(jq -n --arg p "$(sget .input)" '$p')"
+      output="$(jq -n --arg p "$(sget .output)" '$p')" ;;
+    *) sset '.phase = "done" | .input = null | .output = null' ;;
+  esac
+  if [ "${drop_local_record:-0}" = 1 ]; then
+    rm -f "$(rl_local_record_path)" || die 3 "cannot remove the local record"
+  fi
+  save_state
+  jq -cn --arg a "$1" --argjson r "$(sget .review)" --argjson n "$narrow" \
+    --argjson i "$input" --argjson o "$output" --arg why "$2" \
+    '{action: $a, review: $r, narrow: $n, input: $i, output: $o, reason: $why}'
+  exit 0
+}
+
+# Writes the reviewer's input and points the state at it.
+run_reviewer() { # <reason>
+  local n r io in out head mb narrow=false list
+  n="$(sget .review)"; r="$(sget .restarts)"; io="$(sget .io_dir)"
+  in="$io/review-$n-reviewer-$r.input.json"
+  out="$io/review-$n-reviewer-$r.output.json"
+  head="$(head_now)"
+  mb="$(git merge-base "$(sget .base_ref)" HEAD)" || die 3 "no merge-base between $(sget .base_ref) and HEAD"
+  is_narrow && narrow=true
+  list="$(rl_list)" || die 3 "cannot read the findings list"
+  rm -f "$out"
+  jq -n --argjson st "$st" --argjson list "$list" --arg head "$head" --arg mb "$mb" \
+    --arg out "$out" --argjson narrow "$narrow" \
+    --argjson maxr "$MAX_REVIEWS" --argjson maxrs "$MAX_RESTARTS" '
+    {review: $st.review, max_reviews: $maxr, narrow: $narrow, sort_only: $st.sort_only,
+     base: $st.base, base_ref: $st.base_ref, merge_base: $mb, head: $head,
+     pr: $st.pr, draft: $st.draft, items: $list.items, output: $out,
+     retry: (if $st.restarts > 0
+             then {attempt: $st.restarts, max: $maxrs, previous_error: $st.last_error}
+             else null end)}' | rl_write "$in" || die 3 "cannot write $in"
+  sset --arg in "$in" --arg out "$out" --arg h "$head" \
+    '.phase = "reviewer" | .input = $in | .output = $out | .reviewer_head = $h'
+  emit run_reviewer "$1"
+}
+
+run_fixer() {
+  local n io in out head list
+  n="$(sget .review)"; io="$(sget .io_dir)"
+  in="$io/review-$n-fixer.input.json"
+  out="$io/review-$n-fixer.output.json"
+  head="$(head_now)"
+  list="$(rl_list)" || die 3 "cannot read the findings list"
+  rm -f "$out"
+  # Only what the reviewer wrote (id, location, summary, fix): never a bot's
+  # text, which the list does not hold either.
+  jq -n --argjson st "$st" --argjson list "$list" --arg head "$head" --arg out "$out" '
+    {review: $st.review, pr: $st.pr, base: $st.base, head: $head, output: $out,
+     items: [$list.items[] | select(.state == "to_fix") | {id, location, summary, fix}]}' \
+    | rl_write "$in" || die 3 "cannot write $in"
+  sset --arg in "$in" --arg out "$out" --arg h "$head" \
+    '.phase = "fixer" | .input = $in | .output = $out | .fixer_head = $h'
+  emit run_fixer "レビュー $n 回目の修正対象を修正役が直す"
+}
+
+next_review() { # <reason>
+  sset '.review += 1 | .restarts = 0 | .last_error = null'
+  run_reviewer "$1"
+}
+
+# Checks the subagent the loop waits for and the path it was handed.
+expect() { # <phase> <output-file>
+  local want got
+  [ "$(sget .phase)" = "$1" ] || die 2 "the loop is not waiting for the $1 (phase: $(sget .phase))"
+  want="$(sget .output)"
+  got="$(readlink -m "$2")"
+  [ "$got" = "$(readlink -m "$want")" ] || die 2 "$2 is not the output handed out ($want)"
+}
+
+# Prints the output file's JSON, or nothing when it is missing / empty / not JSON.
+read_output() {
+  [ -s "$1" ] || return 0
+  jq -cs 'if length == 1 then .[0] else error("expected one JSON value") end' "$1" 2>/dev/null || true
+}
+
+# --- start ------------------------------------------------------------------
+cmd_start() {
+  local base_ref="" pr=null draft="" narrow=false sort_only=false io d head
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --base) [ $# -ge 2 ] || usage; base_ref="$2"; shift 2 ;;
+      --pr) [ $# -ge 2 ] || usage
+            [[ "$2" =~ ^[1-9][0-9]*$ ]] || die 1 "--pr takes a PR number"
+            pr="$2"; shift 2 ;;
+      --draft) [ $# -ge 2 ] || usage; draft="$2"; shift 2 ;;
+      --narrow) narrow=true; shift ;;
+      --sort-only) sort_only=true; shift ;;
+      *) usage ;;
+    esac
+  done
+  [ -z "$draft" ] || [ -f "$draft" ] || die 1 "--draft $draft is not a file"
+  init_paths
+  if [ -z "$base_ref" ]; then
+    # Read origin/HEAD as a symref: `git rev-parse --abbrev-ref origin/HEAD`
+    # prints `origin` (not a branch) when origin/HEAD is a plain ref, and
+    # would make that the base.
+    base_ref="$(git symbolic-ref --quiet refs/remotes/origin/HEAD 2>/dev/null || true)"
+    case "$base_ref" in
+      refs/remotes/origin/?*) base_ref="origin/${base_ref#refs/remotes/origin/}" ;;
+      *) base_ref=origin/main ;;
+    esac
+  fi
+  git rev-parse --verify -q "$base_ref^{commit}" >/dev/null || die 3 "base $base_ref is not a commit"
+  head="$(head_now)"
+  git merge-base "$base_ref" "$head" >/dev/null || die 3 "no merge-base between $base_ref and HEAD"
+  io="$("$script_dir/agent-review-once" --new-dir)" || die 3 "cannot make the I/O dir"
+  if [ -n "$draft" ]; then
+    cp -- "$draft" "$io/pr-draft.md" || die 3 "cannot copy $draft"
+    draft="$io/pr-draft.md"
+  fi
+  rl_local_record_path >/dev/null || die 3 "no state dir"
+  drop_local_record=1   # emit removes the record when everything that can fail has passed
+  st="$(jq -cn --arg br "$base_ref" --arg b "$(rl_base_name "$base_ref")" --argjson pr "$pr" \
+    --arg draft "$draft" --argjson nf "$narrow" --argjson so "$sort_only" --arg io "$io" '
+    {review: 1, restarts: 0, fixer_failures: 0, fixer_head: null, reviewer_head: null, base: $b, base_ref: $br,
+     pr: $pr, draft: (if $draft == "" then null else $draft end), narrow_flag: $nf,
+     sort_only: $so, io_dir: $io, phase: "reviewer", input: null, output: null,
+     last_error: null, approve_gate: null}')"
+  run_reviewer "レビュー 1 回目のレビュー役を起動する"
+}
+
+# --- reviewer-done ----------------------------------------------------------
+
+# Prints "" when the reviewer's output has the right shape, else why not.
+reviewer_shape_error='
+  def blank: . == null or (tostring | test("^\\s*$"));
+  def str_or_null: . == null or type == "string";
+  def issue_ok: . == null or (type == "object" and (.title | type) == "string" and (.title | blank | not)
+                              and (.body | type) == "string" and (.body | blank | not));
+  def in_set($s): . as $v | $s | index([$v]) != null;
+  ["high","medium","low"] as $sev
+  | ["correctness","security","other"] as $cat
+  | ["to_fix","rejected","deferred","stale","human","not_finding"] as $new_states
+  | if type != "object" then "出力が JSON の object でない"
+    elif has("changes") and (.changes | type) != "array" then "changes が配列でない"
+    elif has("new_items") and (.new_items | type) != "array" then "new_items が配列でない"
+    elif any(.changes[]?; type != "object" or (.id | type) != "string"
+             or (has("state") and (.state | type) != "string")
+             or (has("severity") and (.severity | in_set($sev) | not))
+             or (has("category") and (.category | in_set($cat) | not))
+             or ((.reason | str_or_null) | not) or ((.fix | str_or_null) | not)
+             or ((.location | str_or_null) | not) or ((.summary | str_or_null) | not)
+             or ((.issue | issue_ok) | not))
+      then "changes の項目の形が違う（id は文字列、severity / category は決まった値、location / summary は文字列、issue は null か空でない title と body の object）"
+    elif any(.new_items[]?; type != "object" or (.summary | type) != "string" or (.summary | blank)
+             or (.state | in_set($new_states) | not) or (.severity | in_set($sev) | not)
+             or (.category | in_set($cat) | not) or ((.location | str_or_null) | not)
+             or (.fix | type) != "string" or ((.reason | str_or_null) | not)
+             or ((.issue | issue_ok) | not))
+      then "new_items の項目の形が違う（issue は null か空でない title と body の object、summary・fix は文字列、state は unsorted と fixed 以外、severity / category は決まった値）"
+    elif any(.new_items[]?; (.state == "rejected" or .state == "deferred") and .severity == "high" and (.reason | blank))
+      then "重大度 high の new_items を却下・後回しにするには reason が要る"
+    else "" end'
+
+# Lists what is wrong with the list after the reviewer's changes, or "".
+list_error='
+  def blank: . == null or (tostring | test("^\\s*$"));
+  [ (.items[] | select(.state == "unsorted") | "\(.id) が未仕分けのまま"),
+    (.items[] | select(.state == "to_fix" and (.fix | blank)) | "\(.id) は修正対象だが fix が無い"),
+    (if $narrow then .items[] | select(.state == "to_fix" and (.category != "correctness" and .category != "security"))
+       | "\(.id) は修正対象だが correctness / security でない（絞り込み中は却下か後回しにする）"
+     else empty end) ] | join("; ")'
+
+reviewer_failed() { # <why>
+  local n
+  n="$(sget .review)"
+  sset --arg e "$1" '.restarts += 1 | .last_error = $e'
+  if [ "$(sget .restarts)" -gt "$MAX_RESTARTS" ]; then
+    emit stop "レビュー $n 回目のレビュー役が $((MAX_RESTARTS + 1)) 回続けて結果を返さなかった: $1"
+  fi
+  run_reviewer "レビュー $n 回目のレビュー役を起動し直す（$(sget .restarts) 回目）: $1"
+}
+
+cmd_reviewer_done() {
+  [ $# -eq 1 ] || usage
+  load_state
+  expect reviewer "$1"
+  local out why backup lp changes res new n narrow=false gate list
+  n="$(sget .review)"
+  out="$(read_output "$1")"
+  [ -n "$out" ] || reviewer_failed "出力が無い・空・JSON でない（API / tool 由来の失敗とみなす）"
+  why="$(jq -r "$reviewer_shape_error" <<<"$out")"
+  [ -z "$why" ] || reviewer_failed "出力の形が違う: $why"
+
+  is_narrow && narrow=true
+  lp="$(rl_list_path)" || die 3 "no state dir"
+  backup="$(rl_list)" || die 3 "cannot read the findings list"
+  restore() { rl_write "$lp" <<<"$backup" || die 3 "cannot restore $lp"; }
+  # Only the fields rl_apply knows travel on; nothing else the reviewer wrote
+  # reaches the list.
+  changes="$(jq -c --argjson n "$n" '{review: $n, changes: [(.changes // [])[]
+    | with_entries(select(.key | IN("id","state","reason","fix","severity","category","location","summary","issue")))]}' <<<"$out")"
+  res="$(rl_apply "$changes")" || { restore; die 3 "rl_apply failed"; }
+  if [ "$(jq '.refused | length' <<<"$res")" -gt 0 ]; then
+    restore
+    reviewer_failed "出力の形が違う: 受け付けない状態の変更がある: $(jq -c '.refused' <<<"$res")"
+  fi
+  new="$(jq -c --argjson n "$n" '[(.new_items // [])[]
+    | {sources: ["reviewer"], location, summary, fix, severity, category, state,
+       reason, issue: (.issue // null), changed_at_review: $n}]' <<<"$out")"
+  if [ "$new" != "[]" ]; then
+    rl_add_items "$new" >/dev/null || { restore; die 3 "rl_add_items failed"; }
+  fi
+  list="$(rl_list)" || { restore; die 3 "cannot read the findings list"; }
+  why="$(jq -r --argjson narrow "$narrow" "$list_error" <<<"$list")"
+  if [ -n "$why" ]; then
+    restore
+    reviewer_failed "出力の形が違う: $why"
+  fi
+
+  gate="$(jq -r '.approve_gate
+    | if type == "string" and (test("^ok$") or test("^ng:[^\\s=]+$")) then . else "ng:判定なし" end' <<<"$out")"
+  sset --arg g "$gate" '.approve_gate = $g'
+
+  if jq -e 'any(.items[]; .state == "to_fix")' <<<"$list" >/dev/null; then
+    if [ "$(sget .sort_only)" = true ]; then
+      emit stop "仕分けだけの回で修正対象が残った（修正役は起動しない）"
+    elif [ "$n" -ge "$MAX_REVIEWS" ]; then
+      emit stop "レビュー $MAX_REVIEWS 回の上限に達し、修正対象が残った"
+    fi
+    run_fixer
+  fi
+  if jq -e 'any(.items[]; .state == "human")' <<<"$list" >/dev/null; then
+    emit stop "人間の判断待ちの項目が残った（担当外を含む）"
+  fi
+  local rp rh
+  rh="$(sget '.reviewer_head // ""')"
+  if [ -n "$rh" ] && [ "$rh" != "$(head_now)" ]; then
+    # A commit landed while the reviewer ran: HEAD is not what it reviewed.
+    if [ "$n" -ge "$MAX_REVIEWS" ]; then
+      emit stop "レビュー $MAX_REVIEWS 回の上限に達したが、レビュー役の起動後に HEAD が動いた（レビューしていない commit がある）"
+    fi
+    next_review "レビュー役の起動後に HEAD が動いた（$rh から $(head_now)）ので、動いた HEAD をレビュー $((n + 1)) 回目で確かめる"
+  fi
+  rp="$(rl_local_record_path)" || die 3 "no state dir"
+  jq -n --arg h "$(head_now)" --arg b "$(sget .base)" --arg g "$gate" \
+    '{head: $h, base: $b, approve_gate: $g}' | rl_write "$rp" || die 3 "cannot write $rp"
+  emit converged "レビュー $n 回目で修正対象と人間の判断待ちが無くなった"
+}
+
+# --- fixer-done -------------------------------------------------------------
+cmd_fixer_done() {
+  [ $# -eq 1 ] || usage
+  load_state
+  expect fixer "$1"
+  local out n changes res list
+  n="$(sget .review)"
+  out="$(read_output "$1")"
+  if [ -z "$out" ] || ! jq -e '
+      type == "object" and (.fixed | type) == "array" and all(.fixed[]; type == "string")
+      and ((.unfixed // []) | type) == "array"
+      and all((.unfixed // [])[]; type == "object" and (.id | type) == "string" and (.reason | type) == "string")' \
+      <<<"$out" >/dev/null; then
+    # The fixer may have committed part of its work, so it is not run again
+    # within this review: the review is used up and a fresh reviewer looks.
+    sset '.fixer_failures += 1'
+    if [ "$(sget .fixer_failures)" -ge "$MAX_FIXER_FAILURES" ]; then
+      emit stop "修正役が $MAX_FIXER_FAILURES 回続けて結果を返さなかった（API / tool 由来の失敗とみなす。直前はレビュー $n 回目）"
+    fi
+    next_review "レビュー $n 回目の修正役が結果を返さなかったので、その回を使い切って次へ進む"
+  fi
+  sset '.fixer_failures = 0'
+  list="$(rl_list)" || die 3 "cannot read the findings list"
+  # Ids that are not to_fix (or listed as both fixed and unfixed: fixed wins)
+  # are ignored rather than refused; the next reviewer sees the list anyway.
+  changes="$(jq -c --argjson n "$n" --argjson list "$list" '
+    ([$list.items[] | select(.state == "to_fix") | .id]) as $tf
+    | .fixed as $fx
+    | {review: $n, changes: (
+        [$fx | unique | .[] | select(IN($tf[])) | {id: ., state: "fixed"}]
+        + [(.unfixed // [])[] | select((.id | IN($tf[])) and (.id | IN($fx[]) | not)) | {id, reason}])}' \
+    <<<"$out")"
+  res="$(rl_apply "$changes")" || die 3 "rl_apply failed"
+  [ "$(jq '.refused | length' <<<"$res")" -eq 0 ] || die 3 "rl_apply refused the fixer's changes: $res"
+  list="$(rl_list)" || die 3 "cannot read the findings list"
+  if [ "$(head_now)" = "$(sget .fixer_head)" ] \
+    && jq -e 'any(.items[]; .state == "to_fix")' <<<"$list" >/dev/null; then
+    emit stop "レビュー $n 回目の修正役が何も commit せず、修正対象が残った"
+  fi
+  next_review "修正をレビュー $((n + 1)) 回目のレビュー役が確かめる"
+}
+
+# --- check ------------------------------------------------------------------
+cmd_check() {
+  [ $# -eq 2 ] && [ "$1" = --base ] || usage
+  rl_local_record_valid "$2"
+}
+
+case "${1:-}" in
+  start) shift; cmd_start "$@" ;;
+  reviewer-done) shift; cmd_reviewer_done "$@" ;;
+  fixer-done) shift; cmd_fixer_done "$@" ;;
+  check) shift; cmd_check "$@" ;;
+  *) usage ;;
+esac

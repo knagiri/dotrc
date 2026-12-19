@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# review-merge-check <PR>                      -- compare the PR as it is now with
+# the PR convergence record, and say whether it may be merged.
+# review-merge-check status <PR>               -- say what became of the merge.
+#
+# Check. Does not wait and writes no review state file (the state directory
+# under the git dir is created when it does not exist). Reads the PR's head (headRefOid),
+# base (baseRefName) and last_seen now, and the PR convergence record of the
+# branch of the cwd checkout (bin/lib/review-list.sh, rl_pr_record_path:
+# {pr, head, base, last_seen, approve_gate}). They match when the record exists,
+# its pr is this PR, and head, base and last_seen are all equal to the values
+# now. Without a record, the review of this head has not finished: a head the
+# local review converged on but pr-bot-review has not waited for is not
+# distinguishable from "nothing arrived" otherwise.
+#
+# last_seen is the latest time of a review or a comment someone other than the
+# PR's author wrote, leaving out approvals without an inline comment
+# (bin/lib/review-pr.sh, rp_last_seen); commit status times are not part of it.
+# It is computed by the same function with the same argument (the PR author)
+# as bin/review-pr-state uses when it writes the record: with two definitions,
+# an approval made before the record was written would keep the check failing.
+# Requesting the approval adds such a review after the record, and a person may
+# approve before it; neither moves last_seen. A push after the record is caught
+# by the head comparison. Only author logins, states, comment counts and times
+# are read. No body is read, so a line in a comment that looks like a convergence
+# record changes nothing. What was measured: the approve workflow
+# (.github/scripts/approve-agent-pr.sh) gives event=APPROVE with a fixed body;
+# on two merged PRs the review had state APPROVED, commit = the head at that
+# time and no thread, so a condition requiring an empty body would not match it.
+#
+# Exit codes (check):
+#   0  they match
+#   3  there is no usable record (missing, unreadable, or a detached HEAD)
+#   4  the record does not match; the reasons say which of pr/head/base/last_seen
+#   1  bad usage, or the PR / its comments could not be read
+# stdout is always one JSON object once the PR was read:
+#   {ok, reasons: [...], pr, head, base, last_seen, approve_gate}
+# The values are those of now, approve_gate is
+# the record's (null without a record). Each reason is also printed on stderr.
+#
+# status: prints one of
+#   MERGED               the PR is merged
+#   AUTO_MERGE_PENDING   not merged, and auto-merge is enabled
+#   NOT_TERMINAL         anything else (auto-merge could not be enabled)
+# `MERGED` has two routes (auto-merge fired at once, or the direct merge of
+# gh-automerge); on both autoMergeRequest is null afterwards, so state is read
+# first. Exit 0, or 1 when the PR cannot be read.
+#
+# Sibling wrappers are called from $REVIEW_WRAPPER_DIR (default: the directory
+# of this script). gh goes through gh_mise (bin/lib/gh-mise.sh).
+#
+# Usage: review-merge-check <PR-number>
+#        review-merge-check status <PR-number>
+
+here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+# shellcheck source=bin/lib/review-list.sh
+. "$here/lib/review-list.sh"
+# shellcheck source=bin/lib/review-pr.sh
+. "$here/lib/review-pr.sh"
+# shellcheck source=bin/lib/gh-mise.sh
+. "$here/lib/gh-mise.sh"
+
+usage() { echo "usage: review-merge-check <PR-number> | status <PR-number>" >&2; exit "${1:-1}"; }
+die() { echo "review-merge-check: $*" >&2; exit 1; }
+
+mode=check pr=""
+case "${1:-}" in
+  -h|--help) usage 0 ;;
+  status) mode=status; shift; [ $# -eq 1 ] || usage 1; pr="$1" ;;
+  *) [ $# -eq 1 ] || usage 1; pr="$1" ;;
+esac
+[[ "$pr" =~ ^[1-9][0-9]*$ ]] || die "PR number must be numeric (got: $pr)"
+
+root="$(gh_mise_main_root)" || die "not in a git checkout gh can be run from"
+gh_mise_use "$root"
+view="$(gh_mise pr view "$pr" --json headRefOid,baseRefName,author,state,autoMergeRequest)" \
+  || die "cannot read PR $pr"
+
+if [ "$mode" = status ]; then
+  printf '%s\n' "$view" | jq -r '
+    if .state == "MERGED" then "MERGED"
+    elif .autoMergeRequest != null then "AUTO_MERGE_PENDING"
+    else "NOT_TERMINAL" end' || die "cannot parse PR $pr"
+  exit 0
+fi
+
+head="$(jq -er '.headRefOid' <<<"$view")" || die "PR $pr has no head"
+base="$(jq -er '.baseRefName' <<<"$view")" || die "PR $pr has no base"
+author="$(jq -er '.author.login' <<<"$view")" || die "PR $pr has no author"
+
+wrapper_dir="${REVIEW_WRAPPER_DIR:-$here}"
+comments="$("$wrapper_dir/gh-pr-comments" "$pr")" || die "cannot read the comments of PR $pr"
+last_seen="$(rp_last_seen "$author" <<<"$comments")" || exit 1
+
+reasons='[]'
+rc=0
+record=""
+if ! path="$(rl_pr_record_path)"; then
+  reasons='["no usable record: the review state of this checkout cannot be located"]'; rc=3
+elif [ ! -f "$path" ]; then
+  reasons='["no PR convergence record"]'; rc=3
+elif ! record="$(jq -ce 'select(type == "object")' "$path" 2>/dev/null)" || [ -z "$record" ]; then
+  reasons='["the PR convergence record is unreadable"]'; rc=3
+else
+  reasons="$(jq -c --arg pr "$pr" --arg head "$head" --arg base "$base" --argjson ls "$last_seen" '
+    [ (if (.pr | tostring) != $pr then "record is for PR \(.pr), not \($pr)" else empty end),
+      (if .head != $head then "head moved: record \(.head), now \($head)" else empty end),
+      (if .base != $base then "base changed: record \(.base), now \($base)" else empty end),
+      (if .last_seen != $ls then "last_seen moved: record \(.last_seen), now \($ls)" else empty end) ]
+  ' <<<"$record")" || die "cannot compare with the record"
+  [ "$reasons" = '[]' ] || rc=4
+fi
+
+jq -n --argjson reasons "$reasons" --arg pr "$pr" --arg head "$head" --arg base "$base" \
+  --argjson ls "$last_seen" --argjson rec "${record:-null}" '
+  {ok: ($reasons | length == 0), reasons: $reasons, pr: ($pr | tonumber), head: $head, base: $base,
+   last_seen: $ls, approve_gate: (if $rec == null then null else $rec.approve_gate end)}'
+jq -r '.[]' <<<"$reasons" | while IFS= read -r r; do echo "review-merge-check: $r" >&2; done
+exit "$rc"

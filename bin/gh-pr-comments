@@ -8,7 +8,7 @@ set -euo pipefail
 # wrapper fills that gap. It is read-only and it does NOT wait.
 #
 # Output (a fixed shape):
-#   {reviews:  [{id, author: {login, type}, state, body, commit, submittedAt, updatedAt}],
+#   {reviews:  [{id, author: {login, type}, state, body, commit, commentCount, submittedAt, updatedAt}],
 #    comments: [{id, author: {login, type}, body, createdAt, updatedAt}]}
 # - id is the GraphQL node id.
 # - author.type is the author's GraphQL __typename (`Bot`, `User`, ...). Tell a
@@ -17,6 +17,11 @@ set -euo pipefail
 #   GraphQL login as is. A deleted account gives {login: null, type: null}.
 # - commit is the oid of the commit the review was made on (null if GitHub has
 #   none).
+# - commentCount is the number of inline (thread) comments made in that review
+#   (GraphQL `comments { totalCount }`); a review that only has a body or a
+#   state, such as an approval, has 0. null when the count could not be read
+#   (it is not turned into 0, so a caller never takes an unread count as "no
+#   inline comments").
 # - updatedAt moves when a body is edited (a walkthrough rewritten on each push),
 #   so "newer than T" questions should use it, not createdAt / submittedAt alone.
 #
@@ -59,12 +64,13 @@ reviews="$(gh_mise api graphql \
     repository(owner:$owner,name:$repo){ pullRequest(number:$pr){
       reviews(first:100, after:$endCursor){
         pageInfo{ hasNextPage endCursor }
-        nodes{ id author{login __typename} state body commit{oid} submittedAt updatedAt } } } } }' \
+        nodes{ id author{login __typename} state body commit{oid} comments{totalCount} submittedAt updatedAt } } } } }' \
   -F owner='{owner}' -F repo='{repo}' -F pr="$pr" \
   --paginate \
   --jq '[.data.repository.pullRequest.reviews.nodes[]
          | {id, author: {login: (.author.login // null), type: (.author.__typename // null)},
-            state, body, commit: (.commit.oid // null), submittedAt, updatedAt}]')"
+            state, body, commit: (.commit.oid // null),
+            commentCount: (.comments.totalCount // null), submittedAt, updatedAt}]')"
 
 comments="$(gh_mise api graphql \
   -f query='query($owner:String!,$repo:String!,$pr:Int!,$endCursor:String){
