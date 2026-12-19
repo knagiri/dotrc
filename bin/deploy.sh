@@ -255,10 +255,11 @@ else
 fi
 
 # Machine-local git config (~/.gitconfig).
-# Git reads $XDG_CONFIG_HOME/git/config (linked to dot/git/config) first and
-# ~/.gitconfig second, so single-valued settings in ~/.gitconfig win; and when
-# ~/.gitconfig exists, `git config --global` writes there instead of into the
-# tracked dot/git/config (docs/design/machine-local-config-overlay.md).
+# Git reads ~/.config/git/config (linked to dot/git/config; git reads this path
+# when XDG_CONFIG_HOME is unset) first and ~/.gitconfig second, so single-valued
+# settings in ~/.gitconfig win; and when ~/.gitconfig exists, `git config --global`
+# writes there instead of into the tracked dot/git/config
+# (docs/design/machine-local-config-overlay.md).
 # Created with comments only when absent; any existing file or symlink
 # (including a broken one) is left untouched.
 __gitconfig="${HOME}/.gitconfig"
@@ -270,7 +271,7 @@ if [ ! -e "${__gitconfig}" ] && [ ! -L "${__gitconfig}" ]; then
         '#     signingkey = ~/.ssh/id_ed25519' \
         '# Because this file exists, `git config --global` writes here instead of dot/git/config.' \
         >"${__gitconfig}"; then
-        echo "deploy.sh: created ${__gitconfig}" >&2
+        echo "deploy.sh: created ${__gitconfig}; set user.signingkey (or gpg.ssh.defaultKeyCommand) there (required by gpg.format=ssh and commit.gpgsign=true in dot/git/config)" >&2
     else
         echo "deploy.sh: failed to create ${__gitconfig}" >&2
     fi

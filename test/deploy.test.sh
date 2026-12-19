@@ -978,11 +978,12 @@ home_o1="$sandbox/home_o1"; mkdir -p "$home_o1/.config"
 stderr_o1="$sandbox/stderr_o1"
 run_capture_stderr "$orepo/bin/deploy.sh" "$home_o1" "$stderr_o1"; rc_o1=$?
 o1_cfg="$home_o1/.gitconfig"
+o1_list="$(git config -f "$o1_cfg" --list 2>/dev/null)"; o1_list_rc=$?
 check "a missing ~/.gitconfig is created as a comment-only regular file and reported on stderr" \
   "$(if [ "$rc_o1" -eq 0 ] && [ -f "$o1_cfg" ] && [ ! -L "$o1_cfg" ] && [ -s "$o1_cfg" ] \
-       && grep -qF "deploy.sh: created $o1_cfg" "$stderr_o1" \
+       && grep -qF "deploy.sh: created $o1_cfg; set user.signingkey (or gpg.ssh.defaultKeyCommand) there" "$stderr_o1" \
        && ! grep -qE '^[[:space:]]*[^#[:space:]]' "$o1_cfg" \
-       && [ -z "$(git config -f "$o1_cfg" --list 2>/dev/null)" ]
+       && [ "$o1_list_rc" -eq 0 ] && [ -z "$o1_list" ]
      then echo 0; else echo 1; fi)"
 
 xdg_before="$(cat "$orepo/dot/git/config")"
@@ -1039,6 +1040,31 @@ check "a broken ~/.gitconfig symlink is kept, its target is not created, and the
        && [ ! -e "$o5_missing" ] \
        && grep -qF "is a broken symlink; skipped creating $home_o5/.gitconfig" "$stderr_o5"
      then echo 0; else echo 1; fi)"
+
+# O6: pre-existing directory -> left untouched, quiet (neither created nor skipped).
+home_o_dir="$sandbox/home_o_dir"; mkdir -p "$home_o_dir/.config" "$home_o_dir/.gitconfig"
+stderr_o_dir="$sandbox/stderr_o_dir"
+run_capture_stderr "$orepo/bin/deploy.sh" "$home_o_dir" "$stderr_o_dir"; rc_o_dir=$?
+check "an existing ~/.gitconfig directory is left untouched and reported as neither created nor skipped" \
+  "$(if [ "$rc_o_dir" -eq 0 ] && [ -d "$home_o_dir/.gitconfig" ] && [ ! -L "$home_o_dir/.gitconfig" ] \
+       && ! grep -qF "deploy.sh: created $home_o_dir/.gitconfig" "$stderr_o_dir" \
+       && ! grep -qF "skipped creating $home_o_dir/.gitconfig" "$stderr_o_dir"
+     then echo 0; else echo 1; fi)"
+
+# O7: unwritable HOME -> failure reported on stderr, exits 0, no file created.
+if [ "$(id -u)" -ne 0 ]; then
+  home_o_ro="$sandbox/home_o_ro"; mkdir -p "$home_o_ro/.config"
+  chmod a-w "$home_o_ro"
+  stderr_o_ro="$sandbox/stderr_o_ro"
+  run_capture_stderr "$orepo/bin/deploy.sh" "$home_o_ro" "$stderr_o_ro"; rc_o_ro=$?
+  chmod u+w "$home_o_ro"
+  check "an unwritable HOME reports failed creation on stderr, leaves no ~/.gitconfig, and exits 0" \
+    "$(if [ "$rc_o_ro" -eq 0 ] && [ ! -e "$home_o_ro/.gitconfig" ] && [ ! -L "$home_o_ro/.gitconfig" ] \
+         && grep -qF "deploy.sh: failed to create $home_o_ro/.gitconfig" "$stderr_o_ro"
+       then echo 0; else echo 1; fi)"
+else
+  echo "skip: running as root; unwritable HOME ~/.gitconfig test skipped"
+fi
 
 # Discrimination controls for ~/.gitconfig.
 mutate_bad_o=0
