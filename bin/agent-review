@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# agent-review [--agent claude|agy] <PR#> -- launch an independent reviewer
-# agent for a pull request. (Legacy alias: `claude-review` symlink.)
+# agent-review [--agent claude|agy] [--since <commit>] <PR#> -- launch an
+# independent reviewer agent for a pull request. (Legacy alias: `claude-review`
+# symlink.)
 #
 # Opens a NEW tmux window (a new pane) in the CURRENT session, anchored to the
 # current directory, running a fresh headless agent (`claude -p` or `agy -p`)
-# that runs the /pr-review-loop skill against the given PR and, once it
-# converges, the /pr-automerge skill.
+# that runs specialist review (`review-specialist`, scoped to `--since` when
+# given), `/local-review-loop --pr <PR#>`, `/pr-bot-review <PR#>`, and once it
+# converges (with no reason to skip merge), `/pr-automerge <PR#>`.
 #
 # For both `agy` and `claude`, caller session markers and `MISE_ENV` are
 # stripped inside the pane along with `-u TMUX_PANE AGENT_QUEUE_IGNORE=1` so
@@ -21,7 +23,7 @@ set -euo pipefail
 #
 # Run from inside the tmux session of the worktree holding the PR branch.
 #
-# Usage: agent-review [--agent claude|agy] <PR-number>
+# Usage: agent-review [--agent claude|agy] [--since <commit>] <PR-number>
 
 script_dir="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 # shellcheck source=bin/lib/agent-role.sh
@@ -30,9 +32,10 @@ script_dir="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 . "$script_dir/lib/agent-env.sh"
 
 prog="$(basename "$0")"
-usage() { echo "usage: $prog [--agent claude|agy] <PR-number>" >&2; exit "${1:-1}"; }
+usage() { echo "usage: $prog [--agent claude|agy] [--since <commit>] <PR-number>" >&2; exit "${1:-1}"; }
 
 explicit_agent=""
+since=""
 pr=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -44,6 +47,13 @@ while [ $# -gt 0 ]; do
         exit 1
       fi
       explicit_agent="$1"; shift ;;
+    --since)
+      shift; [ $# -gt 0 ] || usage 1
+      if [[ ! "$1" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+        echo "$prog: --since must be 7 to 40 hex digits (got: $1)" >&2
+        exit 1
+      fi
+      since="$1"; shift ;;
     -*) echo "$prog: unknown flag: $1" >&2; usage 1 ;;
     *)
       if [ -z "$pr" ]; then pr="$1"; shift
@@ -73,7 +83,7 @@ logdir="${XDG_STATE_HOME:-$HOME/.local/state}/agent-review/${repo}"
 mkdir -p "$logdir"
 logfile="${logdir}/pr${pr}_${branch}_$(date +%Y%m%d-%H%M%S).log"
 
-review_prompt="PR ${pr}: /pr-review-loop ${pr} を実行し、収束したら /pr-automerge ${pr} を実行する"
+review_prompt="PR ${pr}: 1) gh pr view ${pr} --json baseRefName --jq .baseRefName で base を取得して git fetch origin <base> し、差分に該当する観点があれば review-specialist --base origin/<base>${since:+ --since ${since}} --perspectives <...> を実行する（失敗した観点があれば fallback 後に review-specialist fallback-done を呼ぶ） 2) /local-review-loop --base origin/<base> --pr ${pr} を実行し、収束して HEAD が変わったら review-push で push する（未収束なら push せず止める） 3) /pr-bot-review ${pr} を実行する 4) 収束し merge を見送る理由が無ければ /pr-automerge ${pr} を実行する"
 
 # Strip caller session markers and MISE_ENV INSIDE the pane (the outer tmux
 # server can carry stale env, and tmux injects a fresh TMUX_PANE into the pane).

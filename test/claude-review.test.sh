@@ -61,8 +61,11 @@ if [ "$rc" -eq 0 ] \
   && grep -qxF '[claude]' "$stubdir/args" \
   && grep -qxF '[--permission-mode]' "$stubdir/args" \
   && grep -qxF '[acceptEdits]' "$stubdir/args" \
-  && printf '%s' "$promptarg" | grep -qF '/pr-review-loop 42 ' \
-  && printf '%s' "$promptarg" | grep -qF '/pr-automerge 42 ' \
+  && printf '%s' "$promptarg" | grep -qF 'review-specialist --base origin/<base>' \
+  && printf '%s' "$promptarg" | grep -qF '/local-review-loop --base origin/<base> --pr 42' \
+  && printf '%s' "$promptarg" | grep -qF '/pr-bot-review 42' \
+  && printf '%s' "$promptarg" | grep -qF '/pr-automerge 42' \
+  && ! printf '%s' "$promptarg" | grep -qF '/pr-review-loop' \
   && [[ "$promptarg" != /* ]] \
   && printf '%s' "$logarg" | grep -qE '/agent-review/[^/]+/pr42_[^/]*_[0-9]{8}-[0-9]{6}\.log$' \
   && [ -d "$state/agent-review" ]; then
@@ -162,5 +165,22 @@ if [ "$pf_rc" -eq 7 ] && grep -qF 'boom stderr' "$test_log" && grep -qF '[agent-
 else
   echo "FAIL: case 10 pipefail; rc=$pf_rc log=$(cat "$test_log" 2>/dev/null)"; fail=1
 fi
+
+# Case 11: --since passes the commit to review-specialist in the prompt; invalid --since fails.
+since_sha="0123456789abcdef0123456789abcdef01234567"
+out="$(TMUX_ARGS_FILE="$stubdir/args-since" TMUX="fake" XDG_STATE_HOME="$state" \
+  PATH="$stubdir:$PATH" "$agentscript" --since "$since_sha" 42 2>&1)"; rc=$?
+prompt_since="$(sed -n 's/^\[\(.*\)\]$/\1/p' "$stubdir/args-since" | tail -n1)"
+if [ "$rc" -eq 0 ] \
+  && printf '%s' "$prompt_since" | grep -qF "review-specialist --base origin/<base> --since ${since_sha}"; then
+  echo "ok: --since passes commit id to review-specialist in prompt"
+else
+  echo "FAIL: case 11 --since; rc=$rc out=$out prompt=$prompt_since"; fail=1
+fi
+
+TMUX="fake" PATH="$stubdir:$PATH" "$agentscript" --since not-a-sha 42 >/dev/null 2>&1; [ $? -ne 0 ] \
+  && echo "ok: invalid --since fails" || { echo "FAIL: invalid --since should exit non-zero"; fail=1; }
+TMUX="fake" PATH="$stubdir:$PATH" "$agentscript" --since >/dev/null 2>&1; [ $? -ne 0 ] \
+  && echo "ok: missing --since value fails" || { echo "FAIL: missing --since value should exit non-zero"; fail=1; }
 
 exit "$fail"
