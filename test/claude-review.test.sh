@@ -62,6 +62,7 @@ if [ "$rc" -eq 0 ] \
   && grep -qxF '[--permission-mode]' "$stubdir/args" \
   && grep -qxF '[acceptEdits]' "$stubdir/args" \
   && printf '%s' "$promptarg" | grep -qF 'review-specialist --base origin/<base>' \
+  && ! printf '%s' "$promptarg" | grep -qF -- '--since' \
   && printf '%s' "$promptarg" | grep -qF '/local-review-loop --base origin/<base> --pr 42' \
   && printf '%s' "$promptarg" | grep -qF '/pr-bot-review 42' \
   && printf '%s' "$promptarg" | grep -qF '/pr-automerge 42' \

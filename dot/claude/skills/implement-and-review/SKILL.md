@@ -57,12 +57,12 @@ description: worktree に委譲されたタスクを実装→merge で完遂す�
      review-specialist --base origin/<base> [--since <sha>] --perspectives <p1>[,<p2>...]
      ```
 
-     出力 JSON の `failed` が非空なら、`fallback` の各 `{perspective, diff, output}` に対し fresh subagent（Claude: `pr-review-toolkit:<perspective>`、agy: `invoke_subagent(TypeName: "research", Model: "pro")`）へ `diff` を Read させて findings JSON 配列を `output` へ書かせ、完了後に `review-specialist fallback-done <output>...` を呼ぶ。失敗・skip は進行を止めず報告に載せる。
+     `failed` 非空時は、`fallback` 各 `{perspective, diff, output}` に fresh subagent で `diff` を Read させ、完了後に `review-specialist fallback-done <output>...` を呼ぶ。Claude は `pr-review-toolkit:<perspective>` で findings JSON 配列を `output` へ保存（書けなければ親が書く）。`agy` は定義非内蔵のため `invoke_subagent(TypeName: "research", Model: "pro")` へ定義パスか検査基準を渡し、`send_message` の JSON 配列を親が `output` へ書く。失敗・skip は止めず報告に載せる。
    - **新規 PR の流れ**:
      1. `local-review-loop --base origin/<base> --scope <scope-file>` を回す。収束せず停止したら PR を作らず手順 5・6 へ。
      2. **人の承認が要る変更を分ける**（`gh-request-approval --enabled` が exit 0 の repo のみ。それ以外は分けない）: PR 作成の前に `review-push -u origin HEAD` で push し、`gh-request-approval --preview <push した HEAD の SHA>` を掛ける。人の承認が要るパスが `<path><TAB><理由>` で出る（末尾 `/` は `dot/` 配下の追加・削除。自分の変更に見当たらない行は先に default branch を取り込んで preview を掛け直す）。終了コード 0 = 該当なし、4 = 該当あり、1 = 判定不能（4 と同じ扱い。正典は `bin/gh-request-approval`）。
         - **0**: 1 本の PR にする。
-        - **4 で該当しないファイルもある**: 該当ファイルだけの**人の PR** と残りの **bot の PR** に分ける。bot の PR が人の PR に依存しないなら bot を先に main へ入れ、依存するなら人の PR に積む。分けた後の各 branch は `local-review-loop` を収束させてから `review-push` し、push 済み HEAD に preview を掛け直す（main から切った bot の PR は 0、積んだ bot の PR は人の PR の該当ファイルだけが出ることを確かめ、base が main に戻るまで `pr-automerge` は呼ばず報告して止まる）。人の PR は `pr-bot-review` で収束させ、`pr-automerge` を呼ばず報告して止まる。
+        - **4 で該当しないファイルもある**: 該当の**人の PR** と残りの **bot の PR** に分ける。非依存なら bot を先に main へ、依存なら人の PR へ積む。分割後の各 branch は `local-review-loop` 収束 → `review-push` → preview 再確認（main 基点の bot PR は 0、積んだ bot PR は人の PR 分だけ。base が main に戻るまで `pr-automerge` 不可）後、手順 3・4（PR 作成〜`pr-bot-review`）へ進み、手順 5（`pr-automerge`）は main 基点の bot PR にだけ呼ぶ（人の PR と積んだ bot PR は報告して止まる）。
         - **全ファイルが該当、1、または分けると単独で壊れる**（テストが落ちる、意味をなさない。該当ファイルのテストが離れる場合を含む）: 人の PR 1 本にし、分けなかった理由を PR 本文に書く。
      3. **PR 下書き → 公開面の確認 → 作成**: `my-create-pr` の手順 A で PR title と本文の下書き（PR 作成前に後回しにした指摘の記録を含む）を一時ファイル `<draft-file>` へ作り、`local-review-loop --base origin/<base> --scope <scope-file> --draft <draft-file>` を回す（収束せず停止したら PR を作らず手順 5・6 へ。修正 commit が入ったら下書きを整合させる）。続いて `my-create-pr` の手順 B で `review-push` と `gh-pr-create --base <base>` を実行する（生の `gh pr create` は不可。実例: dotrc/docs/incidents/raw-gh-pr-create-bypassed-skill.md）。pre-push hook に止められて直して commit したら、`local-review-loop` を再収束してから `review-push` する。実行先 repo がブランチ名等で PR 作成レーンを定めているならそちらを優先する。PR は委譲された branch から出す（上の分割で 2 本にするときは先に main へ入る側を委譲 branch、もう一方を `<委譲 branch>-<用途>` から出し URL を手順 6 で報告する）。
      4. **`pr-bot-review <PR> --scope <scope-file>`** を回す。収束せず停止したら手順 5・6 へ。
@@ -70,7 +70,7 @@ description: worktree に委譲されたタスクを実装→merge で完遂す�
    - **既存 PR 対応の委譲（「既存 PR #N の指摘への対応。新しい PR は作らない」）**:
      - **最初の push 前に `gh-automerge --disable <N>` を実行する**（レビュー前誤マージ防止。実例: dotrc/docs/incidents/automerge-fired-during-followup-review.md）。exit 0 は続行（既に無効でも 0）、exit 3（merge/close 済み）およびその他非 0 は push せず中断して報告。merge 見送り時は無効のまま残る旨を報告。
      - **最初の push 前に** `gh pr view <N> --json headRefOid --jq .headRefOid` を記録し、前周回の収束が委譲プロンプトや PR 情報で確かめられるなら上の専門レビューへ `--since <sha>` を渡す（実例: dotrc/docs/incidents/rereview-reruns-specialist-review.md）。未収束（修正役の最終 commit 未判定を含む）・別主体 push の形跡・head 取得失敗または空のときは `--since` を付けず全体にし、取得失敗・空のときは理由を報告に書く。
-     - 専門レビュー → `local-review-loop --base origin/<base> --pr <N> --scope <scope-file>`（未収束なら push せず手順 5・6 へ）→ 変更があれば `review-push`（hook 失敗で直したら再収束してから再 push）→ `pr-bot-review <N> --scope <scope-file>` → 見送り理由が無ければ `pr-automerge <N>`。
+     - 専門レビュー → `local-review-loop --base origin/<base> --pr <N> --scope <scope-file>`（未収束なら push せず手順 5・6 へ）→ 記録した PR の head（未取得なら `gh pr view <N> --json headRefOid --jq .headRefOid`）と `git rev-parse HEAD` が異なれば `review-push`（hook 失敗で直したら再収束後に再 push）→ `pr-bot-review <N> --scope <scope-file>` → 見送り理由が無ければ `pr-automerge <N>`。
    - **修正 commit 後の実測値測り直し**: `pr-automerge` 手順 1 が担う（`pr-automerge` から戻った時点で merge 済みでありうるため）。
 
 5. **自己内省（末尾ハーネス）**: 手順 4 から戻ったら（停止理由を問わず）、委譲プロンプトにスキップ明示が無い限り `harness-from-retrospective` を呼ぶ（**観測の起票まで・無ければ no-op、実装はしない**）。

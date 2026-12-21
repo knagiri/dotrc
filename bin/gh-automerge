@@ -71,11 +71,17 @@ set -euo pipefail
 #
 # Convergence check: before any merge call, `review-merge-check <PR>` (from the
 # same directory as this script, with REVIEW_WRAPPER_DIR pinned to that
-# directory so a caller cannot redirect its sibling wrappers) must exit 0 and
-# report the same head commit as `$head_oid`. Otherwise nothing is issued and
-# the exit code is 8 (unused elsewhere here; gh itself documents 0/1/2/4).
-# Approvals without inline comments are excluded from last_seen inside
-# review-merge-check itself (no --allow-approve option exists).
+# directory so a caller cannot redirect its sibling wrappers) must exit 0, print
+# JSON with string `.head` and `.base`, and match `$head_oid` and `$base_ref`.
+# Otherwise nothing is issued and the exit code is 8 (unused elsewhere here; gh
+# itself documents 0/1/2/4). `review-merge-check` reads the PR convergence
+# record for the branch of the cwd checkout (`rl_pr_record_path` in
+# `bin/lib/review-list.sh`), so this script must be run from a worktree with the
+# PR's head branch checked out (calling it from another branch or the main
+# checkout finds no matching record and exits 8). Approvals without inline
+# comments (APPROVED reviews with no threads) are excluded from `last_seen` by
+# `rp_last_seen` inside `review-merge-check`, so an approval requested or added
+# after convergence does not break the check.
 #
 # --disable: `gh-automerge --disable <PR#>` turns an already enabled auto-merge
 # off again, for the window in which more fix commits are pushed onto an open PR
@@ -233,9 +239,18 @@ if [ "$check_rc" -ne 0 ]; then
   echo "gh-automerge: #$pr: review-merge-check failed (exit $check_rc); not setting auto-merge" >&2
   exit 8
 fi
-check_head="$(jq -r '.head // ""' <<<"$check_out" 2>/dev/null || true)"
+check_head="$(jq -er 'select(type == "object") | .head | strings' <<<"$check_out" 2>/dev/null)" \
+  && check_base="$(jq -er 'select(type == "object") | .base | strings' <<<"$check_out" 2>/dev/null)" \
+  || {
+    echo "gh-automerge: #$pr: cannot parse review-merge-check output: $(head -c 300 <<<"$check_out")" >&2
+    exit 8
+  }
 if [ "$check_head" != "$head_oid" ]; then
   echo "gh-automerge: #$pr: review-merge-check head ($check_head) does not match $head_oid; not setting auto-merge" >&2
+  exit 8
+fi
+if [ "$check_base" != "$base_ref" ]; then
+  echo "gh-automerge: #$pr: review-merge-check base ($check_base) does not match $base_ref; not setting auto-merge" >&2
   exit 8
 fi
 # ---- end of convergence check ------------------------------------------------

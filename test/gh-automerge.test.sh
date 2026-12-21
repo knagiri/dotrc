@@ -60,7 +60,7 @@ case "$1 $2" in
       case "$1" in --json) fields="$2"; shift 2 ;; --jq) filter="$2"; shift 2 ;; *) shift ;; esac
     done
     if [ "$fields" = "headRefOid,baseRefName,author,state,autoMergeRequest" ] && [ -z "$filter" ]; then
-      jq -n --arg b "${GH_BASEREF-main}" --arg h "${GH_CHECK_HEAD-$GH_HEAD}" \
+      jq -n --arg b "${GH_CHECK_BASE-${GH_BASEREF-main}}" --arg h "${GH_CHECK_HEAD-$GH_HEAD}" \
         '{headRefOid:$h,baseRefName:$b,author:{login:"example-author"},state:"OPEN",autoMergeRequest:null}'
       exit 0
     fi
@@ -308,6 +308,37 @@ check_check_head_mismatch() {
   RECORD_JSON=""; RUN_ENV=()
   [ "$r" -eq 8 ] && [ "$m" -eq 0 ] && grep -qF 'does not match' <<<"$out"
 }
+check_check_base_mismatch() {
+  # Base changed between gh-automerge's pr view and review-merge-check (with a
+  # record matching the new base): gh-automerge must still refuse with exit 8.
+  RECORD_JSON="$(jq -cn --arg h "$HEAD" '{pr:42,head:$h,base:"other",last_seen:null,approve_gate:"ok"}')"
+  RUN_ENV=(GH_CHECK_BASE="other")
+  run "$1"; local r=$rc m=0; merged && m=1
+  RECORD_JSON=""; RUN_ENV=()
+  [ "$r" -eq 8 ] && [ "$m" -eq 0 ] && grep -qF 'review-merge-check base' <<<"$out" && grep -qF 'does not match' <<<"$out"
+}
+check_check_bad_output() {
+  # review-merge-check exits 0 with non-JSON, missing/non-string .head or .base,
+  # or empty .head: gh-automerge must refuse with exit 8 and merge nothing.
+  local wrap="$work/wrap-bad-check" payload m
+  rm -rf "$wrap"; mkdir -p "$wrap"; cp -a "$1/." "$wrap/"
+  cat >"$wrap/review-merge-check" <<'FAKE'
+#!/usr/bin/env bash
+printf '%s\n' "$FAKE_CHECK_OUT"
+exit 0
+FAKE
+  chmod +x "$wrap/review-merge-check"
+  for payload in 'not json' '{"base":"main"}' '{"head":null,"base":"main"}' '{"head":123,"base":"main"}' "{\"head\":\"$HEAD\"}"; do
+    RUN_ENV=(FAKE_CHECK_OUT="$payload")
+    run "$wrap"; m=0; merged && m=1
+    RUN_ENV=()
+    [ "$rc" -eq 8 ] && [ "$m" -eq 0 ] && grep -qF 'cannot parse review-merge-check output' <<<"$out" || return 1
+  done
+  RUN_ENV=(FAKE_CHECK_OUT='{"head":"","base":"main"}')
+  run "$wrap"; m=0; merged && m=1
+  RUN_ENV=()
+  [ "$rc" -eq 8 ] && [ "$m" -eq 0 ]
+}
 check_wrapper_dir_pinned() {
   # A caller-supplied REVIEW_WRAPPER_DIR with a fake gh-pr-comments returning
   # empty comments must not bypass the real late comment.
@@ -340,7 +371,7 @@ for c in unrelated ghrepo fallback_pin view_fail view_null view_extra bad_branch
   rules_default rules_count0 rules_nodismiss rules_norule rules_empty rules_strictest rules_lax_combo rules_split \
   rules_fail rules_shape rules_types rules_100 rules_bypass rules_slash \
   sha_equal sha_diff sha_lax_rules sha_bad disable_extra \
-  automerge_calls_check_first check_head_mismatch wrapper_dir_pinned; do
+  automerge_calls_check_first check_head_mismatch check_base_mismatch check_bad_output wrapper_dir_pinned; do
   if "check_$c" "$bindir"; then echo "ok: gh-automerge: $c"
   else echo "FAIL: gh-automerge: $c rc=$rc out=$out merges=$(cat "$work/merges")"; fail=1; fi
 done
@@ -397,6 +428,9 @@ mutant noshacheck check_sha_bad 's/\[\[ ! "\$2" =~ \^\[0-9a-f\]{40}\$ \]\]/false
 mutant disableextra check_disable_extra 's/--disable) disable=1; shift; \[ \$# -eq 1 \] || usage 1 ;;/--disable) disable=1; shift ;;/'
 mutant nocheck check_automerge_calls_check_first 's/^if \[ "\$check_rc" -ne 0 \]; then$/if false; then/'
 mutant checkhead check_check_head_mismatch 's/^if \[ "\$check_head" != "\$head_oid" \]; then$/if false; then/'
+mutant checkhead_nonempty check_check_bad_output 's/^if \[ "\$check_head" != "\$head_oid" \]; then$/if [ -n "$check_head" ] \&\& [ "$check_head" != "$head_oid" ]; then/'
+mutant checkbadout check_check_bad_output 's/check_head="\$(jq -er '\''select(type == "object") | \.head | strings'\''/check_head="$(jq -r '\''.head \/\/ ""'\''/'
+mutant checkbase check_check_base_mismatch 's/^if \[ "\$check_base" != "\$base_ref" \]; then$/if false; then/'
 mutant pinwrapper check_wrapper_dir_pinned 's/REVIEW_WRAPPER_DIR="\$here" "\$here\/review-merge-check"/"$here\/review-merge-check"/'
 # GH_REPO is dropped in gh_mise (bin/lib/gh-mise.sh), so that is what is mutated.
 d="$work/mutant-keeprepo"; rm -rf "$d"; mkdir -p "$d"; cp -a "$bindir/." "$d/"

@@ -415,6 +415,22 @@ else
   nope "scope_copied_verbatim_to_input: review1=[$got1] review2=[$got2] want=[$want_scope]"
 fi
 
+# Deleting the copied scope.txt in io_dir must fail closed with exit 3.
+new_repo scope-missing-copy
+printf 'scope\n' >"$tmp/scope.md"
+act="$(rls start --base main --scope "$tmp/scope.md")"
+rm -f "$(dirname "$(f .input)")/scope.txt"
+rev "$NEW_FIX"
+o="$(f .output)"
+git -C "$repo" commit -q --allow-empty -m fix
+jq -c '{fixed: [.items[].id], unfixed: []}' "$(f .input)" >"$o"
+rc=0; out="$(rls fixer-done "$o" 2>"$tmp/scope_err")" || rc=$?
+if [ "$rc" = 3 ] && [ -z "$out" ] && grep -qF 'cannot read scope file' "$tmp/scope_err"; then
+  pass missing_copied_scope_fails_closed
+else
+  nope "missing_copied_scope_fails_closed: rc=$rc out=$out err=$(cat "$tmp/scope_err" 2>/dev/null)"
+fi
+
 new_repo no-scope
 act="$(rls start --base main)"
 if jq -e 'has("scope") and .scope == null' "$(f .input)" >/dev/null; then

@@ -9,6 +9,12 @@ allowed-tools: Read, Grep, Glob
 PR の収束の記録と現在の状態を照合し、PR 本文と HEAD の整合を確かめたうえで、approve の依頼と
 auto-merge の有効化を行う。review や CI の待機はしない（`local-review-loop` と `pr-bot-review` の担当）。
 
+収束時点の CI 完了と失敗 0（required でない check や commit status の失敗を含む）、および cancelled のみの
+切り分けは `pr-bot-review`（`bin/review-pr-state`）側へ移っている。`review-merge-check` は `gh-pr-checks` を
+呼ばず `last_seen` にも commit status の時刻を含まないため、収束後から auto-merge 設定までに失敗した
+required でない check や commit status はこの skill では検出されない（required check は branch protection が
+merge を止める）。
+
 ## 入力
 
 `$ARGUMENTS` に PR 番号が入る（例: `/pr-automerge 42`）。以降 `<PR>` と表記する。収束時の `head` /
@@ -63,8 +69,12 @@ PR の中身を判定しない。
 - exit 6: PR の head が `<head>` でない（収束後に commit が積まれた）。merge しない
 - exit 7: base branch の rule が review を必須にしていない（`pull_request` rule の count が 1 未満、または
   push で古い approve を外さない）か、rule を読めない。設定せず終わる（fail closed）。再試行しない
-- exit 8: `review-merge-check <PR>` が非 0（記録無し・head / base / `last_seen` 不一致・読み取り失敗）
-  または照合結果の head が `<head>` と一致しない。設定せず終わる
+- 実行場所の前提: `review-merge-check` は cwd の checkout の branch にある PR 収束の記録
+  （`bin/lib/review-list.sh` の `rl_pr_record_path`）を読むため、この skill と `gh-automerge` は PR の
+  head branch を checkout した worktree から実行する必要がある（別 branch や main checkout から呼ぶと
+  記録が見つからず、または別 PR の記録と一致せず exit 8 になる）
+- exit 8: `review-merge-check <PR>` が非 0（記録無し・head / base / `last_seen` 不一致・読み取り失敗）、
+  または照合結果の JSON 解析失敗・head / base 不一致。設定せず終わる
 - `--admin` 等のフラグは付けられず、branch protection は fallback 後も GitHub 側でそのまま効く
 
 `review-merge-check` の正典は `bin/review-merge-check`、`gh-pr-edit-body` は

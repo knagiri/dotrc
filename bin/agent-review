@@ -83,7 +83,7 @@ logdir="${XDG_STATE_HOME:-$HOME/.local/state}/agent-review/${repo}"
 mkdir -p "$logdir"
 logfile="${logdir}/pr${pr}_${branch}_$(date +%Y%m%d-%H%M%S).log"
 
-review_prompt="PR ${pr}: 1) gh pr view ${pr} --json baseRefName --jq .baseRefName で base を取得して git fetch origin <base> し、差分に該当する観点があれば review-specialist --base origin/<base>${since:+ --since ${since}} --perspectives <...> を実行する（失敗した観点があれば fallback 後に review-specialist fallback-done を呼ぶ） 2) /local-review-loop --base origin/<base> --pr ${pr} を実行し、収束して HEAD が変わったら review-push で push する（未収束なら push せず止める） 3) /pr-bot-review ${pr} を実行する 4) 収束し merge を見送る理由が無ければ /pr-automerge ${pr} を実行する"
+review_prompt="PR ${pr}: 1) gh pr view ${pr} --json baseRefName --jq .baseRefName で base を取得して git fetch origin <base> し、差分に該当する観点があれば review-specialist --base origin/<base>${since:+ --since ${since}} --perspectives <...> を実行する（失敗した観点があれば fallback［Claude は pr-review-toolkit:<perspective>、agy は research subagent に観点定義ファイルパスまたは検査基準を明示して diff を Read させ、findings JSON 配列を send_message で親へ返させて親が output へ書く］後に review-specialist fallback-done <output>... を呼ぶ） 2) 実行前に git rev-parse HEAD を控え、/local-review-loop --base origin/<base> --pr ${pr} を実行し、収束して最初の HEAD と変わっていたら review-push で push する（未収束なら push せず止める） 3) /pr-bot-review ${pr} を実行する 4) 収束し merge を見送る理由が無ければ /pr-automerge ${pr} を実行する"
 
 # Strip caller session markers and MISE_ENV INSIDE the pane (the outer tmux
 # server can carry stale env, and tmux injects a fresh TMUX_PANE into the pane).
