@@ -328,7 +328,7 @@ printf '%s\n' "$FAKE_CHECK_OUT"
 exit 0
 FAKE
   chmod +x "$wrap/review-merge-check"
-  for payload in 'not json' '{"base":"main"}' '{"head":null,"base":"main"}' '{"head":123,"base":"main"}' "{\"head\":\"$HEAD\"}"; do
+  for payload in 'not json' '{"base":"main"}' '{"head":null,"base":"main"}' '{"head":123,"base":"main"}' "{\"head\":\"$HEAD\"}" "{\"head\":\"$HEAD\",\"base\":\"main\"}{\"head\":\"$HEAD\",\"base\":\"main\"}"; do
     RUN_ENV=(FAKE_CHECK_OUT="$payload")
     run "$wrap"; m=0; merged && m=1
     RUN_ENV=()
@@ -429,7 +429,7 @@ mutant disableextra check_disable_extra 's/--disable) disable=1; shift; \[ \$# -
 mutant nocheck check_automerge_calls_check_first 's/^if \[ "\$check_rc" -ne 0 \]; then$/if false; then/'
 mutant checkhead check_check_head_mismatch 's/^if \[ "\$check_head" != "\$head_oid" \]; then$/if false; then/'
 mutant checkhead_nonempty check_check_bad_output 's/^if \[ "\$check_head" != "\$head_oid" \]; then$/if [ -n "$check_head" ] \&\& [ "$check_head" != "$head_oid" ]; then/'
-mutant checkbadout check_check_bad_output 's/check_head="\$(jq -er '\''select(type == "object") | \.head | strings'\''/check_head="$(jq -r '\''.head \/\/ ""'\''/'
+mutant checkbadout check_check_bad_output 's/check_head="\$(jq -esr '\''if length == 1 and (\.\[0\] | type == "object") then \.\[0\]\.head | strings else error("expected one object") end'\''/check_head="$(jq -r '\''.head \/\/ ""'\''/'
 mutant checkbase check_check_base_mismatch 's/^if \[ "\$check_base" != "\$base_ref" \]; then$/if false; then/'
 mutant pinwrapper check_wrapper_dir_pinned 's/REVIEW_WRAPPER_DIR="\$here" "\$here\/review-merge-check"/"$here\/review-merge-check"/'
 # GH_REPO is dropped in gh_mise (bin/lib/gh-mise.sh), so that is what is mutated.

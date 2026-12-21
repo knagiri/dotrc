@@ -180,7 +180,7 @@ run_reviewer() { # <reason>
   list="$(rl_list)" || die 3 "cannot read the findings list"
   sf="$(sget '.scope_file // ""')"
   if [ -n "$sf" ]; then
-    [ -f "$sf" ] || die 3 "cannot read scope file $sf"
+    [ -f "$sf" ] && [ -r "$sf" ] || die 3 "cannot read scope file $sf"
     scope_args=(--rawfile scope "$sf")
   else
     scope_args=(--argjson scope null)

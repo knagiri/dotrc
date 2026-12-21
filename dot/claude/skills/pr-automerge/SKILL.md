@@ -6,8 +6,8 @@ allowed-tools: Read, Grep, Glob
 
 # pr-automerge
 
-PR の収束の記録と現在の状態を照合し、PR 本文と HEAD の整合を確かめたうえで、approve の依頼と
-auto-merge の有効化を行う。review や CI の待機はしない（`local-review-loop` と `pr-bot-review` の担当）。
+PR の収束の記録と現在の状態を照合し、PR 本文と HEAD の整合を確かめたうえで、approve を依頼し、
+auto-merge を有効化する。review や CI の待機はしない（`local-review-loop` と `pr-bot-review` の担当）。
 
 収束時点の CI 完了と失敗 0（required でない check や commit status の失敗を含む）、および cancelled のみの
 切り分けは `pr-bot-review`（`bin/review-pr-state`）側へ移っている。`review-merge-check` は `gh-pr-checks` を
@@ -73,7 +73,7 @@ PR の中身を判定しない。
   （`bin/lib/review-list.sh` の `rl_pr_record_path`）を読むため、この skill と `gh-automerge` は PR の
   head branch を checkout した worktree から実行する必要がある（別 branch や main checkout から呼ぶと
   記録が見つからず、または別 PR の記録と一致せず exit 8 になる）
-- exit 8: `review-merge-check <PR>` が非 0（記録無し・head / base / `last_seen` 不一致・読み取り失敗）、
+- exit 8: `review-merge-check <PR>` が非 0（記録無し・読み取り不可・detached HEAD、pr / head / base / `last_seen` 不一致、または PR / コメントの読み取り失敗）、
   または照合結果の JSON 解析失敗・head / base 不一致。設定せず終わる
 - `--admin` 等のフラグは付けられず、branch protection は fallback 後も GitHub 側でそのまま効く
 
@@ -91,7 +91,7 @@ PR の中身を判定しない。
    review-merge-check <PR>
    ```
 
-   非 0（exit 3: 記録無し、exit 4: head / base / `last_seen` 不一致、exit 1: 引数不正または PR / コメントの
+   非 0（exit 3: 記録無し・読み取り不可・detached HEAD、exit 4: pr / head / base / `last_seen` 不一致、exit 1: 引数不正または PR / コメントの
    読み取り失敗）なら merge せず手順 5（停止・報告）へ抜け、stderr の理由をそのまま書く（遅れて review が
    届いた PR に approve を依頼しないため、依頼の前にここで止める）。exit 0 の stdout JSON から `head` と
    `approve_gate` を得る。

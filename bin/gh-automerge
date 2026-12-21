@@ -239,8 +239,8 @@ if [ "$check_rc" -ne 0 ]; then
   echo "gh-automerge: #$pr: review-merge-check failed (exit $check_rc); not setting auto-merge" >&2
   exit 8
 fi
-check_head="$(jq -er 'select(type == "object") | .head | strings' <<<"$check_out" 2>/dev/null)" \
-  && check_base="$(jq -er 'select(type == "object") | .base | strings' <<<"$check_out" 2>/dev/null)" \
+check_head="$(jq -esr 'if length == 1 and (.[0] | type == "object") then .[0].head | strings else error("expected one object") end' <<<"$check_out" 2>/dev/null)" \
+  && check_base="$(jq -esr 'if length == 1 and (.[0] | type == "object") then .[0].base | strings else error("expected one object") end' <<<"$check_out" 2>/dev/null)" \
   || {
     echo "gh-automerge: #$pr: cannot parse review-merge-check output: $(head -c 300 <<<"$check_out")" >&2
     exit 8

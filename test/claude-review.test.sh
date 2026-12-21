@@ -64,6 +64,7 @@ if [ "$rc" -eq 0 ] \
   && printf '%s' "$promptarg" | grep -qF 'review-specialist --base origin/<base>' \
   && ! printf '%s' "$promptarg" | grep -qF -- '--since' \
   && printf '%s' "$promptarg" | grep -qF '/local-review-loop --base origin/<base> --pr 42' \
+  && printf '%s' "$promptarg" | grep -qF 'review-pr-state pushed 42' \
   && printf '%s' "$promptarg" | grep -qF '/pr-bot-review 42' \
   && printf '%s' "$promptarg" | grep -qF '/pr-automerge 42' \
   && ! printf '%s' "$promptarg" | grep -qF '/pr-review-loop' \
