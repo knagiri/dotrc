@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Tests for bin/gh-automerge's checks before a merge call: reading the PR (exit 1
 # when it cannot be read), the <SHA> head check (exit 6), the branch rules check
-# (exit 7) and the head pin on both merge calls. The wrapper does not judge the PR's
-# changes, so it must not read a diff, a file or the base tip either.
+# (exit 7), the convergence check via review-merge-check (exit 8), and the head
+# pin on both merge calls. The wrapper does not judge the PR's changes, so it
+# must not read a diff, a file or the base tip either.
 # gh and mise are PATH stubs; the gh stub never forwards to the real gh, and
 # `pr merge` only appends its argv to a log. No test framework; run with bash.
 set -u
@@ -22,15 +23,26 @@ work="$(mktemp -d)"
 trap 'sandbox_cleanup; rm -rf "$work"' EXIT
 stub="$work/stub"; mkdir -p "$stub"
 
+# Scratch git repo on feature/foo so review-merge-check reads its PR convergence
+# record without touching the real checkout's git dir.
+repo="$work/repo"
+git init -q -b main "$repo"
+git -C "$repo" config user.name test
+git -C "$repo" config user.email test@example.com
+git -C "$repo" commit -q --allow-empty -m init
+git -C "$repo" switch -q -c feature/foo
+
 HEAD=2222222222222222222222222222222222222222
 
 # gh stub.
-# `pr view` builds the JSON {baseRefName: $GH_BASEREF (default main), headRefOid: $GH_HEAD}, fails
-# if --json asks for any other field, and prints the wrapper's own --jq filter evaluated on it
-# (GH_VIEW_EXTRA, if set, is appended as a third field; GH_VIEW_FAIL=1: the call fails).
+# `pr view` serves both gh-automerge (`baseRefName,headRefOid` with `--jq`) and
+# review-merge-check (`headRefOid,baseRefName,author,state,autoMergeRequest`
+# without `--jq`), failing on any other --json field.
 # `api repos/{owner}/{repo}/rules/branches/<baseRefName>?per_page=100` prints $GH_RULES (default: one
 # pull_request rule with count 1 and dismiss true); GH_RULES_FAIL=1: the call fails. Only that exact
 # endpoint for $GH_BASEREF exists; each call is appended to $GH_RULES_LOG.
+# `api graphql` serves gh-pr-comments (invoked by review-merge-check), returning
+# $GH_COMMENTS_REVIEWS (default []) or $GH_COMMENTS_COMMENTS (default []).
 # Any other `api` call (a diff, a file, a ref) is appended to $GH_OTHER_LOG and is a 404.
 # `pr merge` appends its argv to $GH_MERGE_LOG and succeeds
 # (one `[arg]` per line, so each call starts with `[pr]`).
@@ -47,6 +59,11 @@ case "$1 $2" in
     while [ $# -gt 0 ]; do
       case "$1" in --json) fields="$2"; shift 2 ;; --jq) filter="$2"; shift 2 ;; *) shift ;; esac
     done
+    if [ "$fields" = "headRefOid,baseRefName,author,state,autoMergeRequest" ] && [ -z "$filter" ]; then
+      jq -n --arg b "${GH_BASEREF-main}" --arg h "${GH_CHECK_HEAD-$GH_HEAD}" \
+        '{headRefOid:$h,baseRefName:$b,author:{login:"example-author"},state:"OPEN",autoMergeRequest:null}'
+      exit 0
+    fi
     for f in ${fields//,/ }; do
       case "$f" in baseRefName|headRefOid) ;; *) echo "gh stub: unknown --json field: $f" >&2; exit 1 ;; esac
     done
@@ -64,6 +81,14 @@ case "$1 $2" in
 esac
 if [ "$1" = api ]; then
   case "$2" in
+    graphql)
+      [ -z "${GH_CHECK_LOG:-}" ] || echo "graphql" >>"$GH_CHECK_LOG"
+      if [[ "$*" == *"reviews("* ]]; then
+        printf '%s\n' "${GH_COMMENTS_REVIEWS-[]}"
+      else
+        printf '%s\n' "${GH_COMMENTS_COMMENTS-[]}"
+      fi
+      exit 0 ;;
     repos/\{owner\}/\{repo\}/rules/branches/*)
       echo "$2" >>"$GH_RULES_LOG"
       [ "${GH_RULES_FAIL:-0}" = 1 ] && { echo "HTTP 500" >&2; exit 1; }
@@ -88,11 +113,30 @@ cd "${dir:-.}" && exec "$@"
 STUB
 chmod +x "$stub/gh" "$stub/mise"
 
+set_pr_record() {  # set_pr_record <json>
+  (cd "$repo" && . "$bindir/lib/review-list.sh" && printf '%s' "$1" | rl_write "$(rl_pr_record_path)")
+}
+clear_pr_record() {
+  (cd "$repo" && . "$bindir/lib/review-list.sh" && rm -f "$(rl_pr_record_path)")
+}
+
 # ---- runner -----------------------------------------------------------------
 run() {  # run <bindir> -> sets rc, out (stderr); logs in $work/{merges,rules,other}
   # RUN_ENV (an array of VAR=value) adds to the stub's environment for one check.
-  : >"$work/merges"; : >"$work/rules"; : >"$work/other"
-  out="$(env GH_RULES_LOG="$work/rules" GH_OTHER_LOG="$work/other" GH_HEAD="$HEAD" GH_MERGE_LOG="$work/merges" \
+  local base=main e
+  for e in "${RUN_ENV[@]}"; do
+    case "$e" in GH_BASEREF=*) base="${e#GH_BASEREF=}" ;; esac
+  done
+  if [ "${NO_RECORD:-0}" = 1 ]; then
+    clear_pr_record
+  elif [ -n "${RECORD_JSON:-}" ]; then
+    set_pr_record "$RECORD_JSON"
+  else
+    set_pr_record "$(jq -cn --arg h "$HEAD" --arg b "$base" '{pr:42,head:$h,base:$b,last_seen:null,approve_gate:"ok"}')"
+  fi
+  : >"$work/merges"; : >"$work/rules"; : >"$work/other"; : >"$work/check"
+  out="$(cd "$repo" && env GH_RULES_LOG="$work/rules" GH_OTHER_LOG="$work/other" GH_CHECK_LOG="$work/check" \
+    GH_HEAD="$HEAD" GH_MERGE_LOG="$work/merges" \
     "${RUN_ENV[@]}" PATH="$stub:$PATH" "$1/gh-automerge" 42 ${RUN_ARGS[@]+"${RUN_ARGS[@]}"} 2>&1 >/dev/null)"
   rc=$?
 }
@@ -234,10 +278,47 @@ check_sha_bad() {  # rejected before any gh call (the stub would log a rules cal
 }
 check_disable_extra() {  # --disable takes exactly one argument; rejected before any gh call
   : >"$work/calls"; : >"$work/rules"; : >"$work/merges"
-  out="$(env GH_CALL_LOG="$work/calls" GH_RULES_LOG="$work/rules" GH_MERGE_LOG="$work/merges" PATH="$stub:$PATH" \
+  out="$(cd "$repo" && env GH_CALL_LOG="$work/calls" GH_RULES_LOG="$work/rules" GH_MERGE_LOG="$work/merges" PATH="$stub:$PATH" \
     "$1/gh-automerge" --disable 42 "$HEAD" 2>&1 >/dev/null)"
   rc=$?
   [ "$rc" -eq 1 ] && [ ! -s "$work/calls" ] && ! merged
+}
+
+# ---- convergence check (exit 8) ---------------------------------------------
+check_automerge_calls_check_first() {
+  # 1. Missing convergence record -> exit 8, nothing merged.
+  NO_RECORD=1 run "$1"; local r1=$rc m1=0; merged && m1=1
+  # 2. Late comment moves last_seen -> exit 8, nothing merged.
+  RUN_ENV=(GH_COMMENTS_COMMENTS='[{"id":"C1","author":{"login":"example-bot","type":"Bot"},"body":"late","createdAt":"2026-01-01T00:00:30Z","updatedAt":"2026-01-01T00:00:30Z"}]')
+  NO_RECORD=0 run "$1"; local r2=$rc m2=0; merged && m2=1
+  # 3. Plain approval after record -> still passes (last_seen excludes plain approvals).
+  RUN_ENV=(GH_COMMENTS_REVIEWS='[{"id":"R1","author":{"login":"example-approver","type":"Bot"},"state":"APPROVED","body":"ok","commit":"'"$HEAD"'","commentCount":0,"submittedAt":"2026-01-01T00:00:30Z","updatedAt":"2026-01-01T00:00:30Z"}]')
+  NO_RECORD=0 run "$1"; local r3=$rc m3=0; merged && m3=1
+  RUN_ENV=()
+  [ "$r1" -eq 8 ] && [ "$m1" -eq 0 ] && [ "$r2" -eq 8 ] && [ "$m2" -eq 0 ] \
+    && [ "$r3" -eq 0 ] && [ "$m3" -eq 1 ] && [ -s "$work/check" ]
+}
+check_check_head_mismatch() {
+  # Head moved between gh-automerge's pr view and review-merge-check (with a
+  # record matching the new head): gh-automerge must still refuse with exit 8.
+  local h2=3333333333333333333333333333333333333333
+  RECORD_JSON="$(jq -cn --arg h "$h2" '{pr:42,head:$h,base:"main",last_seen:null,approve_gate:"ok"}')"
+  RUN_ENV=(GH_CHECK_HEAD="$h2")
+  run "$1"; local r=$rc m=0; merged && m=1
+  RECORD_JSON=""; RUN_ENV=()
+  [ "$r" -eq 8 ] && [ "$m" -eq 0 ] && grep -qF 'does not match' <<<"$out"
+}
+check_wrapper_dir_pinned() {
+  # A caller-supplied REVIEW_WRAPPER_DIR with a fake gh-pr-comments returning
+  # empty comments must not bypass the real late comment.
+  local fake="$work/fake-wrappers"; mkdir -p "$fake"
+  printf '#!/usr/bin/env bash\necho '\''{"reviews":[],"comments":[]}'\''\n' >"$fake/gh-pr-comments"
+  chmod +x "$fake/gh-pr-comments"
+  RUN_ENV=(REVIEW_WRAPPER_DIR="$fake"
+    GH_COMMENTS_COMMENTS='[{"id":"C1","author":{"login":"example-bot","type":"Bot"},"body":"late","createdAt":"2026-01-01T00:00:30Z","updatedAt":"2026-01-01T00:00:30Z"}]')
+  run "$1"; local r=$rc m=0; merged && m=1
+  RUN_ENV=()
+  [ "$r" -eq 8 ] && [ "$m" -eq 0 ]
 }
 
 # Control: the gh the wrapper reaches is the stub, and the merge call lands in
@@ -258,7 +339,8 @@ check_ghrepo() {
 for c in unrelated ghrepo fallback_pin view_fail view_null view_extra bad_branch \
   rules_default rules_count0 rules_nodismiss rules_norule rules_empty rules_strictest rules_lax_combo rules_split \
   rules_fail rules_shape rules_types rules_100 rules_bypass rules_slash \
-  sha_equal sha_diff sha_lax_rules sha_bad disable_extra; do
+  sha_equal sha_diff sha_lax_rules sha_bad disable_extra \
+  automerge_calls_check_first check_head_mismatch wrapper_dir_pinned; do
   if "check_$c" "$bindir"; then echo "ok: gh-automerge: $c"
   else echo "FAIL: gh-automerge: $c rc=$rc out=$out merges=$(cat "$work/merges")"; fail=1; fi
 done
@@ -313,6 +395,9 @@ mutant shaexit1 check_sha_diff 's/^  exit 6$/  exit 1/'
 mutant shaignored check_sha_diff 's/^  want_sha="\$2"$/  :/'
 mutant noshacheck check_sha_bad 's/\[\[ ! "\$2" =~ \^\[0-9a-f\]{40}\$ \]\]/false/'
 mutant disableextra check_disable_extra 's/--disable) disable=1; shift; \[ \$# -eq 1 \] || usage 1 ;;/--disable) disable=1; shift ;;/'
+mutant nocheck check_automerge_calls_check_first 's/^if \[ "\$check_rc" -ne 0 \]; then$/if false; then/'
+mutant checkhead check_check_head_mismatch 's/^if \[ "\$check_head" != "\$head_oid" \]; then$/if false; then/'
+mutant pinwrapper check_wrapper_dir_pinned 's/REVIEW_WRAPPER_DIR="\$here" "\$here\/review-merge-check"/"$here\/review-merge-check"/'
 # GH_REPO is dropped in gh_mise (bin/lib/gh-mise.sh), so that is what is mutated.
 d="$work/mutant-keeprepo"; rm -rf "$d"; mkdir -p "$d"; cp -a "$bindir/." "$d/"
 if ! mutate_file "$bindir/lib/gh-mise.sh" "$d/lib/gh-mise.sh" 's/^    unset GH_REPO$/    :/'; then
