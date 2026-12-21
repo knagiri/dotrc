@@ -12,7 +12,12 @@ allowed-tools: Bash(git status *), Bash(git diff *), Bash(git log *), Bash(git r
 
 ## Instructions
 
-Pull Request を作成する。以下のフローに従うこと。本文確認のためのユーザー介入は行わない（step 2 の未コミット変更チェックは別ゲートとして維持する）。
+Pull Request の作成は **手順 A（下書きの作成: 手順 1〜6）** と **手順 B（Push と PR 作成: 手順 7）** の 2 段階に分かれる。本文確認のためのユーザー介入は行わない（手順 2 の未コミット変更チェックは別ゲートとして維持する）。
+
+- 呼び出し側が下書きの確認（`local-review-loop --draft <file>` 等）を挟むときは、手順 A で title と本文の下書きを一時ファイル（`$CLAUDE_JOB_DIR` 配下など repo 外）へ書き出して返し、確認が終わってから手順 B を実行する。
+- 対話の session でこの skill を単独で使うときは、手順 A から手順 B まで続けて実行してよい（merge には PR の収束の記録が要るため、レビューを経ない PR は merge まで進まない）。
+
+### 手順 A: 下書きの作成
 
 1. **コンテキスト収集**: base ブランチを決め、その **remote ref** を基準に diff / commit log を集める。
 
@@ -40,7 +45,8 @@ Pull Request を作成する。以下のフローに従うこと。本文確認�
    - **一次ソースは diff/commit/変更ファイル**。本文の骨格は手順 1 で収集した `git diff origin/<base>...HEAD` と `git log --oneline origin/<base>..HEAD` から組み立てる。
    - **会話からの情報は why に限定する**。why = diff/commit log を読んだだけでは推測できない動機・設計判断・制約・背景（例: なぜ今やったか、代替案を退けた理由、関連 incident、依存する締切）。
    - **会話中の造語・略語は本文に持ち込まない**。diff/commit/code に同じ語が存在しない限り使わない。書く必要があれば一行で定義を補う。
-   - **参照リンク（Issue / docs / 関連 PR）は持ち込み OK**。会話で言及されたものを積極的に含める。
+   - **参照リンク（Issue / docs / 関連 PR）は持ち込み OK**。会話で言及されたものを積極的に含める（ただし規約で非公開 issue 番号・URL の露出が禁じられている repo では載せない）。
+   - **PR 作成前に後回しにした指摘の記録**: PR 作成前のレビューで後回しにした指摘があれば、その記録を下書きに含める（非公開 issue の番号・URL や勤務先由来の具体名は書かない）。
    - タイトル: Conventional Commits 形式で日本語で記述する。`type(scope)` トークンは標準形（`feat`, `fix` 等）のまま維持し、ローカライズするのは description 部分のみ。
 
 5. **Self-check**: ドラフトを読み返し、以下 3 観点で点検する。問題があれば自分で直す。block しない、ユーザーには確認しない。再度 self-check を回す必要はない。
@@ -63,8 +69,10 @@ Pull Request を作成する。以下のフローに従うこと。本文確認�
    - **指摘の直し方**: 指摘があれば本文を自分で直す。`--fix` は使わない（ひらき系のルールが品詞を取り違えて置換することがあり、置換後の語を文に戻して読み直す必要があるため）。指摘に従わない箇所があれば、その理由を最終応答に書く。
    - **実行できなかった場合**: `node_modules/.bin/textlint` が無い（依存が入っていない worktree 等）、または終了コードが 2 以上（設定・ルールの読み込み失敗等の fatal）なら、検査を飛ばして先へ進み、飛ばした事実を最終応答に書く。検査していない本文を「指摘なし」と報告しない。
 
+### 手順 B: Push と PR 作成
+
 7. **表示 → Push → 作成**:
-   - 完成した本文を画面に表示する（情報提供。block しない）。
-   - 未プッシュのコミットがある場合（`git log @{upstream}..HEAD`）のみ `git push -u origin HEAD` を実行する。
-   - `gh-pr-create --title ... --body ... --base <手順 1 で決めた base>` で PR を作成し、URL を返す。`gh-pr-create` は `gh pr create` を包む薄いラッパーで、フラグを素通ししたうえで repo の mise env（`GH_TOKEN`）だけを載せる（repo の個人 PAT は `MISE_ENV=gh` のときだけ読まれる `mise.gh.local.toml` にあり shell の env には載らないので、素の `gh pr create` は hosts.yml の token を使って権限エラーになるため。背景は `bin/lib/gh-mise.sh` のヘッダ。[gh-commands.md](../../rules/gh-commands.md) §1）。手順 1 で決めた base は既定ブランチを採った場合も含め常に明示する（省略すると base の決定が `gh pr create` 側の既定解決に委ねられ、手順 1 で集めた diff の基準と PR の base が一致する保証が無くなるため。明示しておけば gh 側の解決規則に依存せず両者が必ず揃う。既定ブランチと一致するケースでも明示は無害）。
+   - 確認済みの title と本文を画面に表示する（情報提供。block しない）。
+   - 未プッシュのコミットがある場合（upstream 未設定、または `git log @{upstream}..HEAD` に出力がある）は `review-push -u origin HEAD` を実行する（push 時刻を `gh-await-reviews` 用に記録し、pre-push hook の有無を通知する。stdout に hook 関連の通知行が出たら最終応答へ残す）。
+   - `gh-pr-create --title ... --body ... --base <手順 1 で決めた base>`（本文は `--body-file <file>` でも可）で PR を作成し、URL を返す。`gh-pr-create` は `gh pr create` を包む薄いラッパーで、フラグを素通ししたうえで repo の mise env（`GH_TOKEN`）だけを載せる（repo の個人 PAT は `MISE_ENV=gh` のときだけ読まれる `mise.gh.local.toml` にあり shell の env には載らないので、素の `gh pr create` は hosts.yml の token を使って権限エラーになるため。背景は `bin/lib/gh-mise.sh` のヘッダ。[gh-commands.md](../../rules/gh-commands.md) §1）。手順 1 で決めた base は既定ブランチを採った場合も含め常に明示する（省略すると base の決定が `gh pr create` 側の既定解決に委ねられ、手順 1 で集めた diff の基準と PR の base が一致する保証が無くなるため。明示しておけば gh 側の解決規則に依存せず両者が必ず揃う。既定ブランチと一致するケースでも明示は無害）。
    - push 失敗・PR 作成失敗時は素直に止めてエラーを表示する。skill 側でリトライしない。

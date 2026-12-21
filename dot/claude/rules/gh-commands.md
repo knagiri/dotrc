@@ -38,7 +38,7 @@ gh api [-X METHOD] <endpoint> [-f key=val ...] [--paginate] [--jq '...']
 | Bot（`@claude`, `@Copilot`, `@coderabbitai` 等） | **不要**（明示指示でも必要性を確認。コード修正で取り込めば足りることが多い） |
 | 人間 | 必要だが **agent は直接投稿しない**（ユーザーが文面を組み直して投稿） |
 
-- **例外（`pr-review-loop` の処置記録）**: `pr-review-loop` が Bot 起点 thread に「直さない」処置（却下・後回し・解消済み）を付けた理由のみ `gh-reply-thread` 経由で reply 可（ラッパーが起点 author=`Bot` を検証。ただし**起点が bot でも人間が議論に加わった thread はラッパーで止まらないため reply しない**）。人間の thread・`gh pr comment` 等の新規コメント禁止は不変。実例: dotrc/docs/incidents/bot-review-findings-left-unhandled.md
+- **例外（`pr-bot-review` の処置記録）**: `pr-bot-review` の `review-dispose` が Bot 起点 thread に「直さない」処置（却下・後回し・解消済み）を付けた理由のみ `gh-reply-thread` 経由で reply 可（起点が bot でも**人間が議論に加わった thread には reply しない**）。人間の thread・`gh pr comment` 等の新規コメント禁止は不変。実例: dotrc/docs/incidents/bot-review-findings-left-unhandled.md
 - **reply 草案**: 「reply 案を出して」と明示指示されたときのみ、ドラフトであることを明示し短めにチャット提示（「投稿しました」と誤認させない）。
 - `gh pr review` / `gh pr merge` も明示指示なしに実行しない（自律 merge は `pr-automerge` skill、grant 変更 PR は auto-merge 禁止）。
 
