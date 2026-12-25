@@ -19,7 +19,10 @@ tmp="$(mktemp -d)"
 trap 'sandbox_cleanup; rm -rf "$tmp"' EXIT
 
 pass() { echo "ok: $1"; }
-nope() { echo "FAIL: $1"; fail=1; }
+# In a mutant run ($stop_at_fail set) the first failure ends the subshell the suite
+# runs in: one failure already means "caught", the cases after it cannot change that.
+stop_at_fail=""
+nope() { echo "FAIL: $1"; fail=1; [ -z "$stop_at_fail" ] || exit 1; }
 
 repo="$tmp/repo"
 git init -q -b main "$repo"
@@ -591,15 +594,37 @@ suite() {
 suite || fail=1
 
 # --- mutants: each defeat of a rule must make the suite fail ---------------------
-mutants_dir="$tmp/mut"
-try_mutant() { # try_mutant <name> <sed args...>
-  local name="$1"; shift
-  rm -rf "$mutants_dir"; mkdir -p "$mutants_dir"; cp -R "$real_bin/lib" "$mutants_dir/lib"
+# Each mutant runs in the background on its own copy of the fixtures (checkout and
+# stub answers), up to $TEST_MUTANT_JOBS at a time (default 1). Its verdict goes to
+# a file; mutants_report prints them in order and counts anything but "caught" as
+# a failure, a mutant that left no verdict included.
+mutant_names=()
+mutant_jobs="${TEST_MUTANT_JOBS:-1}"
+[[ "$mutant_jobs" =~ ^[1-9][0-9]*$ ]] || { echo "FAIL: TEST_MUTANT_JOBS must be a positive integer (got: $mutant_jobs)"; exit 1; }
+mutant_run() { # mutant_run <name> <file under bin> <sed args...>
+  local name="$1" file="$2" w="$tmp/mut-$1"; shift 2
+  mkdir -p "$w/bin"; cp -R "$repo" "$w/repo"; cp -R "$fix" "$w/fix"
+  cp -R "$real_bin/lib" "$w/bin/lib"; cp "$real_bin/review-pr-state" "$w/bin/review-pr-state"
   # shellcheck disable=SC2154  # mutate_err is set by mutate_file
-  if ! mutate_file "$real_bin/review-pr-state" "$mutants_dir/review-pr-state" "$@"; then nope "mutant $name: $mutate_err"; return; fi
-  chmod +x "$mutants_dir/review-pr-state"
-  if (bin="$mutants_dir"; suite >/dev/null 2>&1); then nope "mutant $name survived"; else pass "mutant $name caught"; fi
+  if ! mutate_file "$real_bin/$file" "$w/bin/$file" "$@"; then nope "mutant $name: $mutate_err"; return; fi
+  if (tmp="$w" repo="$w/repo" fix="$w/fix" bin="$w/bin" stop_at_fail=1; export FIX="$fix"; suite >/dev/null 2>&1); then
+    nope "mutant $name survived"
+  else pass "mutant $name caught"; fi
 }
+mutant_start() { # mutant_start <name> <file under bin> <sed args...>
+  mutant_names+=("$1")
+  while [ "$(jobs -rp | wc -l)" -ge "$mutant_jobs" ]; do wait -n || true; done
+  mutant_run "$@" >"$tmp/verdict-$1" 2>&1 &
+}
+mutants_report() {
+  local n
+  wait
+  for n in "${mutant_names[@]}"; do
+    cat "$tmp/verdict-$n"
+    [ "$(cat "$tmp/verdict-$n")" = "ok: mutant $n caught" ] || nope "mutant $n: not caught (see above)"
+  done
+}
+try_mutant() { local n="$1"; shift; mutant_start "$n" review-pr-state "$@"; }
 try_mutant waited_head_ignored -e 's|if \[ "\$waited" != "\$head" \]; then|if true; then|'
 try_mutant since_for_any_head -e "s#'.head == \$h and (.time#'(.time#"
 try_mutant empty_review_kept -e 's/(\$c.reviews\[\] | select(bot and (.body | blank | not))/($c.reviews[] | select(bot)/'
@@ -622,15 +647,10 @@ try_mutant human_thread_not_left -e 's/(.pr.id | IN(\$people\[\]) | not)/true/'
 
 # A mutant of lib/review-pr.sh that only this script loads (review-merge-check runs from the
 # real bin/): the record counting approvals while the check leaves them out.
-try_lib_mutant() { # try_lib_mutant <name> <sed args...>
-  local name="$1"; shift
-  rm -rf "$mutants_dir"; mkdir -p "$mutants_dir"; cp -R "$real_bin/lib" "$mutants_dir/lib"
-  cp "$real_bin/review-pr-state" "$mutants_dir/review-pr-state"
-  if ! mutate_file "$real_bin/lib/review-pr.sh" "$mutants_dir/lib/review-pr.sh" "$@"; then nope "mutant $name: $mutate_err"; return; fi
-  if (bin="$mutants_dir"; suite >/dev/null 2>&1); then nope "mutant $name survived"; else pass "mutant $name caught"; fi
-}
+try_lib_mutant() { local n="$1"; shift; mutant_start "$n" lib/review-pr.sh "$@"; }
 try_lib_mutant record_counts_approval -e 's/def plain_approval: .*;$/def plain_approval: false;/'
 try_lib_mutant arg_check_dropped -e 's/\[ \$# -eq 1 \] \&\& //'
 try_lib_mutant empty_author_allowed -e 's/ \&\& \[ -n "\$1" \]//'
+mutants_report
 
 exit "$fail"
