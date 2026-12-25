@@ -334,17 +334,17 @@ real_links="$(find "$real_dst" -type l)"
 check "every real skill under dot/claude/skills syncs as real files with accompanying files and zero symlinks" \
   "$(if [ "$rc_real" -eq 0 ] \
        && [ -z "$real_links" ] \
-       && [ -f "$real_dst/pr-review-loop/SKILL.md" ] \
-       && [ -f "$real_dst/pr-review-loop/reviewer-prompt.md" ] \
-       && [ -f "$real_dst/pr-review-loop/fixer-prompt.md" ] \
-       && [ -f "$real_dst/pr-review-loop/$AGY_SKILLS_GENERATED_MARKER" ] \
+       && [ -f "$real_dst/local-review-loop/SKILL.md" ] \
+       && [ -f "$real_dst/local-review-loop/reviewer-prompt.md" ] \
+       && [ -f "$real_dst/local-review-loop/fixer-prompt.md" ] \
+       && [ -f "$real_dst/local-review-loop/$AGY_SKILLS_GENERATED_MARKER" ] \
        && [ -f "$real_dst/harness-from-feedback/evals/evals.json" ] \
        && [ -f "$real_dst/implement-and-review/SKILL.md" ] \
        && [ ! -e "$real_dst/schedule-session" ]
      then echo 0; else echo 1; fi)"
 
-real_snap1="$(cat "$real_dst/pr-review-loop/SKILL.md")"
-real_marker1="$(cat "$real_dst/pr-review-loop/$AGY_SKILLS_GENERATED_MARKER")"
+real_snap1="$(cat "$real_dst/local-review-loop/SKILL.md")"
+real_marker1="$(cat "$real_dst/local-review-loop/$AGY_SKILLS_GENERATED_MARKER")"
 agy_sync_skills "$here/../dot/claude/skills" "$real_dst" 2>"$tmp/real2.err"; rc_real2=$?
 real2_links="$(find "$real_dst" -type l)"
 leftover_real2="$(find "$real_dst" -maxdepth 1 \( -name '.*.tmp.*' -o -name '.*.bak.*' \))"
@@ -353,8 +353,8 @@ check "re-running agy_sync_skills on generated destination is idempotent with no
        && [ -z "$real2_links" ] \
        && [ -z "$leftover_real2" ] \
        && [ ! -s "$tmp/real2.err" ] \
-       && [ "$(cat "$real_dst/pr-review-loop/SKILL.md")" = "$real_snap1" ] \
-       && [ "$(cat "$real_dst/pr-review-loop/$AGY_SKILLS_GENERATED_MARKER")" = "$real_marker1" ]
+       && [ "$(cat "$real_dst/local-review-loop/SKILL.md")" = "$real_snap1" ] \
+       && [ "$(cat "$real_dst/local-review-loop/$AGY_SKILLS_GENERATED_MARKER")" = "$real_marker1" ]
      then echo 0; else echo 1; fi)"
 
 # Discrimination controls: mutate individual guards and verify each leak is caught.

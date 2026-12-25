@@ -127,7 +127,6 @@ wEq = input * 1.0 + ephemeral_5m * 1.25 + ephemeral_1h * 2.0 + cw_other * 1.25
 
 - 常時ロード rules（`dot/claude/rules/*.md` のうち、先頭 YAML frontmatter に `paths:` を持たないファイル）: 個別 8,192 bytes（8 KB）以下、合計 40,960 bytes（40 KB）以下
 - `dot/claude/skills/*/SKILL.md` の個別上限:
-  - `pr-review-loop`: 46,080 bytes（45 KB）
   - `delegate-to-worktree`: 30,720 bytes（30 KB）
   - `pr-automerge`: 20,480 bytes（20 KB）
   - `implement-and-review`: 15,360 bytes（15 KB）

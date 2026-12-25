@@ -1,6 +1,6 @@
 ---
 name: pr-automerge
-description: pr-review-loop が収束した PR を、merge してよいと判断したときに使う。merge を見送る理由（grant 変更を含む PR 等）があるときは使わない。review を経ていない PR には使わない（先に pr-review-loop）。
+description: pr-bot-review が収束した PR を、merge してよいと判断したときに使う。merge を見送る理由（grant 変更を含む PR 等）があるときは使わない。review を経ていない PR には使わない（先に local-review-loop と pr-bot-review）。
 allowed-tools: Read, Grep, Glob
 ---
 
