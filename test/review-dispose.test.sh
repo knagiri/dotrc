@@ -18,7 +18,10 @@ tmp="$(mktemp -d)"
 trap 'sandbox_cleanup; rm -rf "$tmp"' EXIT
 
 pass() { echo "ok: $1"; }
-nope() { echo "FAIL: $1"; fail=1; }
+# In a mutant run ($stop_at_fail set) the first failure ends the subshell the suite
+# runs in: one failure already means "caught", the cases after it cannot change that.
+stop_at_fail=""
+nope() { echo "FAIL: $1"; fail=1; [ -z "$stop_at_fail" ] || exit 1; }
 
 repo="$tmp/repo"
 git init -q -b main "$repo"
@@ -448,7 +451,7 @@ try_mutant() {  # try_mutant <name> <file under bin> <sed args...>
   # shellcheck disable=SC2154  # mutate_err is set by mutate_file
   if ! mutate_file "$real_bin/$file" "$mutants_dir/$file" "$@"; then nope "mutant $name: $mutate_err"; return; fi
   chmod +x "$mutants_dir/review-dispose"
-  if (bin="$mutants_dir"; suite >/dev/null 2>&1); then nope "mutant $name survived"; else pass "mutant $name caught"; fi
+  if (bin="$mutants_dir"; stop_at_fail=1; suite >/dev/null 2>&1); then nope "mutant $name survived"; else pass "mutant $name caught"; fi
 }
 try_mutant progress_not_recorded review-dispose 's|rl_set_progress "\$1" "\$2" \|\||true \|\||'
 try_mutant human_not_detected review-dispose 's|else "human" end|else "bot" end|'

@@ -73,6 +73,15 @@ ws() { # <dir> <args...>: run the wrapper in <dir>
 }
 
 n_entries() { ws "$1" list | wc -l; }
+
+# A sleep that returns at once and appends what it was asked for to $SLEEP_LOG: the
+# script's 5 s wait on a live lock is then measured as the sum of its sleeps. The
+# wait in real time is covered by test/wt-stash-lock.test.sh.
+mkdir -p "$tmp/nosleep"
+printf '%s\n' '#!/usr/bin/env bash' 'echo "$1" >>"$SLEEP_LOG"' >"$tmp/nosleep/sleep"
+chmod +x "$tmp/nosleep/sleep"
+export SLEEP_LOG="$tmp/sleeps"
+slept() { awk '{ s += $1 } END { printf "%d\n", s }' "$SLEEP_LOG"; } # whole seconds
 n_shared() { git -C "$1" stash list | wc -l; }
 has_ref() { git -C "$1" rev-parse -q --verify refs/worktree/stash >/dev/null; }
 
@@ -606,9 +615,9 @@ echo keep >>"$d/w1/f"; ws "$d/w1" push -m kept >/dev/null
 echo change >>"$d/w1/f"
 mkdir "$(lockdir "$d")"; echo "$live" >"$(lockdir "$d")/pid"
 for op in push pop drop; do
-  start=$SECONDS
-  err="$(cd "$d/w1" && "$src" "$op" 2>&1 >/dev/null)"; rc=$?
-  waited=$((SECONDS - start))
+  : >"$SLEEP_LOG"
+  err="$(cd "$d/w1" && PATH="$tmp/nosleep:$PATH" "$src" "$op" 2>&1 >/dev/null)"; rc=$?
+  waited="$(slept)"
   check "live lock: $op exits 1" test "$rc" -eq 1
   check "live lock: $op waited before giving up ($waited s)" test "$waited" -ge 4
   check "live lock: $op names the holder pid" bash -c "[[ \$1 == *\"pid $live\"* ]]" _ "$err"
@@ -648,7 +657,7 @@ check "lock wait: drop removed its entry" test "$(ws "$d/w1" list | wc -l)" -eq 
 d="$tmp/lock-nopid"; fixture "$d"
 echo change >>"$d/w1/f"
 mkdir "$(lockdir "$d")"
-err="$(cd "$d/w1" && "$src" push 2>&1 >/dev/null)"; rc=$?
+err="$(cd "$d/w1" && PATH="$tmp/nosleep:$PATH" "$src" push 2>&1 >/dev/null)"; rc=$?
 check "pid-less lock: push exits 1" test "$rc" -eq 1
 check "pid-less lock: says it has no holder pid" bash -c "[[ \$1 == *'no readable holder pid'* ]]" _ "$err"
 check "pid-less lock: the lock dir is left alone" test -d "$(lockdir "$d")"
