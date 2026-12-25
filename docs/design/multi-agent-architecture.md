@@ -32,7 +32,7 @@
 | 共通フォールバック | `AGENT_DEFAULT` | `claude` | 呼び出し元を判別できない経路（agent セッション外からの起動等）の既定値 |
 | 対話・設計・統括 | （起動コマンドで選択） | `claude` を基本窓口 | 対面 UI/UX は `claude` が優位。設計の壁打ち・レビューには Gemini や Claude の上位モデル（Claude 側の設定例 `fable` 等）を併用 |
 | 委譲実装（`agent-worktree`） | `AGENT_ROLE_DELEGATE` | コード既定 `inherit`（推奨設定 `agy`） | 最大の token 消費源で実装品質の差は小さいため、`agy` へ逃がして Claude 枠を温存。`--agent` 指定で案件難度ごとに上書き可 |
-| PR 専門レビュー・独立レビュー（`pr-review-loop` 1 巡目 / `agent-review`） | `AGENT_ROLE_REVIEW` | `opposite` | `pr-review-loop` 1 巡目の特化専門レビュー 4 観点（該当変更時のみ）と独立起動の `agent-review` を、呼び出し元と逆の agent へ送る |
+| 専門レビュー・独立レビュー（`review-specialist` / `agent-review`） | `AGENT_ROLE_REVIEW` | `opposite` | 実装後に 1 回だけ回す専門レビュー 4 観点（`review-specialist`。該当変更時のみ）と独立起動の `agent-review` を、呼び出し元と逆の agent へ送る |
 | セカンドオピニオン（`second-opinion`） | `AGENT_ROLE_SECOND_OPINION` | `opposite` | 行き詰まり時の原因・セッション劣化診断を呼び出し元と逆の agent へ外部化する |
 | 観測 issue 巡回（`issue-crawl`） | `AGENT_ROLE_CRAWL` | `agy` | 日次クラスタリングの固定消費を Gemini 側へ逃がす（§4 で接続） |
 | 切り出し（`agent-spinoff`） | `AGENT_ROLE_SPINOFF` | `inherit` | 呼び出し元と同じ UI を維持しつつ `--agent` で切替可 |
@@ -46,7 +46,7 @@ AGENT_ROLE_SECOND_OPINION=opposite
 AGENT_ROLE_CRAWL=agy
 ```
 
-この配置では、対話窓口を Claude Code 側に残しつつ、消費量の大きい委譲実装（`AGENT_ROLE_DELEGATE=agy`）を `agy` 側へ逃がせる。`agy` 委譲セッション内で `pr-review-loop` を回す場合は、汎用レビュー役・修正役も呼び出し元（orchestrator）と同一の `agy` 側で動き、1 巡目の特化専門レビュー 4 観点（該当変更時）が `AGENT_ROLE_REVIEW=opposite` で指摘の細かい `claude` 側へ送られる（独立起動の `agent-review` も同様に呼び出し元の逆、agent 外シェルからは `AGENT_DEFAULT` の `claude` で起動する）。行き詰まり時の診断（`second-opinion`）は `AGENT_ROLE_SECOND_OPINION=opposite` により `claude` 対話からは `agy` へ、`agy` 委譲セッションからは `claude` へ双方向に送る。日次の `issue-crawl` は振り分けの判断を `AGENT_ROLE_CRAWL=agy` で `agy` 側へ送る（§4）。
+この配置では、対話窓口を Claude Code 側に残しつつ、消費量の大きい委譲実装（`AGENT_ROLE_DELEGATE=agy`）を `agy` 側へ逃がせる。`agy` 委譲セッション内で review を回す場合は、`local-review-loop` のレビュー役・修正役も呼び出し元と同一の `agy` 側で動き、実装後の専門レビュー 4 観点（`review-specialist`。該当変更時）が `AGENT_ROLE_REVIEW=opposite` で指摘の細かい `claude` 側へ送られる（独立起動の `agent-review` も同様に呼び出し元の逆、agent 外シェルからは `AGENT_DEFAULT` の `claude` で起動する）。行き詰まり時の診断（`second-opinion`）は `AGENT_ROLE_SECOND_OPINION=opposite` により `claude` 対話からは `agy` へ、`agy` 委譲セッションからは `claude` へ双方向に送る。日次の `issue-crawl` は振り分けの判断を `AGENT_ROLE_CRAWL=agy` で `agy` 側へ送る（§4）。
 
 解決順はどのコマンドでも揃える。
 
@@ -63,8 +63,8 @@ AGENT_ROLE_CRAWL=agy
 | tier | 位置づけ | 推奨タスク |
 |---|---|---|
 | `ultra` | 最上位 tier | 行き詰まり診断のセカンドオピニオン（`second-opinion` のクロスレビュー）、および将来の難度最上位の設計レビュー等 |
-| `heavy` | 上位 tier | 自律委譲実装（`agent-worktree`）、PR の専門レビュー・レビュー役（`pr-review-loop`） |
-| `standard` | 標準 tier | 通常修正（PR レビューの修正役・`impl-standard`）、`agent-session handoff` の 1-shot / Reduce 要約 |
+| `heavy` | 上位 tier | 自律委譲実装（`agent-worktree`）、専門レビュー（`review-specialist`）・レビュー役（`local-review-loop`） |
+| `standard` | 標準 tier | 通常修正（`local-review-loop` の修正役・`impl-standard`）、`agent-session handoff` の 1-shot / Reduce 要約 |
 | `light` | 軽量 tier | `agent-session handoff` の Map チャンク要約、機械的・定型的な軽量処理（`impl-light`） |
 
 `ultra` は特定 skill 専用ではなく汎用最上位 tier として設けている。同一 agent 内の subagent 定義（§1「Agent 固有の差異への対処」の 3 段階の役割名）や `invoke_subagent` のモデル指定に `ultra` 相当が無い場合は、`heavy` へフォールバックする（例: `second-opinion` の `agent-review-once` 失敗時フォールバック）。
@@ -256,7 +256,7 @@ worktree 作成（`<main-top>/.worktrees/<name>`）・`git fetch`・base 解決�
 
 `codex-review`（[codex-specialist-review.md](codex-specialist-review.md)）の安全設計を踏襲し、read-only・ephemeral・構造化出力固定の異種 agent 呼び出しラッパー `bin/agent-review-once` を設ける。
 
-- 用途: `pr-review-loop` 1 巡目の特化専門レビュー 4 観点（`pr-test-analyzer` / `silent-failure-hunter` / `type-design-analyzer` / `comment-analyzer`、該当変更時のみ、`AGENT_ROLE_REVIEW=opposite`）および行き詰まり診断の `second-opinion`（`AGENT_ROLE_SECOND_OPINION=opposite`）で異種 agent を単発実行する（`pr-review-loop` の汎用レビュー役・修正役は実行セッション（orchestrator）と同一 agent の subagent で動く）。
+- 用途: 実装後に `review-specialist` が呼ぶ専門レビュー 4 観点（`pr-test-analyzer` / `silent-failure-hunter` / `type-design-analyzer` / `comment-analyzer`、該当変更時のみ、`AGENT_ROLE_REVIEW=opposite`）および行き詰まり診断の `second-opinion`（`AGENT_ROLE_SECOND_OPINION=opposite`）で異種 agent を単発実行する（`local-review-loop` のレビュー役・修正役は実行セッションと同一 agent の subagent で動く）。
 - allowlist 境界: 素の `agy -p *` / `claude -p *` は allow せず、`agent-review-once *` のみを allow する。
 - read-only と構造化出力: `agy` 側は `env -u TMUX_PANE AGENT_QUEUE_IGNORE=1 agy --sandbox --settings '{"permissions":{"deny":["write_file(*)"]}}' --output-format json --json-schema <schema> -p "<prompt>"` で実行する（`--mode plan` はソフト延期のためハード境界に使わない）。
 - 独立性: PR 番号や一時ディレクトリ配下のブリーフファイルのみを受け取り、author の意図や HOW を渡さない。
@@ -289,5 +289,5 @@ agent-session handoff [--to claude|agy] [--mark-done] [--launch] [<session-id>]
 
 1. **Phase 1（Harness 共通化と役割設定基盤）**: `dot/agent/AGENTS.md` と `dot/claude/{rules,skills}` の共通化、`dot/gemini-config/`・`dot/agy-cli/` の構成整備と `bin/deploy.sh` 拡張（`rules/*.md` frontmatter 変換含む）、`dotrc` ルートの `AGENTS.md` 化と `CLAUDE.md` の `@AGENTS.md` 参照化、`githooks/pre-commit` の `ANTIGRAVITY_AGENT` 対応、`bin/lib/agent-role.sh` 追加、各種テスト拡張。
 2. **Phase 2（`agent-queue` マルチエージェント化）**: `src/claude-queue` → `src/agent-queue`、`bin/claude-queue` 互換 symlink、`sessions.agent` 列と `internal/provider`（`claude` / `agy`）導入、`agy` hook 受信・subagent/print フィルタ・タイトル抽出・tmux/proc ベース reconcile・picker 表示と `agy --resume` 到達・`ANTIGRAVITY_CONVERSATION_ID` 解決・休眠・PR 監視自動再開。
-3. **Phase 3（委譲・クロスレビュー・引き継ぎ）**: `agent-worktree` / `agent-stop-bg` / `agent-spinoff` / `agent-review` の実装と旧名互換 symlink、`bin/agent-review-once` と `pr-review-loop` / `second-opinion` のクロスレビュー対応、`bin/agent-session handoff` と picker 連携、共通スキルの `agent-*`・モデル tier 抽象化。
+3. **Phase 3（委譲・クロスレビュー・引き継ぎ）**: `agent-worktree` / `agent-stop-bg` / `agent-spinoff` / `agent-review` の実装と旧名互換 symlink、`bin/agent-review-once` と専門レビュー / `second-opinion` のクロスレビュー対応、`bin/agent-session handoff` と picker 連携、共通スキルの `agent-*`・モデル tier 抽象化。
 4. **Phase 4（日次自動化のマルチエージェント化）**: `issue-crawl` の `AGENT_ROLE_CRAWL` 対応と tmux server ゲート、`dot/systemd-user/` ユニット移行。
