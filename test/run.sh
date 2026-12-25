@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # run.sh -- run test files in parallel and report each one's result and time.
 #
-#   test/run.sh [-j <jobs>] [<test-file>...]
+#   test/run.sh [-j <jobs>] [--shard <i>/<n>] [<test-file>...]
 #
-# Without files, runs every test/*.test.sh. <jobs> (default: half of the CPUs, at
+# Without files, runs every test/*.test.sh. --shard runs only every n-th of the
+# files, starting at the i-th (1 <= i <= n); the shards 1/n to n/n together run
+# each file exactly once. A shard that no file falls into is bad usage. <jobs> (default: half of the CPUs, at
 # least 1) caps how many tests run at once. Half of it is offered to a test file
 # that can split itself, as TEST_MUTANT_JOBS, and the number of files run at once
 # is lowered to match, so the total stays within <jobs> as long as at most one
@@ -19,31 +21,45 @@
 set -u
 
 here="$(cd "$(dirname "$0")" && pwd)"
-usage() { echo "usage: test/run.sh [-j <jobs>] [<test-file>...]" >&2; exit 2; }
+usage() { echo "usage: test/run.sh [-j <jobs>] [--shard <i>/<n>] [<test-file>...]" >&2; exit 2; }
 
 jobs_max=$(( $(nproc) / 2 )); [ "$jobs_max" -ge 1 ] || jobs_max=1
+shard=1/1
 while [ $# -gt 0 ]; do
   case "$1" in
     -j) [ $# -ge 2 ] || usage; jobs_max="$2"; shift 2 ;;
+    --shard) [ $# -ge 2 ] || usage; shard="$2"; shift 2 ;;
     --) shift; break ;;
     -*) usage ;;
     *) break ;;
   esac
 done
 [[ "$jobs_max" =~ ^[1-9][0-9]*$ ]] || usage
+[[ "$shard" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] || usage
+shard_i="${BASH_REMATCH[1]}" shard_n="${BASH_REMATCH[2]}"
+[ "$shard_i" -le "$shard_n" ] || usage
 
 if [ $# -gt 0 ]; then
   files=("$@")
 else
   files=("$here"/*.test.sh)
-  # The longest one goes first, so that it does not start last and run alone.
-  long="$here/review-pr-state.test.sh"
-  if [ -f "$long" ]; then
-    rest=()
-    for f in "${files[@]}"; do [ "$f" = "$long" ] || rest+=("$f"); done
-    files=("$long" "${rest[@]}")
-  fi
+  # The longest ones go first, longest at the head: none of them starts last and
+  # runs alone, and shards get about the same share of them. Only the order comes
+  # from this list; a name that is gone or missing here changes nothing else.
+  first=() rest=()
+  long=" review-pr-state approve-agent-pr issue-crawl gh-request-approval gh-wrappers codex-review review-dispose review-local-state "
+  for n in $long; do [ ! -f "$here/$n.test.sh" ] || first+=("$here/$n.test.sh"); done
+  for f in "${files[@]}"; do
+    n="$(basename "$f" .test.sh)"
+    [[ "$long" == *" $n "* ]] || rest+=("$f")
+  done
+  files=("${first[@]}" "${rest[@]}")
 fi
+all=("${files[@]}") files=()
+for i in "${!all[@]}"; do
+  [ $((i % shard_n + 1)) -ne "$shard_i" ] || files+=("${all[$i]}")
+done
+[ "${#files[@]}" -gt 0 ] || { echo "run.sh: no test file in shard $shard" >&2; exit 2; }
 for f in "${files[@]}"; do
   [ -f "$f" ] || { echo "run.sh: no such test file: $f" >&2; exit 2; }
 done

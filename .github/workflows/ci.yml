@@ -23,12 +23,28 @@ jobs:
           go-version-file: src/agent-queue/go.mod
       - run: make -C src/agent-queue test vet fmt-check
 
-  bash:
+  bash-shard:
     runs-on: ubuntu-latest
+    strategy:
+      # A failure in one shard must not hide what the others would have found.
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v5
       - name: run bin/ script tests
-        run: test/run.sh -j "$(nproc)"
+        run: test/run.sh -j "$(nproc)" --shard "${{ matrix.shard }}/${{ strategy.job-total }}"
+
+  # The required check is named `bash`; this reports the shards under that name.
+  # always(): without it a failed shard would leave this job skipped, and GitHub
+  # lets a skipped required check pass.
+  bash:
+    needs: bash-shard
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: every shard succeeded
+        run: '[ "${{ needs.bash-shard.result }}" = success ]'
 
   shellcheck:
     runs-on: ubuntu-latest

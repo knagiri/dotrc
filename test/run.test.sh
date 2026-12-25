@@ -52,10 +52,24 @@ c_whole_blocks() {
   [ "$(grep -xE 'a{24}|b{24}' <<<"$out" | uniq | wc -l)" -eq 2 ] && [ "$(grep -cxE 'a{24}|b{24}' <<<"$out")" -eq 200000 ]
 }
 c_inner_jobs() { r -j 4 "$tmp/jobs.test.sh"; grep -qx 'inner=2' <<<"$out" || return 1; r -j 1 "$tmp/jobs.test.sh"; grep -qx 'inner=1' <<<"$out"; }
+# with no file given: a copy of the runner beside generated files, one of them in
+# its list of long ones. The shards together run each file exactly once.
+c_shards() {
+  local d="$tmp/set" i seen=""
+  rm -rf "$d"; mkdir -p "$d"; cp "$runner" "$d/run.sh"
+  for i in a b c d issue-crawl; do echo "echo ran-$i" >"$d/$i.test.sh"; done
+  for i in 1 2 3; do
+    out="$(timeout 20 "$d/run.sh" -j 2 --shard "$i/3" 2>&1)" || return 1
+    [ "$(grep -c '^ran-' <<<"$out")" -le 2 ] || return 1
+    seen+="$(grep '^ran-' <<<"$out")"$'\n'
+  done
+  [ "$(sort <<<"$seen" | grep .)" = $'ran-a\nran-b\nran-c\nran-d\nran-issue-crawl' ]
+}
 c_usage() {
   local a
   # -j x goes before -j 0: without the check, -j 0 spins until the timeout while -j x fails at once
-  for a in "-j" "-j x" "-j 0" "--what" "$tmp/none.test.sh"; do
+  for a in "-j" "-j x" "-j 0" "--what" "$tmp/none.test.sh" \
+    "--shard" "--shard 0/2" "--shard 3/2" "--shard x" "--shard 2/2 $tmp/good.test.sh"; do
     # shellcheck disable=SC2086  # the words of $a are the arguments
     r $a; [ "$rc" -eq 2 ] || return 1
   done
@@ -78,7 +92,7 @@ c_term() {
 }
 
 runner="$here/run.sh"
-for c in c_all_ok c_failure c_no_result c_parallel c_cap c_whole_blocks c_inner_jobs c_usage c_term; do
+for c in c_all_ok c_failure c_no_result c_parallel c_cap c_whole_blocks c_inner_jobs c_shards c_usage c_term; do
   if "$c"; then echo "ok: $c"; else echo "FAIL: $c rc=$rc out=${out:0:2000}"; fail=1; fi
 done
 
@@ -99,6 +113,10 @@ mutant nolock 's/flock 9 && //' c_whole_blocks
 mutant dirlock 's|^  ( flock 9 .*$|  until mkdir "$out/print.lock" 2>/dev/null; do sleep 0.05; done; cat "$out/$1.block"|' c_term
 mutant allinner 's|^inner=.*; \[|inner=$jobs_max; [|' c_inner_jobs
 mutant novalidate '/|| usage$/{/\^\[1-9\]/d;}' c_usage
+mutant shardall 's/^  \[ \$((i % shard_n + 1)) .* || files/  files/' c_shards
+mutant shardgap 's/i % shard_n + 1/i % (shard_n + 1) + 1/' c_shards
+mutant norest 's/^    \[\[ "\$long" == .*$/    :/' c_shards
+mutant emptyshard 's/^\[ "\${#files\[@\]}" -gt 0 \] || .*$/:/' c_usage
 
 [ "$fail" = 0 ] && echo "all passed"
 exit "$fail"
