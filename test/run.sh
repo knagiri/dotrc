@@ -6,7 +6,8 @@
 # Without files, runs every test/*.test.sh. <jobs> (default: half of the CPUs, at
 # least 1) caps how many tests run at once. Half of it is offered to a test file
 # that can split itself, as TEST_MUTANT_JOBS, and the number of files run at once
-# is lowered to match, so the total stays within <jobs>.
+# is lowered to match, so the total stays within <jobs> as long as at most one
+# file that splits itself runs at a time.
 #
 # A file's output (stdout and stderr) is printed in one piece when it ends, under
 # a line `=== <name> (<seconds>s) ok|FAILED rc=<n>`, so outputs do not interleave.
@@ -59,12 +60,11 @@ run_one() { # run_one <index> <file>
   bash "$2" >"$out/$1.log" 2>&1 </dev/null || rc=$?
   [ "$rc" -eq 0 ] || state=FAILED
   echo "$rc $((SECONDS - start))" >"$out/$1.res"
-  # Built first and written by one cat, under a lock dir: two files ending
-  # together must not mix their lines.
+  # Built first and written by one cat, under a flock: two files ending together
+  # must not mix their lines. The kernel drops the lock when its holder dies, and
+  # once $out is gone (run.sh was stopped) the open fails instead of looping.
   { echo "=== $(basename "$2") ($((SECONDS - start))s) $state rc=$rc"; cat "$out/$1.log"; } >"$out/$1.block"
-  until mkdir "$out/print.lock" 2>/dev/null; do sleep 0.05; done
-  cat "$out/$1.block"
-  rmdir "$out/print.lock"
+  ( flock 9 && cat "$out/$1.block" ) 9>"$out/print.lock"
 }
 
 total=$SECONDS

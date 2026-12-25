@@ -597,18 +597,25 @@ suite || fail=1
 # Each mutant runs in the background on its own copy of the fixtures (checkout and
 # stub answers), up to $TEST_MUTANT_JOBS at a time (default 1). Its verdict goes to
 # a file; mutants_report prints them in order and counts anything but "caught" as
-# a failure, a mutant that left no verdict included.
+# a failure, a mutant that left no verdict included. The one named `control` is
+# given no mutation and has to pass the suite: without it, a copy that is broken by
+# itself would show every mutant as caught.
 mutant_names=()
 mutant_jobs="${TEST_MUTANT_JOBS:-1}"
 [[ "$mutant_jobs" =~ ^[1-9][0-9]*$ ]] || { echo "FAIL: TEST_MUTANT_JOBS must be a positive integer (got: $mutant_jobs)"; exit 1; }
-mutant_run() { # mutant_run <name> <file under bin> <sed args...>
+mutant_run() { # mutant_run <name> <file under bin> [<sed args>...]
   local name="$1" file="$2" w="$tmp/mut-$1"; shift 2
   mkdir -p "$w/bin"; cp -R "$repo" "$w/repo"; cp -R "$fix" "$w/fix"
   cp -R "$real_bin/lib" "$w/bin/lib"; cp "$real_bin/review-pr-state" "$w/bin/review-pr-state"
   # shellcheck disable=SC2154  # mutate_err is set by mutate_file
-  if ! mutate_file "$real_bin/$file" "$w/bin/$file" "$@"; then nope "mutant $name: $mutate_err"; return; fi
-  if (tmp="$w" repo="$w/repo" fix="$w/fix" bin="$w/bin" stop_at_fail=1; export FIX="$fix"; suite >/dev/null 2>&1); then
-    nope "mutant $name survived"
+  if [ "$name" != control ] && ! mutate_file "$real_bin/$file" "$w/bin/$file" "$@"; then nope "mutant $name: $mutate_err"; return; fi
+  # fail=0: a failure of the main run above must not count as the copy's.
+  local passed=""
+  (tmp="$w" repo="$w/repo" fix="$w/fix" bin="$w/bin" stop_at_fail=1 fail=0; export FIX="$fix"; suite >"$w/log" 2>&1) && passed=1
+  if [ "$name" = control ]; then
+    if [ -n "$passed" ]; then pass "mutant $name passed"
+    else nope "mutant $name: the suite fails on the unmutated copy"; grep -v '^ok: ' "$w/log"; fi
+  elif [ -n "$passed" ]; then nope "mutant $name survived"
   else pass "mutant $name caught"; fi
 }
 mutant_start() { # mutant_start <name> <file under bin> <sed args...>
@@ -617,14 +624,16 @@ mutant_start() { # mutant_start <name> <file under bin> <sed args...>
   mutant_run "$@" >"$tmp/verdict-$1" 2>&1 &
 }
 mutants_report() {
-  local n
+  local n want
   wait
   for n in "${mutant_names[@]}"; do
     cat "$tmp/verdict-$n"
-    [ "$(cat "$tmp/verdict-$n")" = "ok: mutant $n caught" ] || nope "mutant $n: not caught (see above)"
+    want=caught; [ "$n" != control ] || want=passed
+    [ "$(cat "$tmp/verdict-$n")" = "ok: mutant $n $want" ] || nope "mutant $n: not $want (see above)"
   done
 }
 try_mutant() { local n="$1"; shift; mutant_start "$n" review-pr-state "$@"; }
+mutant_start control review-pr-state
 try_mutant waited_head_ignored -e 's|if \[ "\$waited" != "\$head" \]; then|if true; then|'
 try_mutant since_for_any_head -e "s#'.head == \$h and (.time#'(.time#"
 try_mutant empty_review_kept -e 's/(\$c.reviews\[\] | select(bot and (.body | blank | not))/($c.reviews[] | select(bot)/'
