@@ -8,7 +8,7 @@ allowed-tools: Bash(agent-worktree *), Bash(agent-stop-bg *), Bash(agent-spinoff
 
 作業中のユーザーの指摘を、恒久的なハーネス（rules / CLAUDE.md / lint / test / hook）へ変換する。
 この skill 自身は **薄い**。実装・検証・コミット・マージはしない。要件を固め、自己完結プロンプトに
-畳み、`agent-worktree` を直接起動して委譲する。委譲先は実装 → `pr-review-loop` で review → `pr-automerge` で自律マージする。
+畳み、`agent-worktree` を直接起動して委譲する。委譲先は実装 → `local-review-loop`・`pr-bot-review` で review → `pr-automerge` で自律マージする。
 配置先がグローバル（dotrc）で、今の session が dotrc 以外の repo にいるときは委譲せず、畳んだ内容を
 handoff にして `agent-spinoff --global` で dotrc 側の独立 session へ渡して終わる（手順 5）。
 
@@ -35,7 +35,7 @@ handoff にして `agent-spinoff --global` で dotrc 側の独立 session へ渡
   ループにはならないが、低価値な提案が積もるのを防ぐ）。
 - この skill が扱う artifact は rule / CLAUDE.md 追記 / lint / test / hook / allowlist（grant）。
   **grant を含む変更は委譲してよいが、委譲先に auto-merge させず人間の approve を待つ**。委譲
-  プロンプトでは `pr-review-loop` までは回させ、`pr-automerge` は呼ばせない（上の「マージは委譲先の
+  プロンプトでは `local-review-loop`・`pr-bot-review` までは回させ、`pr-automerge` は呼ばせない（上の「マージは委譲先の
   `pr-automerge` が行う」の例外はここだけ）。条件と理由の正典は `pr-automerge` skill
   「grant 変更を含む PR は auto-merge させない」。ここへ再掲せず参照に留めるのは、規約の出所を
   1 つに保つため。
@@ -67,7 +67,7 @@ handoff にして `agent-spinoff --global` で dotrc 側の独立 session へ渡
      は指定 branch を checkout するだけで起動元の gitignore 済み・未 commit ファイルは伝播せず、
      承認待ちに落ちれば人間不在の委譲先が固まる。詳細は `delegate-to-worktree` 手順 2）
    - artifact 種別（rule / CLAUDE.md 追記 / lint / test / hook / allowlist）・配置パス・対象 repo
-   - allowlist（grant）を含む場合は、**`pr-review-loop` までは回し、`pr-automerge` は呼ばない**旨を
+   - allowlist（grant）を含む場合は、**`local-review-loop`・`pr-bot-review` までは回し、`pr-automerge` は呼ばない**旨を
      明記する（不変条件のとおり。人間の approve を待つ）
    - 内容の骨子（理由ベースのソフト指針の本文。由来は番号で示さず、一般化して本文へ書く）
    - incident doc の扱い（対象 repo が dotrc 以外なら作らない等。置き場所・書き方は
@@ -98,8 +98,8 @@ handoff にして `agent-spinoff --global` で dotrc 側の独立 session へ渡
    ## 進め方
    1. 設計は確定済み。brainstorm せず実行に入る
    2. 実装し、受け入れ確認を満たす
-   3. PR を出し、pr-review-loop で review、merge してよければ pr-automerge で merge
-      （allowlist（grant）を含む場合はここを「PR を出し、pr-review-loop で review する。
+   3. local-review-loop で review して PR を出し、pr-bot-review で review、merge してよければ pr-automerge で merge
+      （allowlist（grant）を含む場合はここを「local-review-loop で review して PR を出し、pr-bot-review で review する。
       pr-automerge は呼ばない。人間の approve を待つ」に差し替える）
    4. PR を出したら、この指摘を観測として残す。本文を harness template の見出し
       （やること（WHAT）/ 設計（HOW）/ 受け入れ確認 / 由来）で書き、
@@ -138,8 +138,8 @@ handoff にして `agent-spinoff --global` で dotrc 側の独立 session へ渡
    - 捕捉した指摘（言語化）
    - 置いた場所（rules / CLAUDE.md / lint / test / hook）と対象 repo
    - ロードされる条件（paths と想定シナリオ。rule の場合）
-   - branch 名とマージ方法（委譲先が pr-review-loop → pr-automerge まで自走。マージは保護ゲート依存。
-     ただし allowlist（grant）を含む場合は pr-review-loop の終了（収束または停止）で止まるので、**人間の approve と merge が
+   - branch 名とマージ方法（委譲先が local-review-loop → PR 作成 → pr-bot-review → pr-automerge まで自走。マージは保護ゲート依存。
+     ただし allowlist（grant）を含む場合は pr-bot-review の終了（収束または停止）で止まるので、**人間の approve と merge が
      要る**旨を報告する）
    - マージ後の後始末: 委譲ブランチ／worktree は手順 7 で `agent-stop-bg` の後に `git-reap-gone` で
      片付ける（確認不要。`delegate-to-worktree` 手順 6）

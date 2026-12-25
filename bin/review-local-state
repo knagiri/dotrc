@@ -8,7 +8,7 @@ set -euo pipefail
 #
 # Usage:
 #   review-local-state start [--base <ref>] [--pr <N>] [--draft <file>]
-#                            [--narrow] [--sort-only]
+#                            [--scope <file>] [--narrow] [--sort-only]
 #   review-local-state reviewer-done <output-file>
 #   review-local-state fixer-done <output-file>
 #   review-local-state check --base <ref>
@@ -34,6 +34,8 @@ set -euo pipefail
 #   --pr: the PR number, passed on to both subagents.
 #   --draft: the PR title/body draft; copied into the I/O dir and named in the
 #     reviewer's input.
+#   --scope: the scope / decision criteria file; copied into the I/O dir and
+#     placed verbatim in the reviewer's input as `scope` (null without it).
 #   --narrow: narrow from review 1 (findings that arrived after a fix was
 #     pushed). Otherwise narrowing starts at review 3. A narrowed review may
 #     leave only correctness / security items in to_fix.
@@ -96,7 +98,7 @@ set -euo pipefail
 # State: <rl_dir>/local-state.json (see bin/lib/review-list.sh for rl_dir),
 # one loop at a time per branch and worktree:
 #   {review, restarts, fixer_failures, fixer_head, reviewer_head, base, base_ref, pr, draft,
-#    narrow_flag, sort_only, io_dir, phase: "reviewer"|"fixer"|"done",
+#    scope_file, narrow_flag, sort_only, io_dir, phase: "reviewer"|"fixer"|"done",
 #    input, output, last_error, approve_gate}
 
 MAX_REVIEWS=5
@@ -112,7 +114,7 @@ err() { echo "review-local-state: $*" >&2; }
 die() { local c="$1"; shift; err "$*"; exit "$c"; }
 usage() {
   cat >&2 <<'EOF'
-usage: review-local-state start [--base <ref>] [--pr <N>] [--draft <file>] [--narrow] [--sort-only]
+usage: review-local-state start [--base <ref>] [--pr <N>] [--draft <file>] [--scope <file>] [--narrow] [--sort-only]
        review-local-state reviewer-done <output-file>
        review-local-state fixer-done <output-file>
        review-local-state check --base <ref>
@@ -167,7 +169,8 @@ emit() {
 
 # Writes the reviewer's input and points the state at it.
 run_reviewer() { # <reason>
-  local n r io in out head mb narrow=false list
+  local n r io in out head mb narrow=false list sf
+  local scope_args=()
   n="$(sget .review)"; r="$(sget .restarts)"; io="$(sget .io_dir)"
   in="$io/review-$n-reviewer-$r.input.json"
   out="$io/review-$n-reviewer-$r.output.json"
@@ -175,13 +178,20 @@ run_reviewer() { # <reason>
   mb="$(git merge-base "$(sget .base_ref)" HEAD)" || die 3 "no merge-base between $(sget .base_ref) and HEAD"
   is_narrow && narrow=true
   list="$(rl_list)" || die 3 "cannot read the findings list"
+  sf="$(sget '.scope_file // ""')"
+  if [ -n "$sf" ]; then
+    [ -f "$sf" ] && [ -r "$sf" ] || die 3 "cannot read scope file $sf"
+    scope_args=(--rawfile scope "$sf")
+  else
+    scope_args=(--argjson scope null)
+  fi
   rm -f "$out"
   jq -n --argjson st "$st" --argjson list "$list" --arg head "$head" --arg mb "$mb" \
-    --arg out "$out" --argjson narrow "$narrow" \
+    --arg out "$out" --argjson narrow "$narrow" "${scope_args[@]}" \
     --argjson maxr "$MAX_REVIEWS" --argjson maxrs "$MAX_RESTARTS" '
     {review: $st.review, max_reviews: $maxr, narrow: $narrow, sort_only: $st.sort_only,
      base: $st.base, base_ref: $st.base_ref, merge_base: $mb, head: $head,
-     pr: $st.pr, draft: $st.draft, items: $list.items, output: $out,
+     pr: $st.pr, draft: $st.draft, scope: $scope, items: $list.items, output: $out,
      retry: (if $st.restarts > 0
              then {attempt: $st.restarts, max: $maxrs, previous_error: $st.last_error}
              else null end)}' | rl_write "$in" || die 3 "cannot write $in"
@@ -231,7 +241,7 @@ read_output() {
 
 # --- start ------------------------------------------------------------------
 cmd_start() {
-  local base_ref="" pr=null draft="" narrow=false sort_only=false io d head
+  local base_ref="" pr=null draft="" scope="" narrow=false sort_only=false io head
   while [ $# -gt 0 ]; do
     case "$1" in
       --base) [ $# -ge 2 ] || usage; base_ref="$2"; shift 2 ;;
@@ -239,12 +249,14 @@ cmd_start() {
             [[ "$2" =~ ^[1-9][0-9]*$ ]] || die 1 "--pr takes a PR number"
             pr="$2"; shift 2 ;;
       --draft) [ $# -ge 2 ] || usage; draft="$2"; shift 2 ;;
+      --scope) [ $# -ge 2 ] || usage; scope="$2"; shift 2 ;;
       --narrow) narrow=true; shift ;;
       --sort-only) sort_only=true; shift ;;
       *) usage ;;
     esac
   done
   [ -z "$draft" ] || [ -f "$draft" ] || die 1 "--draft $draft is not a file"
+  [ -z "$scope" ] || [ -f "$scope" ] || die 1 "--scope $scope is not a file"
   init_paths
   if [ -z "$base_ref" ]; then
     # Read origin/HEAD as a symref: `git rev-parse --abbrev-ref origin/HEAD`
@@ -264,12 +276,17 @@ cmd_start() {
     cp -- "$draft" "$io/pr-draft.md" || die 3 "cannot copy $draft"
     draft="$io/pr-draft.md"
   fi
+  if [ -n "$scope" ]; then
+    cp -- "$scope" "$io/scope.txt" || die 3 "cannot copy $scope"
+    scope="$io/scope.txt"
+  fi
   rl_local_record_path >/dev/null || die 3 "no state dir"
   drop_local_record=1   # emit removes the record when everything that can fail has passed
   st="$(jq -cn --arg br "$base_ref" --arg b "$(rl_base_name "$base_ref")" --argjson pr "$pr" \
-    --arg draft "$draft" --argjson nf "$narrow" --argjson so "$sort_only" --arg io "$io" '
+    --arg draft "$draft" --arg sf "$scope" --argjson nf "$narrow" --argjson so "$sort_only" --arg io "$io" '
     {review: 1, restarts: 0, fixer_failures: 0, fixer_head: null, reviewer_head: null, base: $b, base_ref: $br,
-     pr: $pr, draft: (if $draft == "" then null else $draft end), narrow_flag: $nf,
+     pr: $pr, draft: (if $draft == "" then null else $draft end),
+     scope_file: (if $sf == "" then null else $sf end), narrow_flag: $nf,
      sort_only: $so, io_dir: $io, phase: "reviewer", input: null, output: null,
      last_error: null, approve_gate: null}')"
   run_reviewer "レビュー 1 回目のレビュー役を起動する"

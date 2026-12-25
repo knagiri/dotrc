@@ -398,6 +398,54 @@ else
   nope "draft_copied_to_io_dir: $d"
 fi
 
+# --- scope is copied verbatim to input (or null without --scope) -------------------
+new_repo scope-verbatim
+# Include newlines, quotes, backslashes, $VAR, markdown, and Japanese text.
+printf '## 判断の基準\n- "exact" '\''quotes'\'' \\ $HOME\n- 確定事項: 1 行目\n\n末尾\n' >"$tmp/scope.md"
+act="$(rls start --base main --scope "$tmp/scope.md")"
+got1="$(jq -j '.scope' "$(f .input)"; printf x)"; got1="${got1%x}"
+want_scope="$(cat "$tmp/scope.md"; printf x)"; want_scope="${want_scope%x}"
+# Deleting the original file after start must not break review 2.
+rm -f "$tmp/scope.md"
+rev "$NEW_FIX"; fix_all
+got2="$(jq -j '.scope' "$(f .input)"; printf x)"; got2="${got2%x}"
+if [ "$got1" = "$want_scope" ] && [ "$got2" = "$want_scope" ]; then
+  pass scope_copied_verbatim_to_input
+else
+  nope "scope_copied_verbatim_to_input: review1=[$got1] review2=[$got2] want=[$want_scope]"
+fi
+
+# Deleting the copied scope.txt in io_dir must fail closed with exit 3.
+new_repo scope-missing-copy
+printf 'scope\n' >"$tmp/scope.md"
+act="$(rls start --base main --scope "$tmp/scope.md")"
+rm -f "$(dirname "$(f .input)")/scope.txt"
+rev "$NEW_FIX"
+o="$(f .output)"
+git -C "$repo" commit -q --allow-empty -m fix
+jq -c '{fixed: [.items[].id], unfixed: []}' "$(f .input)" >"$o"
+rc=0; out="$(rls fixer-done "$o" 2>"$tmp/scope_err")" || rc=$?
+if [ "$rc" = 3 ] && [ -z "$out" ] && grep -qF 'cannot read scope file' "$tmp/scope_err"; then
+  pass missing_copied_scope_fails_closed
+else
+  nope "missing_copied_scope_fails_closed: rc=$rc out=$out err=$(cat "$tmp/scope_err" 2>/dev/null)"
+fi
+
+new_repo no-scope
+act="$(rls start --base main)"
+if jq -e 'has("scope") and .scope == null' "$(f .input)" >/dev/null; then
+  pass no_scope_input_has_null_scope
+else
+  nope "no_scope_input_has_null_scope: $(cat "$(f .input)")"
+fi
+
+rc=0; rls start --base main --scope "$tmp/does-not-exist.md" >/dev/null 2>&1 || rc=$?
+if [ "$rc" = 1 ]; then
+  pass missing_scope_file_rejected
+else
+  nope "missing_scope_file_rejected: rc=$rc"
+fi
+
 # --- more than one JSON value in an output file is an API / tool failure ----------------
 new_repo two-values
 act="$(rls start --base main)"

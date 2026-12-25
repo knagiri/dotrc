@@ -74,16 +74,29 @@ PATH="$stubdir:$PATH" "$bindir/gh-automerge" 42 --admin >/dev/null 2>&1; [ $? -n
 # CI workflows hits almost immediately -- so that one refusal, and only it, must
 # fall through to a direct merge.
 #
-# gh-automerge reads the PR and its base branch's rules before merging
-# (test/gh-automerge.test.sh), so the stub answers `pr view` with a base branch
-# and a head commit id and the rules (`api .../rules/branches/...`) with one
-# strict pull_request rule; only `pr merge` calls are logged.
+# gh-automerge reads the PR, its base branch's rules, and its convergence record
+# (via review-merge-check, see test/gh-automerge.test.sh) before merging, so the
+# stub answers `pr view` for both callers, `api graphql` (gh-pr-comments) with
+# an empty list, and the rules (`api .../rules/branches/...`) with one strict
+# pull_request rule; only `pr merge` calls are logged.
 amdir="$stubdir/am"; mkdir -p "$amdir"
 cat >"$amdir/gh" <<'STUB'
 #!/usr/bin/env bash
 case "$1 $2" in
   "pr view")
+    fields=""; filter=""; shift 2
+    while [ $# -gt 0 ]; do
+      case "$1" in --json) fields="$2"; shift 2 ;; --jq) filter="$2"; shift 2 ;; *) shift ;; esac
+    done
+    if [ "$fields" = "headRefOid,baseRefName,author,state,autoMergeRequest" ] && [ -z "$filter" ]; then
+      printf '{"headRefOid":"%s","baseRefName":"main","author":{"login":"example-author"},"state":"OPEN","autoMergeRequest":null}\n' \
+        "$(printf 'c%.0s' {1..40} | tr c a)"
+      exit 0
+    fi
     echo "main $(printf 'c%.0s' {1..40})" | tr c a
+    exit 0 ;;
+  "api graphql")
+    echo '[]'
     exit 0 ;;
   "api repos/{owner}/{repo}/rules/branches/"*) echo '[{"type":"pull_request","parameters":{"required_approving_review_count":1,"dismiss_stale_reviews_on_push":true}}]'; exit 0 ;;
 esac
@@ -99,10 +112,23 @@ STUB
 chmod +x "$amdir/gh"
 install_mise_stub "$amdir"
 
+# Scratch git repo on feature/foo so review-merge-check reads its PR convergence
+# record without touching the real checkout's git dir.
+amrepo="$stubdir/am-repo"
+git init -q -b main "$amrepo"
+git -C "$amrepo" config user.name test
+git -C "$amrepo" config user.email test@example.com
+git -C "$amrepo" commit -q --allow-empty -m init
+git -C "$amrepo" switch -q -c feature/foo
+amhead="$(printf 'c%.0s' {1..40} | tr c a)"
+(cd "$amrepo" && . "$bindir/lib/review-list.sh" \
+  && printf '{"pr":42,"head":"%s","base":"main","last_seen":null,"approve_gate":"ok"}' "$amhead" \
+  | rl_write "$(rl_pr_record_path)")
+
 amrun() {  # $1 = --auto failure message ("" = succeed), $2 = its exit code
   : >"$amdir/args"
-  env GH_ARGS_FILE="$amdir/args" GH_AUTO_FAIL_MSG="$1" GH_AUTO_FAIL_RC="${2:-1}" \
-    PATH="$amdir:$PATH" "$bindir/gh-automerge" 42
+  (cd "$amrepo" && env GH_ARGS_FILE="$amdir/args" GH_AUTO_FAIL_MSG="$1" GH_AUTO_FAIL_RC="${2:-1}" \
+    PATH="$amdir:$PATH" "$bindir/gh-automerge" 42)
 }
 amcount() { grep -cxF "$1" "$amdir/args"; }  # occurrences of one argv element
 

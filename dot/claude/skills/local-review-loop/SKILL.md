@@ -15,9 +15,9 @@ allowed-tools: Read, Grep, Glob, Task
 - `--base <ref>`（任意）: 差分の基準。省略すると `review-local-state` が `origin/HEAD`、無ければ `origin/main` を使う
 - `--pr <N>`（任意）: PR 番号。指定するとレビュー役が PR 用の追加指示書も読む
 - `--draft <file>`（任意）: PR の title と本文の下書きファイルパス
+- `--scope <file>`（任意）: 担当領域・判断の基準・確定事項を原文のまま書いたファイルパス。`review-local-state` がレビュー役の入力ファイルの `scope` へ原文のまま入れる。省略時は限定なし
 - `--narrow`（任意）: レビュー 1 回目から correctness と安全性だけに絞り込む
 - `--sort-only`（任意）: 仕分けだけをして修正役を起動しない
-- 担当領域（`<SCOPE>`）: この変更の担当範囲・判断の基準・確定事項の原文。要約しない。指定が無ければ「限定なし（変更全体が担当）」とする
 
 ## 契約
 
@@ -31,7 +31,7 @@ allowed-tools: Read, Grep, Glob, Task
 1. **開始**: 受け取ったオプションをそのまま渡して実行する。
 
    ```
-   review-local-state start [--base <ref>] [--pr <N>] [--draft <file>] [--narrow] [--sort-only]
+   review-local-state start [--base <ref>] [--pr <N>] [--draft <file>] [--scope <file>] [--narrow] [--sort-only]
    ```
 
    非 0 で終了したら停止し、stderr の内容を最終メッセージで報告する。
@@ -69,8 +69,6 @@ allowed-tools: Read, Grep, Glob, Task
 
 - 入力ファイル: <input>
 - 出力ファイル: <output>
-- 担当領域:
-<SCOPE>
 ```
 
 ### 修正役

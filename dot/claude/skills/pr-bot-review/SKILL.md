@@ -13,7 +13,7 @@ allowed-tools: Read, Grep, Glob
 ## 入力
 
 - `<PR>`: PR 番号
-- 担当領域（`<SCOPE>`）: `local-review-loop` へそのまま渡す原文。省略時は「限定なし（変更全体が担当）」とする
+- `--scope <file>`（任意）: `local-review-loop` へそのまま渡す担当領域ファイルパス。省略時は限定なし
 
 ## 契約
 
@@ -36,12 +36,12 @@ allowed-tools: Read, Grep, Glob
 
    - `action` が `"resolve_conflict"`:
      1. `git fetch origin <base>` のあと `git merge --no-edit origin/<base>` で base を取り込み、conflict を解消して commit する。
-     2. `local-review-loop` を `--base origin/<base> --pr <PR>` と担当領域で実行する。収束せずに停止したら push せず手順 3 へ進む。
+     2. `local-review-loop` を `--base origin/<base> --pr <PR>`（受け取っていれば `--scope <file>`）で実行する。収束せずに停止したら push せず手順 3 へ進む。
      3. 下の「push と記録」を実行し、手順 1 へ戻る。
 
    - `action` が `"run_local_review"`:
      1. `git rev-parse HEAD` で現在の HEAD を控える。`git fetch origin <base>` を実行する。
-     2. `local-review-loop` を `--base origin/<base> --pr <PR>` と担当領域で実行する。JSON の `narrow` が `true` なら `--narrow`、`sort_only` が `true` なら `--sort-only` を付ける。収束せずに停止したら push せず手順 3 へ進む。
+     2. `local-review-loop` を `--base origin/<base> --pr <PR>`（受け取っていれば `--scope <file>`）で実行する。JSON の `narrow` が `true` なら `--narrow`、`sort_only` が `true` なら `--sort-only` を付ける。収束せずに停止したら push せず手順 3 へ進む。
      3. `git rev-parse HEAD` を確かめる。HEAD が変わっていれば下の「push と記録」を実行する。変わっていなければ `review-push` も `review-pr-state pushed` も呼ばない。
      4. 下の「PR 上の処置」を実行する。
 
@@ -55,7 +55,7 @@ allowed-tools: Read, Grep, Glob
    1. `review-push` を実行する（stdout に hook 関連の通知行が出たら報告用に保持する）。
    2. 非 0 で終了したら原因で分ける。
       - stderr に `pushed, but the push time could not be recorded` がある: push 自体は済んでいるため、再 commit も再 push もせず停止して stderr を保持し手順 3 へ進む。
-      - pre-push hook 失敗で手元を直して commit し直した: `--base origin/<base> --pr <PR>`（`next` の JSON で `narrow` が `true` なら `--narrow`、`sort_only` が `true` なら `--sort-only`）と担当領域で `local-review-loop` を収束させてから `review-push` を再実行する（収束しない・解消できなければ手順 3 へ）。
+      - pre-push hook 失敗で手元を直して commit し直した: `--base origin/<base> --pr <PR>`（受け取っていれば `--scope <file>`、`next` の JSON で `narrow` が `true` なら `--narrow`、`sort_only` が `true` なら `--sort-only`）で `local-review-loop` を収束させてから `review-push` を再実行する（収束しない・解消できなければ手順 3 へ）。
       - リモート拒否・通信失敗・認証失敗など上記以外の失敗: commit はせず停止して stderr を保持し手順 3 へ進む。
    3. `review-push` が exit 0 なら `review-pr-state pushed <PR>` を実行する。非 0 で終了したら手順 1 へ戻らず、`review-dispose` も実行せずに stderr を保持して手順 3 へ進む。
 

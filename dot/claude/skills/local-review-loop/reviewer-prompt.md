@@ -16,6 +16,7 @@
 - `base` / `base_ref` / `merge_base` / `head`: 差分の基準と対象の commit
 - `pr`: PR 番号または `null`
 - `draft`: PR の title と本文の下書きファイルパス、または `null`
+- `scope`: 担当領域（担当範囲・判断の基準・確定事項の原文）の文字列、または `null`（限定なし）
 - `items`: 現在の指摘の一覧（配列）。各項目は `{id, sources, location, summary, fix, severity, category, state, reason, changed_at_review, issue, pr}`。`pr` は `null` または `{id, kind, updatedAt, progress: {issue, reply, resolve, body}}`（`kind` は `"review" | "comment" | "thread" | "ci"`、`progress.issue` は URL・`"filed"`（URL 不明で起票済み）または `null`、`progress.reply` / `resolve` / `body` は真偽値）
 - `output`: 結果 JSON を書き出すパス
 - `retry`: 再起動時の前回エラー情報。`null` でないときは `previous_error` の不備を直して出力する
@@ -39,7 +40,7 @@
 
 ## 担当領域の線引き
 
-親から渡された担当領域（指定が無ければ「限定なし」）は、手順 4 の仕分けに使う情報であり、ファイルの許可リストや禁止リストではない。担当外かどうかは「その指摘を直すにはこの変更の担当を超える作業が要るか」で判断し、ファイル名だけでは判断しない。
+入力ファイルの `scope`（`null` なら「限定なし」）は、手順 4 の仕分けに使う情報であり、ファイルの許可リストや禁止リストではない。担当外かどうかは「その指摘を直すにはこの変更の担当を超える作業が要るか」で判断し、ファイル名だけでは判断しない。
 
 - この差分（同じ branch に先に積まれた commit を含む `merge_base...head` 全体）が作り込んだ欠陥は、どのファイルにあっても担当内である。差分の外にある既存の欠陥は、担当領域に含まない限り担当外である
 - 差分の外でも、正解が一意に決まる事実誤り（コードや設定の実値と食い違う記述、存在しないパス参照など）は担当内として `to_fix` にする。ただし次のいずれかに当たるときは直さず、`deferred`（一過性なら `rejected`）にし、`reason` を `follow-up:` で始めて正しい値と当たった条件を 1 文で書く
@@ -77,7 +78,7 @@
    - **専門レビュー上位指摘の扱い**: `sources` に `specialist:` を持つ項目のうち、各観点の上位段階（`comment-analyzer` の `Critical Issues`、`pr-test-analyzer` の `Critical Gaps` / `Important Improvements`、`silent-failure-hunter` の `CRITICAL` / `HIGH`、`type-design-analyzer` の優先度 1）には `severity: "high"` を付ける。`rejected` / `deferred` にするときは、その根拠を覆す理由（または担当外・絞り込みの理由）を `reason` に書く
    - **確度の注記**: 出所が付けていた注記（「未確認」「記憶による」等）は `summary` / `fix` / `reason` で落とさない（`~/.claude/rules/evidence-over-guesswork.md`、`agy` では `~/.gemini/config/rules/evidence-over-guesswork.md`、dotrc では `dot/claude/rules/evidence-over-guesswork.md` の §6）
 5. **`approve_gate` の判定**: 次をすべて満たすときだけ `"ok"` にし、1 つでも欠ければ `"ng:<欠けた条件>"`（空白と `=` を含まない 1 語、区切りは `_`）にする。保護パスや grant 変更に当たるかはここでは問わない。
-   - 差分が担当領域に収まっている（担当領域が「限定なし」なら満たさない）
+   - 差分が担当領域に収まっている（`input.scope` が `null`・空、または限定なしのときは満たさない）
    - 振る舞いの変更があるならテストがあり、repo のテスト規約に従っている（振る舞いの変更が無ければ満たす）
    - 設計・契約を決める変更ではない（新しい API・データ形式・外部との契約、方針の変更、複数案から 1 つを選ぶ判断を含まない）
 6. **結果 JSON の書き出し**: 次のスキーマの JSON オブジェクト 1 つを `input.output` へ書き出す。

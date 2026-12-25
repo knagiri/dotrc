@@ -60,7 +60,7 @@ allowed-tools: Bash(agent-worktree *), Bash(agent-stop-bg *), Bash(agent-queue w
   なる方針。該当が無ければ節ごと省略してよい。委譲先は会話履歴を持たないので、上位方針を渡さないと
   HOW に無い論点を決める材料が無く、既存の方針から導ける論点まで人間の判断待ちとして返してくる。
   ADR のように論点のほぼ全部が設計判断の doc では特に多い。
-  この節は `implement-and-review` が実装役へ転記し、レビュー役へは `pr-review-loop` の `<SCOPE>` 経由で
+  この節は `implement-and-review` が実装役へ転記し、レビュー役へは `local-review-loop` の `--scope` 経由で
   届ける（`implement-and-review` 手順 2・手順 4）。
   実例: dotrc/docs/incidents/delegate-escalates-derivable-decisions.md
 - **add-only 例外**: 「worktree だけ作って」など、明示的に初期タスクを伴わない要求の
@@ -124,6 +124,11 @@ allowed-tools: Bash(agent-worktree *), Bash(agent-stop-bg *), Bash(agent-queue w
    `dot/claude/rules/evidence-over-guesswork.md` §6 に従って確かめるが、確度が明示されていれば
    どこから確かめるかの見当が付く。
 
+   **一般的な外向き・破壊的操作の禁止は委譲プロンプトに書かない。** 委譲プロンプトに書くのはタスク固有の
+   確定事項だけにし、一般的な制約（外向き書き込みや破壊的操作の抑止）は wrapper・deny・token の権限で
+   止める。禁止をプロンプトに書くと、レビューの処置や `gh-automerge --disable` と衝突して委譲先が止まるか、
+   即興で迂回する原因になる。
+
    自己完結は**ファイルシステム的にも**要る。委譲プロンプトが参照するファイルは、原則すべて
    新 worktree の中に在る状態にしてから起動し、worktree 外の絶対パスを読ませない。
 
@@ -163,10 +168,10 @@ allowed-tools: Bash(agent-worktree *), Bash(agent-stop-bg *), Bash(agent-queue w
    ## 進め方
    1. 設計は確定済み。brainstorm せず実行に入る
    2. 実装
-   3. pr-review-loop で review、merge してよければ pr-automerge で merge
+   3. local-review-loop・pr-bot-review で review、merge してよければ pr-automerge で merge
    ```
 
-   grant（allowlist）変更を含む作業なら、進め方の 3 を「pr-review-loop で review まで。
+   grant（allowlist）変更を含む作業なら、進め方の 3 を「local-review-loop・pr-bot-review で review まで。
    pr-automerge は呼ばず、人間の approve を待つ」に書き換える（正典は `pr-automerge`
    「grant 変更を含む PR は auto-merge させない」）。
 
@@ -204,8 +209,8 @@ allowed-tools: Bash(agent-worktree *), Bash(agent-stop-bg *), Bash(agent-queue w
      `dotrc/docs/design/claude-tmux-worktree.md`「委譲 worktree の後片付け」。
    - **報告に判断待ちが含まれていたら、ユーザーに伝える前に仕分ける**（完了・中断・不足のどれで
      届いても同じ）。各項目について、判断の基準（委譲時の `## 判断の基準` と会話で合意した方針）と
-     doc・repo の既存の記述から答えが一意に導けるかを見る。線引きは `pr-review-loop` の
-     `reviewer-prompt.md`「担当領域（`<SCOPE>`）の線引き」と同じにする。
+     doc・repo の既存の記述から答えが一意に導けるかを見る。線引きは `local-review-loop` の
+     `reviewer-prompt.md`「担当領域の線引き」と同じにする。
      - 導けるものは、委譲元の推奨する答えと根拠を添えて再委譲の候補にまとめ、ユーザーには一覧で
        確認だけを求める
      - ユーザーに選択を求めるのは、妥当な答えが複数あってトレードオフが変わるものだけにする。選択肢は番号
@@ -231,7 +236,7 @@ allowed-tools: Bash(agent-worktree *), Bash(agent-stop-bg *), Bash(agent-queue w
      元の目的から乖離するため。`agent-worktree` は既存の worktree dir を再利用し、拒否するのは
      その worktree で既存 session が動いているときだけなので、前の委譲先を閉じてあれば
      同じ worktree・branch のまま起動できる。新しい委譲先が指摘のどこまでを直すかの線引きは
-     `pr-review-loop` skill の `reviewer-prompt.md`「担当領域（`<SCOPE>`）の線引き」に従う。有効化済みの
+     `local-review-loop` skill の `reviewer-prompt.md`「担当領域の線引き」に従う。有効化済みの
      auto-merge は委譲先が着手直後に止める（`implement-and-review` 手順 4）。
      実例: dotrc/docs/incidents/delegate-session-reuse-drifts.md
    - **不足（質問）**: 答えられるなら、Claude 同士は SendMessage、`agy` / 異種委譲は `agent-queue send --to <from_session_id> --kind note "<回答>"` で返信する。判断がユーザーに属する質問は、
