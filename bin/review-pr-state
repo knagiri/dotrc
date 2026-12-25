@@ -30,8 +30,10 @@ set -euo pipefail
 #                       local convergence record (a commit after the review)
 #     dispose           everything is sorted; run bin/review-dispose for what is
 #                       left to carry out on the PR (e.g. after it failed)
-#     wait              CI has not finished and its cap is not reached: call
-#                       next again, which waits on the same HEAD again
+#     wait              CI has not finished, or the wait ended before CI
+#                       finished with a participant not done, and the CI cap is
+#                       not reached: call next again, which waits on the same
+#                       HEAD again
 #     converged         the PR convergence record was written
 #     stop              hand back to the delegator; reason says why
 #
@@ -147,7 +149,8 @@ set -euo pipefail
 #
 # State: <rl_dir>/pr-state-<PR>.json
 #   {pr, pushes, await: {head, ci, timed_out, open} | null,
-#    ci_wait: {head, since} (since: epoch at which the first wait on head began),
+#    ci_wait: {head, since} (since: epoch at which the first wait on head began;
+#    absent before any wait),
 #    last: {head, action, unprocessed, signature} | null}
 # plus the files of bin/lib/review-list.sh (list, records, waited-head) and
 # push.json of bin/review-push. They live in the git dir of the worktree.
@@ -229,9 +232,14 @@ mark_wait() {
     'if .ci_wait.head? == $h then . else .ci_wait = {head: $h, since: $t} end' <<<"$st")"
 }
 # push_time -- the recorded push time of $head; empty when there is no record.
+# A push.json that cannot be read as a record is not "no record": die 3 (the
+# caller runs this in $(...), so it has to pass the status on).
 push_time() {
-  [ ! -f "$dir/push.json" ] || jq -r --arg h "$head" \
-    'select(.head == $h and (.time | type) == "string") | .time' "$dir/push.json" 2>/dev/null || true
+  [ -f "$dir/push.json" ] || return 0
+  local rec
+  rec="$(jq -ce 'select(type == "object")' "$dir/push.json")" || die 3 "$dir/push.json is not a push record"
+  jq -r --arg h "$head" \
+    'select(.head == $h and (.time | type) == "string") | .time' <<<"$rec"
 }
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/review-pr-state.XXXXXX")" || die 1 "mktemp failed"
@@ -299,7 +307,7 @@ waited=""
 if [ "$waited" != "$head" ] \
   || jq -e --arg h "$head" '.last != null and .last.head == $h and .last.action == "wait"' <<<"$st" >/dev/null; then
   args=("$pr")
-  since="$(push_time)"
+  since="$(push_time)" || exit 3
   [ -z "$since" ] || args+=(--since "$since")
   # Saved before the wait, so that a next killed while waiting keeps the time.
   wait_began="$(now_epoch)" || exit 1
@@ -536,9 +544,12 @@ fi
 if [ "$actions_done" != true ] || [ "$wait_cut" = true ]; then
   now="$(now_epoch)" || exit 1
   mark_wait "$head" "$now"
-  since="$(push_time)"
-  { [ -n "$since" ] && ci_from="$(date -u -d "$since" +%s 2>/dev/null)"; } \
-    || ci_from="$(jq -r '.ci_wait.since' <<<"$st")"
+  since="$(push_time)" || exit 3
+  if [ -n "$since" ]; then
+    ci_from="$(date -u -d "$since" +%s)" || die 3 "bad time in $dir/push.json: $since"
+  else
+    ci_from="$(jq -r '.ci_wait.since' <<<"$st")"
+  fi
   if [ $((now - ci_from)) -lt "$ci_timeout" ]; then
     emit wait "CI が完了していないか、完了する前に待機が切れたため、待ち直す（$((now - ci_from)) 秒経過、上限 $ci_timeout 秒）"
   fi

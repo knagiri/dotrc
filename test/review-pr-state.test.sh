@@ -9,6 +9,8 @@ here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=test/lib/sandbox.sh
 . "$here/lib/sandbox.sh"
 sandbox_assert
+# the caller's own caps would change what the cases see
+unset GH_AWAIT_REVIEWS_TIMEOUT REVIEW_PR_CI_TIMEOUT
 # shellcheck source=test/lib/mutate.sh
 . "$here/lib/mutate.sh"
 real_bin="$here/../bin"
@@ -56,6 +58,11 @@ cat >"$wrappers/gh-await-reviews" <<'EOF'
 #!/usr/bin/env bash
 echo "await $*" >>"$FIX/log"
 echo "cap ${GH_AWAIT_REVIEWS_TIMEOUT:-unset}" >>"$FIX/log"
+# await-advance: seconds this wait takes; await-fail: the wait fails;
+# await-newhead: a push lands before the report, which then names the new head
+[ ! -e "$FIX/await-advance" ] || echo $(($(cat "$FIX/clock") + $(cat "$FIX/await-advance"))) >"$FIX/clock"
+[ ! -e "$FIX/await-fail" ] || exit 1
+[ ! -e "$FIX/await-newhead" ] || cp "$FIX/await-newhead" "$FIX/head"
 [ ! -e "$FIX/await-nohead" ] || { echo '{"head": null, "ci": "none"}'; exit 0; }
 # await-timeout holds the done flag of one participant; the wait then timed out
 parts='[]'; to=false
@@ -140,6 +147,7 @@ reset() {
   rm -rf "$(state_dir)"
   echo 1767225600 >"$fix/clock" # 2026-01-01T00:00:00Z
   : >"$fix/log"; rm -f "$fix/await-timeout" "$fix/mergeable-seq" "$fix/await-nohead" "$fix/await-moves" "$fix/checks-sha"
+  rm -f "$fix/await-advance" "$fix/await-fail" "$fix/await-newhead"
   printf '%s\n' "$H1" >"$fix/head"
   echo MERGEABLE >"$fix/mergeable"
   echo completed >"$fix/await-ci"
@@ -194,6 +202,20 @@ suite() {
   next
   if grep -q '^await 7$' "$fix/log"; then pass since_not_passed_for_other_head
   else nope "since_not_passed_for_other_head log=$(cat "$fix/log")"; fi
+  # a push.json that is not a record is an error, not "no record"
+  local bad
+  for bad in '' '{broken' '[]'; do
+    reset; printf '%s' "$bad" >"$(state_dir)/push.json"; next
+    if [ "$rc" -eq 3 ] && [ -z "$out" ] && grep -q 'not a push record' "$tmp/err"; then pass "bad_push_record_fails [$bad]"
+    else nope "bad_push_record_fails [$bad] rc=$rc out=$out err=$(cat "$tmp/err")"; fi
+  done
+  # a time date cannot read, met without a wait (the head is already waited on)
+  reset; set_checks "[$(run_ 101 in_progress '')]"
+  printf '%s\n' "$H1" >"$(in_repo rl_waited_head_path)"
+  jq -cn --arg h "$H1" '{time: "not-a-time", head: $h}' >"$(state_dir)/push.json"
+  next
+  if [ "$rc" -eq 3 ] && [ -z "$out" ] && [ "$(awaits)" -eq 0 ] && grep -q 'bad time in' "$tmp/err"; then pass bad_push_time_fails
+  else nope "bad_push_time_fails rc=$rc out=$out err=$(cat "$tmp/err")"; fi
 
   # --- adds_bot_items_unsorted ----------------------------------------------------
   reset
@@ -305,6 +327,35 @@ suite() {
   new_head newer; next
   if [ "$a1" = wait ] && [ "$r1" = stop ] && [ "$action" = wait ]; then pass ci_cap_from_first_wait
   else nope "ci_cap_from_first_wait a1=$a1 r1=$r1 out=$out"; fi
+  # the time is kept from before the wait, so a failed (or killed) wait counts
+  local c1
+  reset; set_checks "[$(run_ 101 in_progress '')]"; echo timed_out >"$fix/await-ci"
+  touch "$fix/await-fail"; next; c1="$rc"; rm "$fix/await-fail"
+  clock 3599; next; a1="$action"
+  clock 3600; next
+  if [ "$c1" -eq 1 ] && [ "$a1" = wait ] && [ "$action" = stop ]; then pass ci_cap_from_failed_wait
+  else nope "ci_cap_from_failed_wait c1=$c1 a1=$a1 out=$out"; fi
+  # the cap counts from the start of the wait, not from its end
+  reset; set_checks "[$(run_ 101 in_progress '')]"; echo timed_out >"$fix/await-ci"
+  echo 480 >"$fix/await-advance"; next; a1="$action"; rm "$fix/await-advance"
+  clock 3599; next; r1="$action"
+  clock 3600; next
+  if [ "$a1" = wait ] && [ "$r1" = wait ] && [ "$action" = stop ]; then pass ci_cap_counts_the_wait
+  else nope "ci_cap_counts_the_wait a1=$a1 r1=$r1 out=$out"; fi
+  # a head that appeared during the wait counts from the start of that wait too
+  reset; set_checks "[$(run_ 101 in_progress '')]"; echo timed_out >"$fix/await-ci"
+  echo 480 >"$fix/await-advance"; echo 8888888888888888888888888888888888888888 >"$fix/await-newhead"
+  next; a1="$action"; rm "$fix/await-advance" "$fix/await-newhead"
+  clock 3600; next
+  if [ "$a1" = wait ] && [ "$action" = stop ]; then pass ci_cap_for_head_found_by_wait
+  else nope "ci_cap_for_head_found_by_wait a1=$a1 out=$out"; fi
+  # REVIEW_PR_CI_TIMEOUT sets the cap
+  reset; set_checks "[$(run_ 101 in_progress '')]"; echo timed_out >"$fix/await-ci"
+  jq -cn --arg h "$H1" '{time: "2026-01-01T00:00:00Z", head: $h}' >"$(state_dir)/push.json"
+  clock 99; REVIEW_PR_CI_TIMEOUT=100 next; a1="$action"
+  clock 100; REVIEW_PR_CI_TIMEOUT=100 next
+  if [ "$a1" = wait ] && [ "$action" = stop ]; then pass ci_cap_from_env
+  else nope "ci_cap_from_env a1=$a1 out=$out"; fi
   # CI finishes after a `wait`: the usual decision, on what the second wait saw
   reset; set_checks "[$(run_ 101 in_progress '')]"; echo timed_out >"$fix/await-ci"; echo false >"$fix/await-timeout"
   next; a1="$action"
@@ -316,6 +367,12 @@ suite() {
   clock 3600; next
   if [ "$a1" = wait ] && [ "$action" = stop ] && [[ "$(jq -r .reason <<<"$out")" == *時間切れ* ]]; then pass cut_wait_participant_waited_again
   else nope "cut_wait_participant_waited_again a1=$a1 out=$out"; fi
+  # a cut wait with no participant left open has nothing to wait for
+  reset; echo timed_out >"$fix/await-ci"; next
+  a1="$action"; r1="$(awaits)"
+  reset; echo timed_out >"$fix/await-ci"; echo true >"$fix/await-timeout"; next
+  if [ "$a1" = converged ] && [ "$r1" -eq 1 ] && [ "$action" = converged ]; then pass cut_wait_without_open_participant_converges
+  else nope "cut_wait_without_open_participant_converges a1=$a1 awaits=$r1 out=$out"; fi
   # findings come before the wait for CI
   reset; set_checks "[$(run_ 101 in_progress '')]"; echo timed_out >"$fix/await-ci"
   set_comments '[]' "[$(com C1 example-bot Bot finding $T1)]"; next
@@ -653,7 +710,13 @@ try_mutant wait_not_waited_again -e 's/and .last.action == "wait"/and false/'
 try_mutant same_head_always_waited -e 's/and .last.action == "wait"/and true/'
 try_mutant ci_cap_ignored -e 's/-lt "\$ci_timeout" \]/-lt 999999999 ]/'
 try_mutant ci_cap_from_last_wait -e 's/if .ci_wait.head? == \$h then . else/if false then . else/'
-try_mutant ci_cap_not_from_push -e 's/{ \[ -n "\$since" \] \&\& ci_from=/{ false \&\& ci_from=/'
+try_mutant ci_cap_not_from_push -e 's/if \[ -n "\$since" \]; then$/if false; then/'
+try_mutant bad_push_record_ignored -e 's/ || die 3 "\$dir\/push.json is not a push record"$//'
+try_mutant bad_push_time_ignored -e 's/ || die 3 "bad time in \$dir\/push.json: \$since"$//'
+try_mutant wait_start_not_saved -e '/^  mark_wait "\$head" "\$wait_began"$/{N;d;}'
+try_mutant wait_start_not_marked_for_new_head -e '/^  mark_wait "\$aw_head" "\$wait_began"$/d'
+try_mutant cut_wait_without_open -e 's/and .await.ci == "timed_out" and (.await.open \/\/ 0) > 0/and .await.ci == "timed_out"/'
+try_mutant ci_timeout_fixed -e 's/^ci_timeout="\$(num_env REVIEW_PR_CI_TIMEOUT 3600)"$/ci_timeout=3600/'
 try_mutant cut_wait_not_waited_again -e 's/^  wait_cut=true$/  :/'
 try_mutant await_cap_not_passed -e 's/GH_AWAIT_REVIEWS_TIMEOUT="\$await_timeout" //'
 try_mutant empty_review_kept -e 's/(\$c.reviews\[\] | select(bot and (.body | blank | not))/($c.reviews[] | select(bot)/'
