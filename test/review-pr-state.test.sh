@@ -55,6 +55,7 @@ EOF
 cat >"$wrappers/gh-await-reviews" <<'EOF'
 #!/usr/bin/env bash
 echo "await $*" >>"$FIX/log"
+echo "cap ${GH_AWAIT_REVIEWS_TIMEOUT:-unset}" >>"$FIX/log"
 [ ! -e "$FIX/await-nohead" ] || { echo '{"head": null, "ci": "none"}'; exit 0; }
 # await-timeout holds the done flag of one participant; the wait then timed out
 parts='[]'; to=false
@@ -137,6 +138,7 @@ record() { local p; p="$(state_dir)/pr-record.json"; [ -f "$p" ] && cat "$p"; }
 reset() {
   git -C "$repo" reset -q --hard "$H1"
   rm -rf "$(state_dir)"
+  echo 1767225600 >"$fix/clock" # 2026-01-01T00:00:00Z
   : >"$fix/log"; rm -f "$fix/await-timeout" "$fix/mergeable-seq" "$fix/await-nohead" "$fix/await-moves" "$fix/checks-sha"
   printf '%s\n' "$H1" >"$fix/head"
   echo MERGEABLE >"$fix/mergeable"
@@ -151,11 +153,13 @@ reset() {
 next() {
   rc=0
   out="$(cd "$repo" && PATH="$stub:$PATH" REVIEW_WRAPPER_DIR="$wrappers" REVIEW_PR_STATE_MERGEABLE_WAIT=0 \
+    REVIEW_PR_STATE_CLOCK_FILE="$fix/clock" \
     "$bin/review-pr-state" next 7 2>"$tmp/err")" || rc=$?
   action="$(jq -r '.action' <<<"$out" 2>/dev/null)"
 }
 pushed() { (cd "$repo" && "$bin/review-pr-state" pushed 7 >/dev/null); }
 awaits() { grep -c '^await' "$fix/log" || true; }
+clock() { echo $((1767225600 + $1)) >"$fix/clock"; } # <seconds after 2026-01-01T00:00:00Z>
 new_head() { # commit locally and make the PR follow
   git -C "$repo" commit -q --allow-empty -m "$1"
   git -C "$repo" rev-parse HEAD >"$fix/head"
@@ -253,13 +257,13 @@ suite() {
   a1="$action"; r1="$(record)"
   set_checks "[$(run_ 101 completed success)]"
   next
-  if [ "$a1" = stop ] && [ -z "$r1" ] && [ "$action" = converged ]; then pass converges_only_when_ci_completed
+  if [ "$a1" = wait ] && [ -z "$r1" ] && [ "$action" = converged ]; then pass converges_only_when_ci_completed
   else nope "converges_only_when_ci_completed a1=$a1 r1=$r1 out=$out"; fi
   # no run: only the wait's `none` on this head counts as no CI
   reset; set_checks '[]'; echo none >"$fix/await-ci"; next
   local a1="$action"
   reset; set_checks '[]'; echo timed_out >"$fix/await-ci"; next
-  if [ "$a1" = converged ] && [ "$action" = stop ]; then pass no_ci_only_from_wait
+  if [ "$a1" = converged ] && [ "$action" = wait ]; then pass no_ci_only_from_wait
   else nope "no_ci_only_from_wait a1=$a1 out=$out"; fi
   # a failing CI run is a ci item
   reset; set_checks "[$(run_ 101 completed failure)]"; next
@@ -278,6 +282,49 @@ suite() {
   reset; set_checks "[$(status_pending)]"; echo none >"$fix/await-ci"; next
   if [ "$action" = stop ] && [[ "$(jq -r .reason <<<"$out")" == *CI\ が完了していない* ]]; then pass pending_status_without_runs_stops
   else nope "pending_status_without_runs_stops out=$out"; fi
+
+  # --- CI that has not finished: wait up to the CI cap, then stop ---
+  # with a push record the cap runs from the push, and every wait gets the same --since
+  reset; set_checks "[$(run_ 101 in_progress '')]"; echo timed_out >"$fix/await-ci"
+  jq -cn --arg h "$H1" '{time: "2026-01-01T00:00:00Z", head: $h}' >"$(state_dir)/push.json"
+  clock 500; next; a1="$action"
+  clock 3599; next; r1="$action"
+  if [ "$a1" = wait ] && [ "$r1" = wait ] && [ -z "$(record)" ] \
+      && [ "$(grep -c '^await 7 --since 2026-01-01T00:00:00Z$' "$fix/log")" -eq 2 ]; then pass ci_unfinished_waits_again
+  else nope "ci_unfinished_waits_again a1=$a1 r1=$r1 log=$(cat "$fix/log")"; fi
+  clock 3600; next
+  if [ "$action" = stop ] && [[ "$(jq -r .reason <<<"$out")" == *CI\ が完了していない* ]] && [ "$(awaits)" -eq 3 ]; then pass ci_cap_from_push_stops
+  else nope "ci_cap_from_push_stops out=$out awaits=$(awaits)"; fi
+  next # only `wait` leads to another wait on the same head
+  if [ "$action" = stop ] && [ "$(awaits)" -eq 3 ]; then pass ci_cap_stop_not_waited_again
+  else nope "ci_cap_stop_not_waited_again out=$out awaits=$(awaits)"; fi
+  # without one it runs from the first wait on this head; another head starts anew
+  reset; set_checks "[$(run_ 101 in_progress '')]"; echo timed_out >"$fix/await-ci"
+  clock 5000; next; clock 8599; next; a1="$action"
+  clock 8600; next; r1="$action"
+  new_head newer; next
+  if [ "$a1" = wait ] && [ "$r1" = stop ] && [ "$action" = wait ]; then pass ci_cap_from_first_wait
+  else nope "ci_cap_from_first_wait a1=$a1 r1=$r1 out=$out"; fi
+  # CI finishes after a `wait`: the usual decision, on what the second wait saw
+  reset; set_checks "[$(run_ 101 in_progress '')]"; echo timed_out >"$fix/await-ci"; echo false >"$fix/await-timeout"
+  next; a1="$action"
+  set_checks "[$(run_ 101 completed success)]"; echo completed >"$fix/await-ci"; rm "$fix/await-timeout"; next
+  if [ "$a1" = wait ] && [ "$action" = converged ] && [ "$(awaits)" -eq 2 ]; then pass ci_finishes_after_wait_converges
+  else nope "ci_finishes_after_wait_converges a1=$a1 out=$out awaits=$(awaits)"; fi
+  # the wait was cut before CI finished, CI is finished now: the participant is waited on again
+  reset; echo timed_out >"$fix/await-ci"; echo false >"$fix/await-timeout"; next; a1="$action"
+  clock 3600; next
+  if [ "$a1" = wait ] && [ "$action" = stop ] && [[ "$(jq -r .reason <<<"$out")" == *時間切れ* ]]; then pass cut_wait_participant_waited_again
+  else nope "cut_wait_participant_waited_again a1=$a1 out=$out"; fi
+  # findings come before the wait for CI
+  reset; set_checks "[$(run_ 101 in_progress '')]"; echo timed_out >"$fix/await-ci"
+  set_comments '[]' "[$(com C1 example-bot Bot finding $T1)]"; next
+  if [ "$action" = run_local_review ]; then pass findings_before_ci_wait; else nope "findings_before_ci_wait out=$out"; fi
+  # one wait is capped so that next fits the foreground limit; the environment wins
+  reset; next; a1="$(grep '^cap' "$fix/log")"
+  reset; GH_AWAIT_REVIEWS_TIMEOUT=7 next
+  if [ "$a1" = "cap 480" ] && grep -q '^cap 7$' "$fix/log"; then pass one_wait_capped
+  else nope "one_wait_capped a1=$a1 log=$(cat "$fix/log")"; fi
 
   # --- a wait that timed out with a participant not done does not converge ---
   reset; echo false >"$fix/await-timeout"; next
@@ -600,8 +647,15 @@ try_mutant() { # try_mutant <name> <sed args...>
   chmod +x "$mutants_dir/review-pr-state"
   if (bin="$mutants_dir"; suite >/dev/null 2>&1); then nope "mutant $name survived"; else pass "mutant $name caught"; fi
 }
-try_mutant waited_head_ignored -e 's|if \[ "\$waited" != "\$head" \]; then|if true; then|'
-try_mutant since_for_any_head -e "s#'.head == \$h and (.time#'(.time#"
+try_mutant waited_head_ignored -e 's/if \[ "\$waited" != "\$head" \] \\/if true \\/'
+try_mutant since_for_any_head -e "s#'select(.head == \$h and (.time#'select((.time#"
+try_mutant wait_not_waited_again -e 's/and .last.action == "wait"/and false/'
+try_mutant same_head_always_waited -e 's/and .last.action == "wait"/and true/'
+try_mutant ci_cap_ignored -e 's/-lt "\$ci_timeout" \]/-lt 999999999 ]/'
+try_mutant ci_cap_from_last_wait -e 's/if .ci_wait.head? == \$h then . else/if false then . else/'
+try_mutant ci_cap_not_from_push -e 's/{ \[ -n "\$since" \] \&\& ci_from=/{ false \&\& ci_from=/'
+try_mutant cut_wait_not_waited_again -e 's/^  wait_cut=true$/  :/'
+try_mutant await_cap_not_passed -e 's/GH_AWAIT_REVIEWS_TIMEOUT="\$await_timeout" //'
 try_mutant empty_review_kept -e 's/(\$c.reviews\[\] | select(bot and (.body | blank | not))/($c.reviews[] | select(bot)/'
 try_mutant unknown_not_refetched -e 's/\[ "\$mergeable" = UNKNOWN \] && \[ "\$i" -lt "\$tries" \] || break/break/'
 try_mutant narrow_from_second_push -e 's/\[ "\$pushes" -ge 1 \] && narrow=true/[ "$pushes" -ge 2 ] \&\& narrow=true/'
