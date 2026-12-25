@@ -28,8 +28,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: run bin/ script tests
-        run: |
-          for t in test/*.test.sh; do bash "$t" || exit 1; done
+        run: test/run.sh -j "$(nproc)"
 
   shellcheck:
     runs-on: ubuntu-latest
@@ -157,6 +156,8 @@ jobs:
             test/review-pr-state.test.sh \
             test/review-push.test.sh \
             test/review-specialist.test.sh \
+            test/run.sh \
+            test/run.test.sh \
             test/lib/mutate.sh \
             test/lib/sandbox.sh \
             test/sandbox-usage.test.sh \
