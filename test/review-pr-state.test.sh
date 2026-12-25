@@ -299,10 +299,10 @@ suite() {
 
   # a commit status still pending is not completed CI, with or without Actions runs
   reset; set_checks "[$(run_ 101 completed success), $(status_pending)]"; next
-  if [ "$action" = stop ] && [[ "$(jq -r .reason <<<"$out")" == *CI\ が完了していない* ]] && [ -z "$(record)" ]; then pass pending_status_stops
+  if [ "$action" = stop ] && [[ "$(jq -r .reason <<<"$out")" == *CI\ が完了していない*commit\ status* ]] && [ -z "$(record)" ]; then pass pending_status_stops
   else nope "pending_status_stops out=$out"; fi
   reset; set_checks "[$(status_pending)]"; echo none >"$fix/await-ci"; next
-  if [ "$action" = stop ] && [[ "$(jq -r .reason <<<"$out")" == *CI\ が完了していない* ]]; then pass pending_status_without_runs_stops
+  if [ "$action" = stop ] && [[ "$(jq -r .reason <<<"$out")" == *CI\ が完了していない*commit\ status* ]]; then pass pending_status_without_runs_stops
   else nope "pending_status_without_runs_stops out=$out"; fi
 
   # --- CI that has not finished: wait up to the CI cap, then stop ---
@@ -315,7 +315,7 @@ suite() {
       && [ "$(grep -c '^await 7 --since 2026-01-01T00:00:00Z$' "$fix/log")" -eq 2 ]; then pass ci_unfinished_waits_again
   else nope "ci_unfinished_waits_again a1=$a1 r1=$r1 log=$(cat "$fix/log")"; fi
   clock 3600; next
-  if [ "$action" = stop ] && [[ "$(jq -r .reason <<<"$out")" == *CI\ が完了していない* ]] && [ "$(awaits)" -eq 3 ]; then pass ci_cap_from_push_stops
+  if [ "$action" = stop ] && [[ "$(jq -r .reason <<<"$out")" == *上限の\ 3600\ 秒に達した* ]] && [ "$(awaits)" -eq 3 ]; then pass ci_cap_from_push_stops
   else nope "ci_cap_from_push_stops out=$out awaits=$(awaits)"; fi
   next # only `wait` leads to another wait on the same head
   if [ "$action" = stop ] && [ "$(awaits)" -eq 3 ]; then pass ci_cap_stop_not_waited_again
@@ -356,6 +356,21 @@ suite() {
   clock 100; REVIEW_PR_CI_TIMEOUT=100 next
   if [ "$a1" = wait ] && [ "$action" = stop ]; then pass ci_cap_from_env
   else nope "ci_cap_from_env a1=$a1 out=$out"; fi
+  # a state without ci_wait (the head is already waited on, no push record):
+  # the cap starts at this next
+  reset; set_checks "[$(run_ 101 in_progress '')]"
+  printf '%s\n' "$H1" >"$(in_repo rl_waited_head_path)"
+  next
+  if [ "$rc" -eq 0 ] && [ "$action" = wait ] && [ "$(awaits)" -eq 0 ]; then pass ci_cap_starts_without_stored_wait
+  else nope "ci_cap_starts_without_stored_wait rc=$rc out=$out err=$(cat "$tmp/err")"; fi
+  # a `wait` returned for another head does not make this head wait again
+  reset; set_checks "[$(run_ 101 in_progress '')]"; next; a1="$action"
+  new_head after-wait; set_local_record "$(cat "$fix/head")"
+  set_checks "[$(run_ 101 completed success)]"
+  echo 5555555555555555555555555555555555555555 >"$fix/checks-sha"; next; c1="$rc"
+  rm "$fix/checks-sha"; next
+  if [ "$a1" = wait ] && [ "$c1" -eq 1 ] && [ "$action" = converged ] && [ "$(awaits)" -eq 2 ]; then pass wait_of_other_head_not_waited_again
+  else nope "wait_of_other_head_not_waited_again a1=$a1 c1=$c1 out=$out awaits=$(awaits)"; fi
   # CI finishes after a `wait`: the usual decision, on what the second wait saw
   reset; set_checks "[$(run_ 101 in_progress '')]"; echo timed_out >"$fix/await-ci"; echo false >"$fix/await-timeout"
   next; a1="$action"
@@ -708,6 +723,9 @@ try_mutant waited_head_ignored -e 's/if \[ "\$waited" != "\$head" \] \\/if true 
 try_mutant since_for_any_head -e "s#'select(.head == \$h and (.time#'select((.time#"
 try_mutant wait_not_waited_again -e 's/and .last.action == "wait"/and false/'
 try_mutant same_head_always_waited -e 's/and .last.action == "wait"/and true/'
+try_mutant wait_of_other_head_counts -e 's/and .last.head == \$h and .last.action == "wait"/and .last.action == "wait"/'
+try_mutant ci_cap_stop_dropped -e 's/^  \[ "\$actions_done" = true \] || emit stop.*$/  :/'
+try_mutant ci_wait_not_marked_at_decide -e '/^  mark_wait "\$head" "\$now"$/d'
 try_mutant ci_cap_ignored -e 's/-lt "\$ci_timeout" \]/-lt 999999999 ]/'
 try_mutant ci_cap_from_last_wait -e 's/if .ci_wait.head? == \$h then . else/if false then . else/'
 try_mutant ci_cap_not_from_push -e 's/if \[ -n "\$since" \]; then$/if false; then/'
