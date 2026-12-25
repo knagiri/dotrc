@@ -54,7 +54,8 @@ c_whole_blocks() {
 c_inner_jobs() { r -j 4 "$tmp/jobs.test.sh"; grep -qx 'inner=2' <<<"$out" || return 1; r -j 1 "$tmp/jobs.test.sh"; grep -qx 'inner=1' <<<"$out"; }
 c_usage() {
   local a
-  for a in "-j" "-j 0" "-j x" "--what" "$tmp/none.test.sh"; do
+  # -j x goes before -j 0: without the check, -j 0 spins until the timeout while -j x fails at once
+  for a in "-j" "-j x" "-j 0" "--what" "$tmp/none.test.sh"; do
     # shellcheck disable=SC2086  # the words of $a are the arguments
     r $a; [ "$rc" -eq 2 ] || return 1
   done
