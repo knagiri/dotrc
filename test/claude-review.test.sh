@@ -34,15 +34,17 @@ chmod +x "$stubdir/mise"
 
 # unknown_skills <prompt> -- print the /<name> skill calls in the prompt that
 # have no dot/claude/skills/<name>/SKILL.md, so a deleted or renamed skill that
-# the prompt still calls is caught. Paths such as origin/<base> or bin/<name> do
-# not count: the slash must not follow a word character.
+# the prompt still calls is caught. Paths such as origin/<base> or /tmp/<name> do
+# not count: the slash must not follow an ASCII letter, digit, _, >, ., /, : or -,
+# and the name must not be followed by more of a path or name.
 unknown_skills() {
   local n
-  for n in $(printf '%s' "$1" | grep -oP '(?<![\w>])/\K[a-z][a-z0-9-]*(?= )' | sort -u); do
+  for n in $(printf '%s' "$1" | grep -oP '(?<![\w>./:-])/\K[a-z][a-z0-9-]*(?![a-zA-Z0-9_/:.-])' | sort -u); do
     [ -f "$here/../dot/claude/skills/$n/SKILL.md" ] || printf '%s\n' "$n"
   done
 }
-if [ "$(unknown_skills '1) origin/main を見て /no-such-skill 42 と /local-review-loop --pr 42 を実行する')" = no-such-skill ]; then
+if [ "$(unknown_skills '1) origin/main を見て /no-such-skill 42 と /local-review-loop --pr 42 を実行する（/no-such-a）/no-such-b、/no-such-cへ <base>/foo /tmp/foo 最後に /no-such-d')" \
+  = $'no-such-a\nno-such-b\nno-such-c\nno-such-d\nno-such-skill' ]; then
   echo "ok: unknown_skills reports a skill that does not exist and nothing else"
 else echo "FAIL: unknown_skills control"; fail=1; fi
 
@@ -77,6 +79,7 @@ if [ "$rc" -eq 0 ] \
   && grep -qxF '[acceptEdits]' "$stubdir/args" \
   && printf '%s' "$promptarg" | grep -qF 'review-specialist --base origin/<base>' \
   && ! printf '%s' "$promptarg" | grep -qF -- '--since' \
+  && printf '%s' "$promptarg" | grep -qF 'type-design-analyzer の severity_label は優先度（1 が最上位）で書かせる' \
   && printf '%s' "$promptarg" | grep -qF '/local-review-loop --base origin/<base> --pr 42' \
   && printf '%s' "$promptarg" | grep -qF 'review-pr-state pushed 42' \
   && printf '%s' "$promptarg" | grep -qF '/pr-bot-review 42' \

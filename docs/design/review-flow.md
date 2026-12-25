@@ -11,7 +11,7 @@
 |---|---|---|
 | 専門レビュー | `implement-and-review` | `bin/review-specialist` |
 | 差分のレビューと修正 | `local-review-loop` | `bin/review-local-state` |
-| push | `my-create-pr` / `pr-bot-review` | `bin/review-push` |
+| push | `implement-and-review` / `my-create-pr` / `pr-bot-review` | `bin/review-push` |
 | CI と bot の review への対応 | `pr-bot-review` | `bin/review-pr-state`、`bin/review-dispose` |
 | merge 前の照合と auto-merge の設定 | `pr-automerge` | `bin/review-merge-check`、`bin/gh-automerge` |
 
@@ -23,7 +23,8 @@ review と CI が走り、その完了を待つ時間が積み重なる。bot �
 
 merge 前の照合は、PR の今の head と base が、独立したレビューを経て収束した head と base に一致することを求める。
 レビューの後に足した commit（hook に止められて直した commit や、conflict を解消する merge を含む）は、もう一度
-`local-review-loop` を通さない限り merge へ進まない。
+`local-review-loop` を通さない限り merge へ進まない。収束の記録より後に、PR の author 以外の review やコメント
+（行コメントの無い approve は除く）が届いていないこと（`last_seen`）も求める。
 
 review と merge は別の skill に分ける。grant の変更を含む PR のように merge を見送る理由があっても、review は
 必要だからである。
@@ -87,7 +88,7 @@ review と merge は別の skill に分ける。grant の変更を含む PR の�
 仕分けの軸は、妥当か・担当内か・人間の判断が要るかである。重大度を理由に見送らせない。却下した指摘は merge を
 止めず、merge の前に読み直す工程も無いので、見送った妥当な指摘は直されないまま merge される。
 
-例外は、レビュー 3 回目以降と、PR へ修正を push した後の絞り込みである。correctness と安全性の指摘だけを直す対象に
+例外は、レビュー 3 回目以降と、PR へ修正や base の取り込みを push した後の絞り込みである。correctness と安全性の指摘だけを直す対象に
 する。記述の精度のような軸には終わりが無く、指摘が尽きることを収束の条件にできない。
 
 担当領域は、触ってよいファイルの一覧ではなく、仕分けに使う情報として渡す。
