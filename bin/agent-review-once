@@ -81,10 +81,10 @@ set -euo pipefail
 #                            read it; review mode still denies command(*)
 # - PR metadata (title, base branch, head commit) is read before the diff is
 #   fetched, and the head commit and base branch again after it; a moved head
-#   or a retargeted base is exit 2 (no retry),
-#   so the output never pairs a diff with another version's head_sha. This only
-#   proves the two reads agree: a head that moves A->B->A, or a diff GitHub is
-#   still recomputing after a push, can slip through.
+#   or a retargeted base is exit 2 (no retry), so the output never pairs a diff
+#   with another version's head_sha. This only proves the two reads agree: a
+#   head that moves A->B->A, or a diff GitHub is still recomputing after a
+#   push, can slip through.
 # - A failure is never reported as "no findings": on any detected failure
 #   (exit 1-7) stdout is empty. An empty findings array only means the review
 #   ran to the end and its payload passed validation.
