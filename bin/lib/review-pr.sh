@@ -70,7 +70,9 @@ rp_last_seen() {
 # with a trailing `[bot]` removed, as in rp_last_seen. No body is read.
 #
 # Returns 1 with a message on stderr when the input is not exactly one JSON
-# array.
+# array of threads, each an object whose comments.nodes is an array (a missing
+# or null one is not read as "no comments": a thread that cannot be read is not
+# passed).
 rp_human_threads() {
   [ $# -eq 1 ] && [ -n "$1" ] || { echo "review-pr: rp_human_threads needs the PR author (and nothing else)" >&2; return 1; }
   jq -n --arg author "$1" '
@@ -78,8 +80,9 @@ rp_human_threads() {
     def person: ((.author.__typename // "") != "Bot")
                 and (((.author.login // null) == null) or ((.author.login | norm) != ($author | norm)));
     ([inputs] | if length == 1 and (.[0] | type) == "array" then .[0] else error("expected one JSON array") end)
+    | (if all(.[]; type == "object" and ((.comments.nodes | type) == "array")) then . else error("a thread without comments.nodes") end)
     | ([ .[] | select(.isResolved != true)
-         | (.comments.nodes // []) as $n
+         | .comments.nodes as $n
          | select(($n | length) >= 30 or any($n[]; person)) ] | length)
       + (if length >= 100 then 1 else 0 end)
   ' || { echo "review-pr: rp_human_threads could not read the threads JSON" >&2; return 1; }

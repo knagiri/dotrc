@@ -20,8 +20,10 @@ set -euo pipefail
 # bin/review-pr-state stops on) fails the check. last_seen alone lets one
 # through: a thread a person opened before the record was written is part of
 # the record's last_seen, so the comparison matches, and a person's thread must
-# not reach auto-merge unanswered. A person's review or comment outside a thread does not
-# fail it. Thread bodies are not read.
+# not reach auto-merge unanswered. A person's review or comment that is not in
+# a thread does not fail the thread check, but one that arrived after the
+# record (a plain approval apart) moves last_seen and fails the comparison
+# (exit 4). Thread bodies are not read.
 #
 # last_seen is the latest time of a review or a comment someone other than the
 # PR's author wrote, leaving out approvals without an inline comment
@@ -38,7 +40,8 @@ set -euo pipefail
 # on two merged PRs the review had state APPROVED, commit = the head at that
 # time and no thread, so a condition requiring an empty body would not match it.
 #
-# Exit codes (check):
+# Exit codes (check). A person's unresolved thread is also a reason when there
+# is no usable record (exit 3 stays):
 #   0  they match
 #   3  there is no usable record (missing, unreadable, or a detached HEAD)
 #   4  the record does not match (the reasons say which of pr/head/base/last_seen),
@@ -56,9 +59,6 @@ set -euo pipefail
 # `MERGED` has two routes (auto-merge fired at once, or the direct merge of
 # gh-automerge); on both autoMergeRequest is null afterwards, so state is read
 # first. Exit 0, or 1 when the PR cannot be read.
-#
-# A person's unresolved thread is also a reason when there is no usable record
-# (exit 3 stays).
 #
 # Sibling wrappers (gh-pr-comments, gh-list-threads) are called from $REVIEW_WRAPPER_DIR (default: the directory
 # of this script). gh goes through gh_mise (bin/lib/gh-mise.sh).

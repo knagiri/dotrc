@@ -270,7 +270,8 @@ touch "$fix/threads-fail"
 run "$bin/review-merge-check" 42
 if [ "$rc" -eq 1 ] && [ -z "$out" ]; then pass threads_failure_is_1; else nope "threads_failure_is_1 rc=$rc out=$out"; fi
 rm -f "$fix/threads-fail"
-for bad in '' '{}' '[] []'; do
+# a thread whose comments cannot be read is not "no comments"
+for bad in '' '{}' '[] []' '[null]' '[{"id":"TH","isResolved":false}]' '[{"id":"TH","isResolved":false,"comments":{"nodes":null}}]' '[{"id":"TH","isResolved":false,"comments":null}]'; do
   printf '%s' "$bad" >"$fix/threads.json"
   run "$bin/review-merge-check" 42
   if [ "$rc" -eq 1 ] && [ -z "$out" ]; then pass "bad_threads_json_is_1 [$bad]"; else nope "bad_threads_json_is_1 [$bad] rc=$rc out=$out"; fi
@@ -377,6 +378,10 @@ mutant_rc0 author_normalized lib/review-pr.sh 's/ | sub([^)]*)//' fx_suffix
 fx_resolved() { fx_clear; set_threads "[$(thr true example-person User)]"; }
 fx_athread()  { fx_clear; set_threads "[$(thr false Author-Bot User), $(thr false example-bot Bot 'author-bot[bot]' Bot)]"; }
 fx_bthread()  { fx_clear; set_threads "[$(thr false example-bot Bot)]"; }
+fx_athread_suffix() { fx_clear; set_threads "[$(thr false 'Author-Bot[bot]' User)]"; }
+fx_athread_case()   { fx_clear; set_threads "[$(thr false 'AUTHOR-BOT' User)]"; }
+mutant_rc0 thread_suffix_not_removed lib/review-pr.sh '/^rp_human_threads/,$ s/ | sub([^)]*)//' fx_athread_suffix
+mutant_rc0 thread_case_not_ignored lib/review-pr.sh '/^rp_human_threads/,$ s/ascii_downcase | //' fx_athread_case
 mutant_rc0 resolved_counted lib/review-pr.sh 's/select(.isResolved != true)/select(true)/' fx_resolved
 mutant_rc0 author_thread_counted lib/review-pr.sh 's/def person: ((.author.__typename \/\/ "") != "Bot")$/def person: ((.author.__typename \/\/ "") != "Bot") or true/' fx_athread
 mutant_rc0 bot_thread_counted lib/review-pr.sh 's/def person: ((.author.__typename \/\/ "") != "Bot")$/def person: true/' fx_bthread

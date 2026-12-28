@@ -98,6 +98,9 @@ cat "$FIX/threads.json"
 EOF
 cat >"$wrappers/gh-pr-checks" <<'EOF'
 #!/usr/bin/env bash
+echo checks >>"$FIX/log"
+# checks-raw: printed as it is (an output that is not a checks object)
+[ ! -e "$FIX/checks-raw" ] || { cat "$FIX/checks-raw"; exit 0; }
 sha="$(cat "$FIX/head")"; [ ! -e "$FIX/checks-sha" ] || sha="$(cat "$FIX/checks-sha")"
 # checks-sha-once: the head the first read gives (a read that lags behind)
 if [ -e "$FIX/checks-sha-once" ]; then sha="$(cat "$FIX/checks-sha-once")"; rm -f "$FIX/checks-sha-once"; fi
@@ -161,7 +164,7 @@ reset() {
   rm -rf "$(state_dir)"
   echo 1767225600 >"$fix/clock" # 2026-01-01T00:00:00Z
   : >"$fix/log"; rm -f "$fix/await-timeout" "$fix/mergeable-seq" "$fix/await-nohead" "$fix/await-moves" "$fix/checks-sha"
-  rm -f "$fix/head-seq" "$fix/threads-late" "$fix/threads-seen" "$fix/checks-sha-once"
+  rm -f "$fix/head-seq" "$fix/threads-late" "$fix/threads-seen" "$fix/checks-sha-once" "$fix/checks-raw"
   rm -f "$fix/await-advance" "$fix/await-fail" "$fix/await-newhead"
   printf '%s\n' "$H1" >"$fix/head"
   echo MERGEABLE >"$fix/mergeable"
@@ -223,6 +226,13 @@ suite() {
     reset; printf '%s' "$bad" >"$(state_dir)/push.json"; next
     if [ "$rc" -eq 3 ] && [ -z "$out" ] && grep -q 'not a push record' "$tmp/err"; then pass "bad_push_record_fails [$bad]"
     else nope "bad_push_record_fails [$bad] rc=$rc out=$out err=$(cat "$tmp/err")"; fi
+  done
+  # the same, met after the head was waited on and CI finished (no wait, no lag)
+  for bad in '{broken' '[]'; do
+    reset; printf '%s\n' "$H1" >"$(in_repo rl_waited_head_path)"
+    printf '%s' "$bad" >"$(state_dir)/push.json"; next
+    if [ "$rc" -eq 3 ] && [ -z "$out" ] && [ "$(awaits)" -eq 0 ] && grep -q 'not a push record' "$tmp/err"; then pass "bad_push_record_fails_without_wait [$bad]"
+    else nope "bad_push_record_fails_without_wait [$bad] rc=$rc out=$out err=$(cat "$tmp/err")"; fi
   done
   # a time date cannot read, met without a wait (the head is already waited on)
   reset; set_checks "[$(run_ 101 in_progress '')]"
@@ -632,6 +642,15 @@ suite() {
   if [ "$rc" -eq 1 ]; then pass rp_last_seen_no_argument_fails; else nope "rp_last_seen_no_argument_fails rc=$rc"; fi
   rc=0; printf '{"reviews":[],"comments":[]}' | (. "$bin/lib/review-pr.sh"; rp_last_seen '') >/dev/null 2>&1 || rc=$?
   if [ "$rc" -eq 1 ]; then pass rp_last_seen_empty_author_fails; else nope "rp_last_seen_empty_author_fails rc=$rc"; fi
+  # --- rp_human_threads needs exactly one non-empty argument ---
+  rc=0; printf '[]' | (. "$bin/lib/review-pr.sh"; rp_human_threads) >/dev/null 2>&1 || rc=$?
+  if [ "$rc" -eq 1 ]; then pass rp_human_threads_no_argument_fails; else nope "rp_human_threads_no_argument_fails rc=$rc"; fi
+  rc=0; printf '[]' | (. "$bin/lib/review-pr.sh"; rp_human_threads '') >/dev/null 2>&1 || rc=$?
+  if [ "$rc" -eq 1 ]; then pass rp_human_threads_empty_author_fails; else nope "rp_human_threads_empty_author_fails rc=$rc"; fi
+  rc=0; printf '[]' | (. "$bin/lib/review-pr.sh"; rp_human_threads example-author "$H1") >/dev/null 2>&1 || rc=$?
+  if [ "$rc" -eq 1 ]; then pass rp_human_threads_second_argument_fails; else nope "rp_human_threads_second_argument_fails rc=$rc"; fi
+  rc=0; printf '[]' | (. "$bin/lib/review-pr.sh"; rp_human_threads example-author) >/dev/null 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ]; then pass rp_human_threads_one_argument_ok; else nope "rp_human_threads_one_argument_ok rc=$rc"; fi
   # --- rp_last_seen takes the author and nothing else ---
   rc=0; printf '{"reviews":[],"comments":[]}' | (. "$bin/lib/review-pr.sh"; rp_last_seen example-author "$H1") >/dev/null 2>&1 || rc=$?
   if [ "$rc" -eq 1 ]; then pass rp_last_seen_second_argument_fails; else nope "rp_last_seen_second_argument_fails rc=$rc"; fi
@@ -757,6 +776,30 @@ suite() {
   if [ "$rc" -eq 1 ] && grep -q 'another head' "$tmp/err"; then pass checks_for_other_head_fails
   else nope "checks_for_other_head_fails rc=$rc err=$(cat "$tmp/err")"; fi
   rm -f "$fix/checks-sha"
+  # a sha that is not an ancestor is read once, not again; the message names it
+  reset; : >"$fix/log"; echo 5555555555555555555555555555555555555555 >"$fix/checks-sha"; next
+  if [ "$rc" -eq 1 ] && [ "$(grep -c '^checks' "$fix/log")" -eq 1 ] && grep -q '5555555555555555555555555555555555555555' "$tmp/err"; then pass other_checks_sha_read_once
+  else nope "other_checks_sha_read_once rc=$rc checks=$(grep -c '^checks' "$fix/log") err=$(cat "$tmp/err")"; fi
+  rm -f "$fix/checks-sha"
+  # an output of gh-pr-checks that is not a checks object: exit 1 with a message
+  local raw
+  for raw in 'not json' '[]' '"x"'; do
+    reset; printf '%s\n' "$raw" >"$fix/checks-raw"; next
+    if [ "$rc" -eq 1 ] && [ -z "$out" ] && grep -q 'cannot parse the checks' "$tmp/err"; then pass "checks_not_an_object_fails [$raw]"
+    else nope "checks_not_an_object_fails [$raw] rc=$rc out=$out err=$(cat "$tmp/err")"; fi
+  done
+  rm -f "$fix/checks-raw"
+  # checks that stay behind the head (a proper ancestor): read again, then wait; stop past the CI cap
+  reset; git -C "$repo" commit -q --allow-empty -m pushed; H2="$(git -C "$repo" rev-parse HEAD)"
+  printf '%s\n' "$H2" >"$fix/head"; set_local_record "$H2"; printf '%s\n' "$H1" >"$fix/checks-sha"
+  jq -cn --arg h "$H2" '{time: "2026-01-01T00:00:00Z", head: $h}' >"$(state_dir)/push.json"
+  : >"$fix/log"; next
+  if [ "$rc" -eq 0 ] && [ "$action" = wait ] && [ "$(grep -c '^checks' "$fix/log")" -eq 6 ] && [[ "$(jq -r .reason <<<"$out")" == *"$H1"* ]]; then pass lagging_checks_wait
+  else nope "lagging_checks_wait rc=$rc out=$out checks=$(grep -c '^checks' "$fix/log") err=$(cat "$tmp/err")"; fi
+  clock 3600; next
+  if [ "$action" = stop ] && [[ "$(jq -r .reason <<<"$out")" == *追いつかない* ]]; then pass lagging_checks_past_cap_stops
+  else nope "lagging_checks_past_cap_stops out=$out err=$(cat "$tmp/err")"; fi
+  rm -f "$fix/checks-sha"
 
   # --- a PR read that lags behind the push ----------------------------------------------
   # review-push recorded H2; the first reads of the PR still give H1
@@ -799,6 +842,41 @@ suite() {
   next
   if [ "$rc" -eq 0 ] && [ "$action" = converged ]; then pass lagging_checks_read_again
   else nope "lagging_checks_read_again rc=$rc out=$out err=$(cat "$tmp/err")"; fi
+  # a lagging head does not use up the reads of UNKNOWN (3 lagging reads, then 4 UNKNOWN
+  # reads of the real head, then MERGEABLE: 8 reads; counted together it would stop at 5)
+  reset; git -C "$repo" commit -q --allow-empty -m pushed; H2="$(git -C "$repo" rev-parse HEAD)"
+  printf '%s\n' "$H2" >"$fix/head"; set_local_record "$H2"; printf '%s\n' "$H2" >"$(in_repo rl_waited_head_path)"
+  jq -cn --arg h "$H2" '{time: "2026-01-01T00:00:00Z", head: $h}' >"$(state_dir)/push.json"
+  printf '%s\n%s\n%s\n' "$H1" "$H1" "$H1" >"$fix/head-seq"
+  for _ in 1 2 3 4 5 6 7; do echo UNKNOWN; done >"$fix/mergeable-seq"
+  next
+  if [ "$rc" -eq 0 ] && [ "$action" = converged ] && [ "$(grep -c '^gh pr view 7 --json headRefOid' "$fix/log")" -eq 8 ]; then pass lagging_head_keeps_unknown_tries
+  else nope "lagging_head_keeps_unknown_tries rc=$rc out=$out reads=$(grep -c '^gh pr view 7 --json headRefOid' "$fix/log") err=$(cat "$tmp/err")"; fi
+  # a push.json whose time is missing, empty or not a string, met while the head lags: exit 3
+  local pt
+  for pt in '{"head":"@H2@"}' '{"head":"@H2@","time":""}' '{"head":"@H2@","time":5}' '{"head":"@H2@","time":null}'; do
+    reset; git -C "$repo" commit -q --allow-empty -m pushed; H2="$(git -C "$repo" rev-parse HEAD)"
+    printf '%s\n' "$H2" >"$fix/head"; set_local_record "$H2"; printf '%s\n' "$H1" >"$(in_repo rl_waited_head_path)"
+    printf '%s\n' "${pt//@H2@/$H2}" >"$(state_dir)/push.json"
+    for _ in 1 2 3 4 5 6; do echo "$H1"; done >"$fix/head-seq"
+    next
+    if [ "$rc" -eq 3 ] && [ -z "$out" ] && grep -q 'bad time in' "$tmp/err"; then pass "lag_bad_push_time_fails [$pt]"
+    else nope "lag_bad_push_time_fails [$pt] rc=$rc out=$out err=$(cat "$tmp/err")"; fi
+  done
+  # the head still lags after the wait: wait (the lag is checked again there)
+  reset; git -C "$repo" commit -q --allow-empty -m pushed; H2="$(git -C "$repo" rev-parse HEAD)"
+  printf '%s\n' "$H2" >"$fix/head"; set_local_record "$H2"
+  jq -cn --arg h "$H2" '{time: "2026-01-01T00:00:00Z", head: $h}' >"$(state_dir)/push.json"
+  { echo "$H2"; for _ in 1 2 3 4 5 6; do echo "$H1"; done; } >"$fix/head-seq"
+  next
+  if [ "$rc" -eq 0 ] && [ "$action" = wait ] && [ "$(awaits)" -eq 1 ]; then pass lagging_head_after_wait_waits
+  else nope "lagging_head_after_wait_waits rc=$rc out=$out awaits=$(awaits) err=$(cat "$tmp/err")"; fi
+  # a person's thread added during the wait stops before a conflict found after it
+  reset; printf '%s\n' "[$(thr TH1 User false)]" >"$fix/threads-late"
+  printf '%s\n%s\n' MERGEABLE CONFLICTING >"$fix/mergeable-seq"
+  next
+  if [ "$rc" -eq 0 ] && [ "$action" = stop ] && [[ "$(jq -r .reason <<<"$out")" == *"1 件"* ]] && [ "$(awaits)" -eq 1 ]; then pass human_thread_after_wait_beats_conflict
+  else nope "human_thread_after_wait_beats_conflict rc=$rc out=$out awaits=$(awaits) err=$(cat "$tmp/err")"; fi
 
   # --- PR numbers ------------------------------------------------------------------------------------------------
   rc=0; (cd "$repo" && "$bin/review-pr-state" next 07 >/dev/null 2>&1) || rc=$?
@@ -907,12 +985,18 @@ try_mutant cancelled_other_workflow_hides -e 's/any(\$runs\[\]; .workflow_id == 
 try_mutant fixed_thread_needs_reply -e 's/(.state == "fixed" and (.pr.progress.resolve | not))/(.state == "fixed" and false)/'
 try_mutant human_thread_not_left -e 's/(.pr.id | IN(\$people\[\]) | not)/true/'
 try_mutant human_threads_not_checked_first -e '0,/^human_threads_check "\$threads"$/{/^human_threads_check "\$threads"$/d;}'
-try_mutant human_threads_not_checked_after_wait -e '/^human_threads_check "\$threads"$/{x;s/^/x/;/^xx$/{x;d;};x;}'
+try_mutant human_threads_not_checked_after_wait -e '/^  human_threads_check "\$threads"$/d'
 try_mutant human_threads_never_stop -e 's/\[ "\$n" -eq 0 \] || emit stop/:/'
-try_mutant lagging_head_not_read_again -e 's/elif \[ "\$lagging" = true \] && \[ "\$j" -lt "\$head_tries" \]; then/elif false; then/'
+try_mutant lagging_head_not_read_again -e 's/^    if \[ "\$lagging" = true \]; then$/    if false; then/'
 try_mutant lagging_head_not_waited -e 's/^  \[ "\$lagging" = true \] || return 0$/  return 0/'
 try_mutant lag_for_any_other_head -e 's/ && git merge-base --is-ancestor "\$1" "\$2" 2>\/dev\/null$//'
 try_mutant lag_cap_ignored -e 's/-ge "\$ci_timeout" \]; then$/-ge 999999999 ]; then/'
+try_mutant lagging_head_counts_unknown -e 's/^    if \[ "\$lagging" = true \]; then$/    if [ "$lagging" = true ] \&\& [ "$mergeable" != UNKNOWN ]; then/'
+try_mutant lag_after_wait_dropped -e '/^  lag_check$/d'
+try_mutant checks_lag_not_waited -e 's/^  behind "\$checks_sha" "\$head" \\$/  true \\/'
+try_mutant checks_cap_ignored -e 's/\$((now - ci_from)) -ge "\$ci_timeout" \]/$((now - ci_from)) -ge 999999999 ]/'
+try_mutant checks_parse_unguarded -e 's/ || die 1 "cannot parse the checks of PR \$pr"$//'
+try_mutant lag_time_unchecked -e "s/'.time | strings | select(length > 0)'/'.time'/"
 try_mutant lagging_checks_not_read_again -e 's/behind "\$checks_sha" "\$head" && \[ "\$k" -lt "\$head_tries" \] || break/break/'
 
 # A mutant of lib/review-pr.sh that only this script loads (review-merge-check runs from the
@@ -920,6 +1004,8 @@ try_mutant lagging_checks_not_read_again -e 's/behind "\$checks_sha" "\$head" &&
 try_lib_mutant() { local n="$1"; shift; mutant_start "$n" lib/review-pr.sh "$@"; }
 try_lib_mutant record_counts_approval -e 's/def plain_approval: .*;$/def plain_approval: false;/'
 try_lib_mutant arg_check_dropped -e 's/\[ \$# -eq 1 \] \&\& //'
+try_lib_mutant human_arg_check_dropped -e '/^rp_human_threads/,$ s/\[ \$# -eq 1 \] \&\& //'
+try_lib_mutant human_empty_author_allowed -e '/^rp_human_threads/,$ s/ \&\& \[ -n "\$1" \]//'
 try_lib_mutant empty_author_allowed -e 's/ \&\& \[ -n "\$1" \]//'
 mutants_report
 
