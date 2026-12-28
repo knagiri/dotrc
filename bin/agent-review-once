@@ -40,8 +40,8 @@ set -euo pipefail
 # Safety boundaries:
 # - The grant `agent-review-once *` means only "let a read-only agent of the
 #   other family read a review diff, or a second-opinion brief, once". Raw
-#   `claude -p` / `agy -p` are not allowed, and no caller flag reaches the target agent except the resolved
-#   --model value.
+#   `claude -p` / `agy -p` are not allowed, and no caller flag reaches the
+#   target agent except the resolved --model value.
 # - Allowlist surface: callers only pass a numeric PR number, a <brief-file>
 #   under /tmp or $HOME/.claude/jobs, and an --increment <dir> output dir
 #   under the same roots.
