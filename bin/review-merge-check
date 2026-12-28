@@ -44,7 +44,8 @@ set -euo pipefail
 # is no usable record (exit 3 stays):
 #   0  they match
 #   3  there is no usable record (missing, unreadable, or a detached HEAD)
-#   4  the record does not match (the reasons say which of pr/head/base/last_seen),
+#   4  the record does not match (the reasons say which of
+#      pr/head/base/last_seen),
 #      or a person's unresolved thread is left (with a usable record)
 #   1  bad usage, or the PR / its comments / its threads could not be read
 # stdout is always one JSON object once the PR was read:
@@ -60,8 +61,8 @@ set -euo pipefail
 # gh-automerge); on both autoMergeRequest is null afterwards, so state is read
 # first. Exit 0, or 1 when the PR cannot be read.
 #
-# Sibling wrappers (gh-pr-comments, gh-list-threads) are called from $REVIEW_WRAPPER_DIR (default: the directory
-# of this script). gh goes through gh_mise (bin/lib/gh-mise.sh).
+# Sibling wrappers (gh-pr-comments, gh-list-threads) are called from
+# $REVIEW_WRAPPER_DIR (default: the directory of this script). gh goes through gh_mise (bin/lib/gh-mise.sh).
 #
 # Usage: review-merge-check <PR-number>
 #        review-merge-check status <PR-number>

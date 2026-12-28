@@ -53,7 +53,7 @@ set -euo pipefail
 #        bin/lib/review-pr.sh: a comment by someone who is neither a Bot nor
 #        the PR's author, or 30 comments or more) -> stop, with their count.
 #        It comes before every other rule: no fix, wait or convergence answers
-#        a person, and the threads are read again after the wait (4), so one
+#        a person, and the threads are read again after the wait (2), so one
 #        added meanwhile stops there;
 #      - a head still lagging behind the push -> wait (the next call reads it
 #        again), or stop once the CI cap below has passed since the push;
@@ -70,7 +70,8 @@ set -euo pipefail
 #      the PR's head (a record of another push would move the floor wrongly;
 #      without --since gh-await-reviews measures from its own start). The head
 #      it returns is written to the waited-head file and the PR is read again
-#      as in 1 (a head still behind the push returns wait or stop as there). The wait is capped at $GH_AWAIT_REVIEWS_TIMEOUT seconds, which
+#      as in 1 (a head still behind the push returns wait or stop as there).
+#      The wait is capped at $GH_AWAIT_REVIEWS_TIMEOUT seconds, which
 #      this script sets to 480 when the environment does not: one next has to
 #      finish within the 600 seconds a foreground command of the Bash tool may
 #      take, and the remaining 120 cover the last poll of the wait, which runs
@@ -100,8 +101,9 @@ set -euo pipefail
 #      A review or comment already in the list goes back to unsorted when its
 #      updatedAt moved (rl_reopen_if_updated: a walkthrough rewritten on a
 #      push). People's reviews, comments and threads are never items: a
-#      person's unresolved thread stops instead (as in 1, checked again on the
-#      threads read here), and a person's review or comment outside a thread
+#      person's unresolved thread stops instead (in 1, and again after the wait
+#      in 2; the threads read there are the ones used here, and nothing is
+#      decided on them here), and a person's review or comment outside a thread
 #      (the body of an approval) does not stop. Bodies
 #      are read only to tell a blank one; no text a third party wrote is
 #      parsed, compared or written anywhere, so a line in a comment that looks
@@ -120,8 +122,9 @@ set -euo pipefail
 #      the issue. A thread a person commented in is left to that person (as
 #      review-dispose does) and is not left to do here. An unresolved thread
 #      that someone other than the PR author and the Bots wrote in has stopped
-#      in 1 or 4 already, so what is left out here is a bot's thread the PR
-#      author wrote in (progress.reply not set) and a resolved thread. not_finding and ci
+#      in 1 or 2 already, so what is left out here is a bot's thread the PR
+#      author wrote in (progress.reply not set) and a resolved thread.
+#      not_finding and ci
 #      items need nothing on the PR. Then, first match wins:
 #        human item left                                   -> stop
 #        CI completed and its only failures are cancelled
@@ -425,7 +428,8 @@ if [ "$checks_sha" != "$head" ]; then
   behind "$checks_sha" "$head" \
     || die 1 "the checks are for another head ($checks_sha) than $head (a push landed meanwhile); run next again"
   # The checks still lag behind the head after the tries: wait, or stop once the
-  # CI cap has passed since the push (the first wait on the head without a record).
+  # CI cap has passed since the push (the first wait on the head without a
+  # record).
   now="$(now_epoch)" || exit 1
   since="$(push_time)" || exit 3
   if [ -n "$since" ]; then
