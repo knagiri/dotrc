@@ -160,11 +160,11 @@ reset() {
   set_checks "[$(run_ 101 completed success), $(status_)]"
   set_local_record "$H1"
 }
-# next -> $out $rc $action
+# next -> $out $rc $action; clock_file='' next runs on the real clock
 next() {
   rc=0
   out="$(cd "$repo" && PATH="$stub:$PATH" REVIEW_WRAPPER_DIR="$wrappers" REVIEW_PR_STATE_MERGEABLE_WAIT=0 \
-    REVIEW_PR_STATE_CLOCK_FILE="$fix/clock" \
+    REVIEW_PR_STATE_CLOCK_FILE="${clock_file-$fix/clock}" \
     "$bin/review-pr-state" next 7 2>"$tmp/err")" || rc=$?
   action="$(jq -r '.action' <<<"$out" 2>/dev/null)"
 }
@@ -307,6 +307,11 @@ suite() {
   reset; set_checks "[$(status_pending)]"; echo none >"$fix/await-ci"; next
   if [ "$action" = stop ] && [[ "$(jq -r .reason <<<"$out")" == *CI\ が完了していない*commit\ status* ]]; then pass pending_status_without_runs_stops
   else nope "pending_status_without_runs_stops out=$out"; fi
+  # an unfinished run is waited for even with a pending status; the status stops once the run ends
+  reset; set_checks "[$(run_ 101 in_progress ''), $(status_pending)]"; echo timed_out >"$fix/await-ci"; next; a1="$action"
+  set_checks "[$(run_ 101 completed success), $(status_pending)]"; echo completed >"$fix/await-ci"; next
+  if [ "$a1" = wait ] && [ "$action" = stop ] && [[ "$(jq -r .reason <<<"$out")" == *commit\ status* ]]; then pass pending_status_waits_for_runs_first
+  else nope "pending_status_waits_for_runs_first a1=$a1 out=$out"; fi
 
   # --- CI that has not finished: wait up to the CI cap, then stop ---
   # with a push record the cap runs from the push, and every wait gets the same --since
@@ -363,9 +368,19 @@ suite() {
   # the cap starts at this next
   reset; set_checks "[$(run_ 101 in_progress '')]"
   printf '%s\n' "$H1" >"$(in_repo rl_waited_head_path)"
-  next
-  if [ "$rc" -eq 0 ] && [ "$action" = wait ] && [ "$(awaits)" -eq 0 ]; then pass ci_cap_starts_without_stored_wait
-  else nope "ci_cap_starts_without_stored_wait rc=$rc out=$out err=$(cat "$tmp/err")"; fi
+  clock 1000; next; c1="$rc"; a1="$action"; local n0; n0="$(awaits)"
+  clock 4599; next; r1="$action"
+  clock 4600; next
+  if [ "$c1" -eq 0 ] && [ "$a1" = wait ] && [ "$n0" -eq 0 ] && [ "$r1" = wait ] && [ "$action" = stop ]; then pass ci_cap_starts_without_stored_wait
+  else nope "ci_cap_starts_without_stored_wait c1=$c1 a1=$a1 n0=$n0 r1=$r1 out=$out err=$(cat "$tmp/err")"; fi
+  # without REVIEW_PR_STATE_CLOCK_FILE the cap is measured with the real clock, in epoch seconds
+  local t0 t1
+  reset; set_checks "[$(run_ 101 in_progress '')]"
+  t0="$(date -u +%s)"; clock_file='' next; t1="$(date -u +%s)"
+  if [ "$rc" -eq 0 ] && [ "$action" = wait ] \
+      && jq -e --argjson a "$t0" --argjson b "$t1" '.ci_wait.since >= $a and .ci_wait.since <= $b' "$(state_dir)/pr-state-7.json" >/dev/null; then
+    pass ci_cap_on_real_clock
+  else nope "ci_cap_on_real_clock rc=$rc out=$out t0=$t0 t1=$t1 err=$(cat "$tmp/err")"; fi
   # a `wait` returned for another head does not make this head wait again
   reset; set_checks "[$(run_ 101 in_progress '')]"; next; a1="$action"
   new_head after-wait; set_local_record "$(cat "$fix/head")"
@@ -383,8 +398,14 @@ suite() {
   # the wait was cut before CI finished, CI is finished now: the participant is waited on again
   reset; echo timed_out >"$fix/await-ci"; echo false >"$fix/await-timeout"; next; a1="$action"
   clock 3600; next
-  if [ "$a1" = wait ] && [ "$action" = stop ] && [[ "$(jq -r .reason <<<"$out")" == *時間切れ* ]]; then pass cut_wait_participant_waited_again
-  else nope "cut_wait_participant_waited_again a1=$a1 out=$out"; fi
+  if [ "$a1" = wait ] && [ "$action" = stop ] && [[ "$(jq -r .reason <<<"$out")" == *時間切れ* ]] \
+      && [ "$(awaits)" -eq 2 ]; then pass cut_wait_participant_waited_again
+  else nope "cut_wait_participant_waited_again a1=$a1 out=$out awaits=$(awaits)"; fi
+  # the second wait sees the participant done: converged
+  reset; echo timed_out >"$fix/await-ci"; echo false >"$fix/await-timeout"; next; a1="$action"
+  echo completed >"$fix/await-ci"; rm "$fix/await-timeout"; next
+  if [ "$a1" = wait ] && [ "$action" = converged ] && [ "$(awaits)" -eq 2 ]; then pass cut_wait_participant_done_converges
+  else nope "cut_wait_participant_done_converges a1=$a1 out=$out awaits=$(awaits)"; fi
   # a cut wait with no participant left open has nothing to wait for
   reset; echo timed_out >"$fix/await-ci"; next
   a1="$action"; r1="$(awaits)"
@@ -760,9 +781,11 @@ try_mutant same_head_always_waited -e 's/and .last.action == "wait"/and true/'
 try_mutant wait_of_other_head_counts -e 's/and .last.head == \$h and .last.action == "wait"/and .last.action == "wait"/'
 try_mutant ci_cap_stop_dropped -e 's/^  \[ "\$actions_done" = true \] || emit stop.*$/  :/'
 try_mutant ci_wait_not_marked_at_decide -e '/^  mark_wait "\$head" "\$now"$/d'
+try_mutant ci_wait_not_stored -e '/^  mark_wait "\$head" "\$now"$/d' -e "s/'.ci_wait.since' <<</\".ci_wait.since \/\/ \$now\" <<</"
 try_mutant ci_cap_ignored -e 's/-lt "\$ci_timeout" \]/-lt 999999999 ]/'
 try_mutant ci_cap_from_last_wait -e 's/if .ci_wait.head? == \$h then . else/if false then . else/'
 try_mutant ci_cap_not_from_push -e 's/if \[ -n "\$since" \]; then$/if false; then/'
+try_mutant real_clock_not_epoch -e 's/else date -u +%s; fi/else date -u +%S; fi/'
 try_mutant bad_push_record_ignored -e 's/ || die 3 "\$dir\/push.json is not a push record"$//'
 try_mutant bad_push_time_ignored -e 's/ || die 3 "bad time in \$dir\/push.json: \$since"$//'
 try_mutant wait_start_not_saved -e '/^  mark_wait "\$head" "\$wait_began"$/{N;d;}'
@@ -782,6 +805,7 @@ try_mutant long_thread_not_left -e 's/select((.comments.nodes | length) >= 30$/s
 try_mutant own_reply_counted_as_person -e 's/elif (.id | IN(\$replied\[\])) and/elif false and/'
 try_mutant push_during_wait_ignored -e 's/\[ "\$head" = "\$aw_head" \] \\/true \\/'
 try_mutant pending_status_not_pending -e 's/or any(\$k.checks\[\]; .source == "status" and .status == "pending")/or false/'
+try_mutant pending_status_stops_before_runs -e '/^wait_cut=false$/i jq -e '\''any(.checks[]; .source == "status" and .status == "pending")'\'' "$tmp/checks.json" >/dev/null \&\& emit stop "pending commit status"'
 try_mutant ci_pending_counts_done -e 's/^\[ "\$(f ci_pending)" != true \] || ci_done=false$/:/'
 try_mutant await_timeout_ignored -e 's/and .await.timed_out == true and/and .await.timed_out == false and/'
 try_mutant await_open_ignored -e 's/\[(.participants \/\/ \[\])\[\] | select(.done != true)\] | length/0/'
