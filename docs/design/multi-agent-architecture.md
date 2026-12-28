@@ -269,7 +269,7 @@ read-only・ephemeral・構造化出力固定の異種 agent 呼び出しラッ�
   実例: dotrc/docs/incidents/rereview-reruns-specialist-review.md
 - 一時ディレクトリ: 出力 dir は `agent-review-once --new-dir` が作る。手順に `printenv` / `mkdir` / `mktemp` を置くと、allowlist に無いコマンドや変数展開を含むコマンドで人間不在の session が承認待ちで止まるため、allow 済みのラッパーへ寄せる。`--increment` の出力先とブリーフファイルは `/tmp` と `$HOME/.claude/jobs` の下に限る。`TMPDIR` 等の env から基準を取らないのは、呼び出し側が `~/.config` のような場所へ向けられるため。この制限は任意のパスへ書かせない・読ませない摩擦であって、硬い境界ではない。
   実例: dotrc/docs/incidents/codex-dir-steps-moved-into-wrapper.md
-- 観点の定義の版: `${CLAUDE_CONFIG_DIR:-~/.claude}/plugins/installed_plugins.json` が記録する pr-review-toolkit の user scope の install（ちょうど 1 件）の `installPath` を使い、Claude Code の session 内で動く toolkit agent が読む定義と揃える。エントリがあるのに読めない・JSON でない・user scope が 0 件か複数・`installPath` が使えないときは、別の版へ黙って落ちず止める（exit 3）。cache の最新版へ落ちるのはエントリ自体が無いときだけで、落ちた先を stderr に出す。plugin が無い環境では組み込みの簡潔な基準で走り、出力の `definition_source` に残す。
+- 観点の定義の版: 解決順は、`AGENT_REVIEW_PLUGIN_ROOT`（設定時は他より優先し、版 dir が無ければ exit 3）→ `${CLAUDE_CONFIG_DIR:-~/.claude}/plugins/installed_plugins.json` が記録する pr-review-toolkit の user scope の install（ちょうど 1 件）の `installPath` → plugin cache の最大版（`sort -V`）→ 組み込み基準。`installPath` を使うのは、Claude Code の session 内で動く toolkit agent が読む定義と揃えるため。エントリがあるのに読めない・JSON でない・user scope が 0 件か複数・`installPath` が使えないときは、別の版へ黙って落ちず止める（exit 3）。cache の最新版へ落ちるのはエントリ自体が無い（null・空配列を含む）ときだけで、落ちた先を stderr に出す。plugin が無い環境では組み込みの簡潔な基準で走り、出力の `definition_source` に残す。
 
 既知の限界: head と base が取得の前後で一致しても、diff がその版のものとは限らない（head が A→B→A と動く場合や、GitHub が push の後で diff を非同期に再計算する間）。この窓は塞いでいない。また、観点の定義を読む場所は env（`AGENT_REVIEW_PLUGIN_ROOT`・`CLAUDE_CONFIG_DIR`）で変えられるので、環境を制御できる呼び出し側には任意のファイルを agent へ送る経路が残る。
 

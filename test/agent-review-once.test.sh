@@ -279,6 +279,15 @@ else
   nope "review via claude failed (rc=$rc out=$out err=$err)"
 fi
 
+# The schema sent to the agent has its perspective enum narrowed to the requested ones.
+if grep -qx -- '--json-schema' "$tmp/claude.argv" \
+   && grep -x -A1 -- '--json-schema' "$tmp/claude.argv" | tail -n 1 \
+      | jq -e '.properties.findings.items.properties.perspective.enum == ["pr-test-analyzer","silent-failure-hunter"]' >/dev/null; then
+  pass "review narrows the schema's perspective enum to the requested perspectives"
+else
+  nope "schema perspective enum not narrowed ($(grep -x -A1 -- '--json-schema' "$tmp/claude.argv" | tail -n 1))"
+fi
+
 # --- review with agy stub ----------------------------------------------------
 agy_review_ok='{"conversation_id":"c1","status":"SUCCESS","structured_output":{"findings":[]},"usage":{"input_tokens":50,"output_tokens":10,"total_tokens":60}}'
 run_once \
@@ -715,6 +724,17 @@ for bad in "no perspective|$(jq -c 'del(.perspective)' <<<"$good_finding")|" \
     pass "review rejects a payload with $label (exit 5 schema, empty stdout)"
   else
     nope "review payload with $label (rc=$rc out=$out err=$err)"
+  fi
+done
+
+# findings must be an array (valid_findings), not an object or a string.
+for bad_findings in '{}' '"x"'; do
+  run_once AGENT_STUB_OUT="{\"status\":\"SUCCESS\",\"structured_output\":{\"findings\":$bad_findings}}" \
+    -- review --agent agy --perspectives pr-test-analyzer 42
+  if [ "$rc" -eq 5 ] && [ -z "$out" ] && grep -q '^agent-review-once: failure: schema:' <<<"$err"; then
+    pass "review rejects findings that is $bad_findings (exit 5 schema, empty stdout)"
+  else
+    nope "findings $bad_findings (rc=$rc out=$out err=$err)"
   fi
 done
 

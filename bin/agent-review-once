@@ -37,7 +37,7 @@ set -euo pipefail
 #
 # Safety boundaries:
 # - The grant `agent-review-once *` means only "let a read-only agent of the
-#   other family read this diff once". Raw `claude -p` / `agy -p` are not
+#   other family read a review diff, or a second-opinion brief, once". Raw `claude -p` / `agy -p` are not
 #   allowed, and no caller flag reaches the target agent except the resolved
 #   --model value.
 # - Allowlist surface: callers only pass a numeric PR number, a <brief-file>
@@ -85,12 +85,14 @@ set -euo pipefail
 # - A failure is never reported as "no findings": on any detected failure
 #   (exit 1-7) stdout is empty. An empty findings array only means the review
 #   ran to the end and its payload passed validation.
-# - The payload must be exactly {"findings": [...]} where every finding passes
-#   valid_findings (bin/lib/review-findings.jq) against the requested
+# - review: the payload must be exactly {"findings": [...]} where every finding
+#   passes valid_findings (bin/lib/review-findings.jq) against the requested
 #   perspectives; the schema sent to the agent
 #   (bin/lib/review-findings-schema.json) has its perspective enum narrowed to
 #   them. A mismatch is exit 5 (schema); a missing or broken jq lib or schema
-#   file is exit 6 (setup) before the agent runs.
+#   file is exit 6 (setup) before the agent runs. second-opinion is validated
+#   by valid_second_opinion in bin/lib/agent-second-opinion.jq and sent
+#   bin/lib/agent-second-opinion-schema.json.
 # - On failure stderr ends with one structured line:
 #   `agent-review-once: failure: <kind>: <message>`. Exit 5 kinds are timeout,
 #   quota, auth, model, schema and other. timeout comes from the exit status
@@ -99,10 +101,11 @@ set -euo pipefail
 #   that matches none is `other` with an excerpt of the message kept. The exit
 #   code is not split by kind: kinds are for the record, not for callers to
 #   branch on.
-# - Independence: the prompt carries only the PR title, base and head (or the
-#   two commits of a local range), the diff (the increment with --since), the
-#   perspective definitions and the paths of convention files. The author's
-#   intent, HOW and scope never reach the agent.
+# - Independence: for review, the prompt carries only the PR title, base and
+#   head (or the two commits of a local range), the diff (the increment with
+#   --since), the perspective definitions and the paths of convention files.
+#   The author's intent, HOW and scope never reach the agent. second-opinion
+#   gets only the caller's <brief-file>.
 #
 # Perspectives (for `review`):
 #   pr-test-analyzer | silent-failure-hunter | type-design-analyzer | comment-analyzer
