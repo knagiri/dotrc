@@ -60,7 +60,9 @@ rp_last_seen() {
 # PR's author and Bots wrote in does not count: the author is the one the flow
 # acts for, and its replies are posted with the author's token. The second rule
 # is there because gh-list-threads returns the first 30 comments of a thread,
-# so a person may be past them. A resolved thread never counts. A review or a
+# so a person may be past them. For the same reason an input of 100 threads or
+# more (gh-list-threads returns the first 100) adds one to the count: a
+# person's thread may be among those not returned. A resolved thread never counts. A review or a
 # comment that is not in a thread (the body of an approval, a standalone
 # comment) is not part of the input, so it never counts.
 #
@@ -76,9 +78,9 @@ rp_human_threads() {
     def person: ((.author.__typename // "") != "Bot")
                 and (((.author.login // null) == null) or ((.author.login | norm) != ($author | norm)));
     ([inputs] | if length == 1 and (.[0] | type) == "array" then .[0] else error("expected one JSON array") end)
-    | [ .[] | select(.isResolved != true)
-        | (.comments.nodes // []) as $n
-        | select(($n | length) >= 30 or any($n[]; person)) ]
-    | length
+    | ([ .[] | select(.isResolved != true)
+         | (.comments.nodes // []) as $n
+         | select(($n | length) >= 30 or any($n[]; person)) ] | length)
+      + (if length >= 100 then 1 else 0 end)
   ' || { echo "review-pr: rp_human_threads could not read the threads JSON" >&2; return 1; }
 }

@@ -254,6 +254,13 @@ if [ "$rc" -eq 0 ]; then pass author_thread_passes; else nope "author_thread_pas
 set_threads "[$(thr false example-bot Bot)]"
 run "$bin/review-merge-check" 42
 if [ "$rc" -eq 0 ]; then pass bot_thread_passes; else nope "bot_thread_passes rc=$rc err=$err"; fi
+# 100 threads (the most gh-list-threads returns): one past them may be a person's
+set_threads "$(jq -cn --argjson t "$(thr true example-bot Bot)" '[range(100) | $t]')"
+run "$bin/review-merge-check" 42
+if [ "$rc" -eq 4 ]; then pass hundred_threads_fail; else nope "hundred_threads_fail rc=$rc err=$err"; fi
+set_threads "$(jq -cn --argjson t "$(thr true example-bot Bot)" '[range(99) | $t]')"
+run "$bin/review-merge-check" 42
+if [ "$rc" -eq 0 ]; then pass ninety_nine_threads_pass; else nope "ninety_nine_threads_pass rc=$rc err=$err"; fi
 # without a record the exit stays 3, with the thread among the reasons
 clear_record; set_threads "[$(thr false example-person User)]"
 run "$bin/review-merge-check" 42
@@ -347,6 +354,8 @@ fx_hthread(){ fx_clear; set_threads "[$(thr false example-person User)]"; }
 fx_joined() { fx_clear; set_threads "[$(thr false example-bot Bot example-person User)]"; }
 fx_long()   { fx_clear; set_threads "[$(jq -cn '{id: "TH", isResolved: false, comments: {nodes: [range(30) | {author: {login: "example-bot", __typename: "Bot"}, body: "x"}]}}')]"; }
 fx_ghost()  { fx_clear; set_threads "[$(thr false example-bot Bot x User | jq -c '.comments.nodes[1].author = null')]"; }
+fx_hundred(){ fx_clear; set_threads "$(jq -cn --argjson t "$(thr true example-bot Bot)" '[range(100) | $t]')"; }
+mutant hundred_not_counted lib/review-pr.sh 's/+ (if length >= 100 then 1 else 0 end)/+ 0/' fx_hundred
 mutant human_thread_ignored review-merge-check 's/if \[ "\$people" -gt 0 \]; then/if false; then/' fx_hthread
 mutant joined_not_counted lib/review-pr.sh 's/select((\$n | length) >= 30 or any(\$n\[\]; person))/select(($n | length) >= 30 or ($n[0] | person))/' fx_joined
 mutant long_not_counted lib/review-pr.sh 's/(\$n | length) >= 30 or //' fx_long
