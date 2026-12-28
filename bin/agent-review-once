@@ -25,7 +25,21 @@ set -euo pipefail
 #   into <sha> first, as for a PR. An empty range is exit 1 (review) or 8
 #   (--increment). Nothing is fetched.
 #
-# Safety boundaries (modeled on bin/codex-review):
+# Increment (--since and --increment): not `git diff <sha> <head>`, which would
+# carry unrelated base changes once the base is merged into the PR. The base
+# side is `git merge-tree --write-tree <sha> <merge-base(head, base)>` (just
+# <sha>'s tree when no base was merged), so only the new PR commits and
+# conflict resolutions remain. --increment writes the same diff, and its file
+# list, that `review --since` sends, so both sides review one range. When <sha>
+# or the head is not in the local checkout, <sha> is not an ancestor of the
+# head, or the merge conflicts, it stops with exit 7 instead of widening to the
+# whole PR; the caller decides whether to fall back.
+#
+# Safety boundaries:
+# - The grant `agent-review-once *` means only "let a read-only agent of the
+#   other family read this diff once". Raw `claude -p` / `agy -p` are not
+#   allowed, and no caller flag reaches the target agent except the resolved
+#   --model value.
 # - Allowlist surface: callers only pass a numeric PR number, a <brief-file>
 #   under /tmp or $HOME/.claude/jobs, and an --increment <dir> output dir
 #   under the same roots.
@@ -63,8 +77,32 @@ set -euo pipefail
 #                            to the --settings allow (merged with settings.json's
 #                            allow list) so read-only git (second-opinion) can
 #                            read it; review mode still denies command(*)
-# - On any detected failure (exit 1-7), stdout is empty and stderr ends with one
-#   structured line: `agent-review-once: failure: <kind>: <message>`.
+# - PR metadata (title, base branch, head commit) is read before and after the
+#   diff is fetched; a moved head or a retargeted base is exit 2 (no retry),
+#   so the output never pairs a diff with another version's head_sha. This only
+#   proves the two reads agree: a head that moves A->B->A, or a diff GitHub is
+#   still recomputing after a push, can slip through.
+# - A failure is never reported as "no findings": on any detected failure
+#   (exit 1-7) stdout is empty. An empty findings array only means the review
+#   ran to the end and its payload passed validation.
+# - The payload must be exactly {"findings": [...]} where every finding passes
+#   valid_findings (bin/lib/review-findings.jq) against the requested
+#   perspectives; the schema sent to the agent
+#   (bin/lib/review-findings-schema.json) has its perspective enum narrowed to
+#   them. A mismatch is exit 5 (schema); a missing or broken jq lib or schema
+#   file is exit 6 (setup) before the agent runs.
+# - On failure stderr ends with one structured line:
+#   `agent-review-once: failure: <kind>: <message>`. Exit 5 kinds are timeout,
+#   quota, auth, model, schema and other. timeout comes from the exit status
+#   and schema from the output's shape; quota / auth / model are matched on the
+#   agent's error text, which is not an agent contract and can change, so text
+#   that matches none is `other` with an excerpt of the message kept. The exit
+#   code is not split by kind: kinds are for the record, not for callers to
+#   branch on.
+# - Independence: the prompt carries only the PR title, base and head (or the
+#   two commits of a local range), the diff (the increment with --since), the
+#   perspective definitions and the paths of convention files. The author's
+#   intent, HOW and scope never reach the agent.
 #
 # Perspectives (for `review`):
 #   pr-test-analyzer | silent-failure-hunter | type-design-analyzer | comment-analyzer
@@ -391,7 +429,8 @@ collect_conventions() {
   fi
 }
 
-# classify <message>: quota | auth | model | other (matches codex-review).
+# classify <message>: quota | auth | model | other, matched on the error text
+# (see "Safety boundaries" above for why unmatched text is other).
 classify_error() {
   local m="${1,,}"
   local quota="usage limit|out of credits|insufficient credits|rate limit|quota|too many requests|5-hour limit|hit your (usage |rate |5-hour |weekly |daily |session )?limit|you'?ve hit your limit|(status|http|code)[^0-9a-z]{0,3}429([^0-9]|$)"
@@ -464,7 +503,7 @@ run_agent() {
     else
       cmd+=(
         --tools "Read,Grep,Glob,Bash"
-        --disallowedTools "Write,Edit,NotebookEdit,WebFetch,WebSearch,Bash(sed:*),Bash(awk:*),Bash(cp:*),Bash(touch:*),Bash(mkdir:*),Bash(mktemp:*),Bash(xargs:*),Bash(gofmt:*),Bash(uv run ruff format:*),Bash(git add:*),Bash(git commit:*),Bash(git push:*),Bash(git checkout:*),Bash(git switch:*),Bash(git reset:*),Bash(git clean:*),Bash(git rm:*),Bash(git fetch:*),Bash(git merge:*),Bash(git rebase:*),Bash(git branch:*),Bash(git tag:*),Bash(git stash:*),Bash(git-reap-gone:*),Bash(git-wt-stash:*),Bash(gh pr create:*),Bash(gh pr merge:*),Bash(gh pr comment:*),Bash(gh pr review:*),Bash(gh api:*),Bash(gh-pr-create:*),Bash(gh-pr-edit-body:*),Bash(gh-resolve-thread:*),Bash(gh-reply-thread:*),Bash(gh-automerge:*),Bash(gh-request-approval:*),Bash(gh-issue-file:*),Bash(gh-issue-mark-delegated:*),Bash(gh-issue-group:*),Bash(agent-worktree:*),Bash(agent-stop-bg:*),Bash(agent-spinoff:*),Bash(agent-session:*),Bash(agent-queue:*),Bash(agent-review:*),Bash(agent-review-once:*),Bash(claude-worktree:*),Bash(claude-stop-bg:*),Bash(claude-spinoff:*),Bash(claude-session:*),Bash(claude-queue:*),Bash(claude-review:*),Bash(codex-review:*),Bash(db-query:*)"
+        --disallowedTools "Write,Edit,NotebookEdit,WebFetch,WebSearch,Bash(sed:*),Bash(awk:*),Bash(cp:*),Bash(touch:*),Bash(mkdir:*),Bash(mktemp:*),Bash(xargs:*),Bash(gofmt:*),Bash(uv run ruff format:*),Bash(git add:*),Bash(git commit:*),Bash(git push:*),Bash(git checkout:*),Bash(git switch:*),Bash(git reset:*),Bash(git clean:*),Bash(git rm:*),Bash(git fetch:*),Bash(git merge:*),Bash(git rebase:*),Bash(git branch:*),Bash(git tag:*),Bash(git stash:*),Bash(git-reap-gone:*),Bash(git-wt-stash:*),Bash(gh pr create:*),Bash(gh pr merge:*),Bash(gh pr comment:*),Bash(gh pr review:*),Bash(gh api:*),Bash(gh-pr-create:*),Bash(gh-pr-edit-body:*),Bash(gh-resolve-thread:*),Bash(gh-reply-thread:*),Bash(gh-automerge:*),Bash(gh-request-approval:*),Bash(gh-issue-file:*),Bash(gh-issue-mark-delegated:*),Bash(gh-issue-group:*),Bash(agent-worktree:*),Bash(agent-stop-bg:*),Bash(agent-spinoff:*),Bash(agent-session:*),Bash(agent-queue:*),Bash(agent-review:*),Bash(agent-review-once:*),Bash(claude-worktree:*),Bash(claude-stop-bg:*),Bash(claude-spinoff:*),Bash(claude-session:*),Bash(claude-queue:*),Bash(claude-review:*),Bash(db-query:*)"
       )
     fi
     [ -z "$rmodel" ] || cmd+=(--model "$rmodel")
@@ -473,7 +512,7 @@ run_agent() {
     if [ "$mode" = review ]; then
       agy_ro_settings='{"permissions":{"deny":["write_file(*)","mcp(*)","command(*)"]}}'
     else
-      agy_ro_settings='{"permissions":{"deny":["write_file(*)","mcp(*)","command(sed)","command(awk)","command(cp)","command(touch)","command(mkdir)","command(mktemp)","command(xargs)","command(gofmt)","command(uv run ruff format)","command(git add)","command(git commit)","command(git push)","command(git checkout)","command(git switch)","command(git reset)","command(git clean)","command(git rm)","command(git fetch)","command(git merge)","command(git rebase)","command(git branch)","command(git tag)","command(git stash)","command(git-reap-gone)","command(git-wt-stash)","command(gh pr create)","command(gh pr merge)","command(gh pr comment)","command(gh pr review)","command(gh api)","command(gh-pr-create)","command(gh-pr-edit-body)","command(gh-resolve-thread)","command(gh-reply-thread)","command(gh-automerge)","command(gh-request-approval)","command(gh-issue-file)","command(gh-issue-mark-delegated)","command(gh-issue-group)","command(agent-worktree)","command(agent-stop-bg)","command(agent-spinoff)","command(agent-session)","command(agent-queue)","command(agent-review)","command(agent-review-once)","command(claude-worktree)","command(claude-stop-bg)","command(claude-spinoff)","command(claude-session)","command(claude-queue)","command(claude-review)","command(codex-review)","command(db-query)"]}}'
+      agy_ro_settings='{"permissions":{"deny":["write_file(*)","mcp(*)","command(sed)","command(awk)","command(cp)","command(touch)","command(mkdir)","command(mktemp)","command(xargs)","command(gofmt)","command(uv run ruff format)","command(git add)","command(git commit)","command(git push)","command(git checkout)","command(git switch)","command(git reset)","command(git clean)","command(git rm)","command(git fetch)","command(git merge)","command(git rebase)","command(git branch)","command(git tag)","command(git stash)","command(git-reap-gone)","command(git-wt-stash)","command(gh pr create)","command(gh pr merge)","command(gh pr comment)","command(gh pr review)","command(gh api)","command(gh-pr-create)","command(gh-pr-edit-body)","command(gh-resolve-thread)","command(gh-reply-thread)","command(gh-automerge)","command(gh-request-approval)","command(gh-issue-file)","command(gh-issue-mark-delegated)","command(gh-issue-group)","command(agent-worktree)","command(agent-stop-bg)","command(agent-spinoff)","command(agent-session)","command(agent-queue)","command(agent-review)","command(agent-review-once)","command(claude-worktree)","command(claude-stop-bg)","command(claude-spinoff)","command(claude-session)","command(claude-queue)","command(claude-review)","command(db-query)"]}}'
     fi
     # In a linked worktree the --sandbox cannot see the shared git dir; grant
     # read-only access to it (see lib/agy-git-grants.sh). write_file stays denied.
@@ -664,8 +703,8 @@ case "$subcmd" in
     trap 'rm -rf "$tmp"' EXIT
 
     command -v jq >/dev/null 2>&1 || fail 6 setup "jq is not installed"
-    jq -n -L "$libdir" 'include "codex-review-findings"; empty' \
-      || fail 6 setup "cannot load $libdir/codex-review-findings.jq"
+    jq -n -L "$libdir" 'include "review-findings"; empty' \
+      || fail 6 setup "cannot load $libdir/review-findings.jq"
 
     target_agent="$(agent_resolve_role REVIEW "$explicit_agent")" \
       || fail 6 setup "failed to resolve target agent for REVIEW"
@@ -697,8 +736,8 @@ case "$subcmd" in
          and (.[0] | getpath(["properties", "findings", "items", "properties", "perspective"]) | type) == "object"
       then .[0] | .properties.findings.items.properties.perspective.enum = $ps
       else error("not one object with a findings perspective property") end' \
-      "$libdir/codex-review-schema.json" >"$schema" \
-      || fail 6 setup "cannot build schema from $libdir/codex-review-schema.json"
+      "$libdir/review-findings-schema.json" >"$schema" \
+      || fail 6 setup "cannot build schema from $libdir/review-findings-schema.json"
 
     since_full=""
     if [ "$has_base" = 1 ]; then
@@ -874,7 +913,7 @@ EOF
     run_agent review "$target_agent" "$resolved_model" "$schema" "$tmp/prompt" "$root" "$marker"
 
     if ! jq -e -s -L "$libdir" --argjson ps "$req_json" '
-      include "codex-review-findings";
+      include "review-findings";
       length == 1 and (.[0] | type == "object" and keys == ["findings"] and (.findings | valid_findings($ps)))
     ' "$tmp/payload.json" >/dev/null 2>&1; then
       fail 5 schema "$target_agent review payload does not match findings schema"

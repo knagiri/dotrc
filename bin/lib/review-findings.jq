@@ -1,5 +1,5 @@
-# jq definitions for the findings codex returns (bin/lib/codex-review-schema.json),
-# loaded with `jq -L <this dir> 'include "codex-review-findings"; ...'`.
+# jq definitions for review findings (bin/lib/review-findings-schema.json),
+# loaded with `jq -L <this dir> 'include "review-findings"; ...'`.
 #
 # valid_finding($ps): true iff the input is one finding with exactly the schema's
 #   keys and types (line is a finite integer or null, confidence a finite number)

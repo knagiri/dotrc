@@ -274,7 +274,7 @@ if [ "$rc" -eq 0 ] \
    && ! grep -q '^## Prohibitions' "$tmp/claude.prompt" \
    && grep -q '^BEGIN-DATA-[0-9a-f]\{16\}$' "$tmp/claude.prompt" \
    && ! grep -q 'body' "$gh_log"; then
-  pass "review via claude: resolves opposite+heavy, read-only tools, strips env, omits PR body, emits codex-compatible JSON"
+  pass "review via claude: resolves opposite+heavy, read-only tools, strips env, omits PR body, emits the findings JSON"
 else
   nope "review via claude failed (rc=$rc out=$out err=$err)"
 fi
@@ -691,6 +691,71 @@ if [ "$rc" -eq 5 ] && [ -z "$out" ] && grep -q '^agent-review-once: failure: sch
 else
   nope "review schema check (rc=$rc out=$out err=$err)"
 fi
+
+# Each finding has exactly the schema's keys and types (bin/lib/review-findings.jq).
+good_finding='{"perspective":"pr-test-analyzer","title":"x","detail":"y","severity_label":"HIGH","file":"a.txt","line":1,"confidence":0.5}'
+# review_payload <findings-json> [extra top-level members]: an agy envelope.
+review_payload() { printf '{"status":"SUCCESS","structured_output":{"findings":[%s]%s}}' "$1" "${2:-}"; }
+run_once AGENT_STUB_OUT="$(review_payload "$(jq -c '.line = null' <<<"$good_finding")")" \
+  -- review --agent agy --perspectives pr-test-analyzer 42
+if [ "$rc" -eq 0 ] && jq -e '.findings[0].line == null' <<<"$out" >/dev/null; then
+  pass "review accepts a finding with line null"
+else
+  nope "line null (rc=$rc out=$out err=$err)"
+fi
+for bad in "no perspective|$(jq -c 'del(.perspective)' <<<"$good_finding")|" \
+           "non-integer line|$(jq -c '.line = 1.5' <<<"$good_finding")|" \
+           "string confidence|$(jq -c '.confidence = "0.5"' <<<"$good_finding")|" \
+           "extra finding key|$(jq -c '. + {extra: 1}' <<<"$good_finding")|" \
+           "extra top-level key|$good_finding|,\"extra\":1"; do
+  IFS='|' read -r label finding extra <<<"$bad"
+  run_once AGENT_STUB_OUT="$(review_payload "$finding" "$extra")" \
+    -- review --agent agy --perspectives pr-test-analyzer 42
+  if [ "$rc" -eq 5 ] && [ -z "$out" ] && grep -q '^agent-review-once: failure: schema:' <<<"$err"; then
+    pass "review rejects a payload with $label (exit 5 schema, empty stdout)"
+  else
+    nope "review payload with $label (rc=$rc out=$out err=$err)"
+  fi
+done
+
+# A missing or broken findings lib or schema file stops the run (exit 6 setup)
+# before the agent runs. The copy of bin/ is broken one file at a time.
+brk="$tmp/brk-bin"
+mkdir -p "$brk"
+cp "$bin" "$brk/agent-review-once"
+cp -a "$here/../bin/lib" "$brk/lib"
+bin_orig="$bin"; bin="$brk/agent-review-once"
+argv_file="$tmp/brk.argv"
+# brk_case <label> <file-under-lib> <content|-> : "-" removes the file.
+brk_case() {
+  if [ "$3" = - ]; then rm -f "$brk/lib/$2"; else printf '%s' "$3" >"$brk/lib/$2"; fi
+  rm -f "$argv_file"
+  run_once AGENT_STUB_ARGV="$argv_file" AGENT_STUB_OUT="$agy_review_ok" \
+    -- review --agent agy --perspectives pr-test-analyzer 42
+  if [ "$rc" -eq 6 ] && [ -z "$out" ] && [ ! -e "$argv_file" ] \
+    && grep -q "^agent-review-once: failure: setup: .*$2" <<<"$err"; then
+    pass "$1 exits 6 (setup) without running the agent"
+  else
+    nope "$1 (rc=$rc out=$out argv=$([ -e "$argv_file" ] && echo ran) err=$err)"
+  fi
+  cp "$here/../bin/lib/$2" "$brk/lib/$2"
+}
+# Control: the intact copy reviews, and the agent stub records its argv.
+rm -f "$argv_file"
+run_once AGENT_STUB_ARGV="$argv_file" AGENT_STUB_OUT="$agy_review_ok" \
+  -- review --agent agy --perspectives pr-test-analyzer 42
+if [ "$rc" -eq 0 ] && [ -s "$argv_file" ]; then
+  pass "control: the intact copy of bin/ runs the agent"
+else
+  nope "control: intact copy (rc=$rc err=$err)"
+fi
+brk_case "a missing review-findings.jq" review-findings.jq -
+brk_case "a review-findings.jq that does not compile" review-findings.jq 'def valid_finding: (;'
+brk_case "a missing review-findings-schema.json" review-findings-schema.json -
+for bad_schema in '' '{}{}' '{}'; do
+  brk_case "schema file '$bad_schema'" review-findings-schema.json "$bad_schema"
+done
+bin="$bin_orig"
 
 bad_so='{"status":"SUCCESS","structured_output":{"root_cause":{"hypothesis":"h","evidence":[]},"next_steps":[],"session_health":{"verdict":"maybe","reason":"r","signals":[]}}}'
 run_once AGENT_STUB_OUT="$bad_so" -- second-opinion --agent agy "$brief"
