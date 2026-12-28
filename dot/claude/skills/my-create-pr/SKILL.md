@@ -1,7 +1,7 @@
 ---
 name: my-create-pr
 description: コンテキストに基づいた説明付きで GitHub Pull Request を作成する
-allowed-tools: Bash(git status *), Bash(git diff *), Bash(git log *), Bash(git rev-parse *), Bash(git fetch origin *), Bash(git push *), Bash(git ls-files *), Bash(gh repo view *), Bash(gh-pr-create *), Bash(node_modules/.bin/textlint *), Bash(echo *), Read, Write, Glob, Grep, AskUserQuestion
+allowed-tools: Bash(git status *), Bash(git diff *), Bash(git log *), Bash(git rev-parse *), Bash(git fetch origin *), Bash(review-push *), Bash(git ls-files *), Bash(gh repo view *), Bash(gh-pr-create *), Bash(node_modules/.bin/textlint *), Bash(echo *), Read, Write, Glob, Grep, AskUserQuestion
 ---
 
 ## Pre-fetched context

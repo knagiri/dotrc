@@ -7,7 +7,7 @@
 | ラッパー | 使い方の正典 |
 |---|---|
 | `gh-pr-comments` / `gh-pr-checks` / `gh-pr-create` / `gh-pr-edit-body` | `dot/claude/rules/gh-commands.md` §1 |
-| `gh-await-reviews` / `gh-list-threads` / `gh-resolve-thread` / `gh-reply-thread` | `dot/claude/skills/pr-review-loop/SKILL.md`「使うラッパー」 |
+| `gh-await-reviews` / `gh-list-threads` / `gh-resolve-thread` / `gh-reply-thread` | 各ラッパーのヘッダ（agent が手順の中で直接呼ぶのは `gh-list-threads` だけで、ほかは `bin/review-pr-state` と `bin/review-dispose` が呼ぶ） |
 | `gh-automerge <PR> [<SHA>]` | `dot/claude/skills/pr-automerge/SKILL.md`「`gh-automerge` の契約」 |
 | `gh-automerge --disable <PR>` | `dot/claude/skills/implement-and-review/SKILL.md` 手順 4 |
 | `gh-request-approval <PR> <SHA>` / `gh-request-approval --enabled` / `gh-request-approval --preview <SHA>` | `bin/gh-request-approval` のヘッダ（下の「`gh-request-approval`」） |
@@ -28,8 +28,8 @@ allowlist にどう載せるかは `dot/claude/rules/claude-settings.md`「gh �
 
 ## grant を最小化するためにラッパーを置く
 
-自律的な review→merge ループ（`pr-review-loop` / `pr-automerge`）のレビュー役・修正役は、信頼できない
-PR コメントを読んで自律実行する。raw な `gh pr merge *` / `gh api graphql *` / `gh pr edit *` を
+自律的な review→merge の流れ（`local-review-loop` → `pr-bot-review` → `pr-automerge`）では、レビュー役が信頼できない
+PR コメントを読み、その仕分けをもとに修正・push・PR 上の処置が自律実行される。raw な `gh pr merge *` / `gh api graphql *` / `gh pr edit *` を
 allow すると、prompt injection 1 つで任意の mutation・protection バイパス・PR の書き換えに届く。
 そこで操作を 1 種類に固定したラッパーだけを allow する。
 
