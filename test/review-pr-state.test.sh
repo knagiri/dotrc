@@ -842,6 +842,18 @@ suite() {
   next
   if [ "$rc" -eq 0 ] && [ "$action" = converged ]; then pass lagging_checks_read_again
   else nope "lagging_checks_read_again rc=$rc out=$out err=$(cat "$tmp/err")"; fi
+  # checks that stay behind the head, with a push record of the head whose time is empty,
+  # missing or not a string: exit 3 (date -d "" would read as today 0:00 UTC)
+  for pt in '{"head":"@H2@","time":""}' '{"head":"@H2@"}' '{"head":"@H2@","time":5}'; do
+    reset; git -C "$repo" commit -q --allow-empty -m pushed; H2="$(git -C "$repo" rev-parse HEAD)"
+    printf '%s\n' "$H2" >"$fix/head"; set_local_record "$H2"; printf '%s\n' "$H2" >"$(in_repo rl_waited_head_path)"
+    printf '%s\n' "$H1" >"$fix/checks-sha"
+    printf '%s\n' "${pt//@H2@/$H2}" >"$(state_dir)/push.json"
+    next
+    rm -f "$fix/checks-sha"
+    if [ "$rc" -eq 3 ] && [ -z "$out" ] && grep -q 'bad time in' "$tmp/err"; then pass "checks_lag_bad_push_time_fails [$pt]"
+    else nope "checks_lag_bad_push_time_fails [$pt] rc=$rc out=$out err=$(cat "$tmp/err")"; fi
+  done
   # a lagging head does not use up the reads of UNKNOWN (3 lagging reads, then 4 UNKNOWN
   # reads of the real head, then MERGEABLE: 8 reads; counted together it would stop at 5)
   reset; git -C "$repo" commit -q --allow-empty -m pushed; H2="$(git -C "$repo" rev-parse HEAD)"
@@ -947,7 +959,7 @@ mutants_report() {
 try_mutant() { local n="$1"; shift; mutant_start "$n" review-pr-state "$@"; }
 mutant_start control review-pr-state
 try_mutant waited_head_ignored -e 's/if \[ "\$waited" != "\$head" \] \\/if true \\/'
-try_mutant since_for_any_head -e "s#'select(.head == \$h and (.time#'select((.time#"
+try_mutant since_for_any_head -e "s#'select(.head == \$h) | .time#'select(true) | .time#"
 try_mutant wait_not_waited_again -e 's/and .last.action == "wait"/and false/'
 try_mutant same_head_always_waited -e 's/and .last.action == "wait"/and true/'
 try_mutant wait_of_other_head_counts -e 's/and .last.head == \$h and .last.action == "wait"/and .last.action == "wait"/'
@@ -960,7 +972,8 @@ try_mutant ci_cap_not_from_push -e 's/if \[ -n "\$since" \]; then$/if false; the
 try_mutant real_clock_not_epoch -e 's/else date -u +%s; fi/else date -u +%S; fi/'
 try_mutant bad_push_record_ignored -e 's/ || die 3 "\$dir\/push.json is not a push record"$//'
 try_mutant bad_push_time_ignored -e 's/ || die 3 "bad time in \$dir\/push.json: \$since"$//'
-try_mutant wait_start_not_saved -e '/^  mark_wait "\$head" "\$wait_began"$/{N;d;}'
+try_mutant push_time_empty_accepted -e 's/if type == "string" and length > 0 then . else error("bad time") end/if type == "string" then . else error("bad time") end/'
+try_mutant wait_start_not_saved-e '/^  mark_wait "\$head" "\$wait_began"$/{N;d;}'
 try_mutant wait_start_not_marked_for_new_head -e '/^  mark_wait "\$aw_head" "\$wait_began"$/d'
 try_mutant cut_wait_without_open -e 's/and .await.ci == "timed_out" and (.await.open \/\/ 0) > 0/and .await.ci == "timed_out"/'
 try_mutant ci_timeout_fixed -e 's/^ci_timeout="\$(num_env REVIEW_PR_CI_TIMEOUT 3600)"$/ci_timeout=3600/'

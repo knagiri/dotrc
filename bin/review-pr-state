@@ -270,8 +270,12 @@ mark_wait() {
 # $push_rec is push.json, read and checked once below.
 push_time() {
   [ -n "$push_rec" ] || return 0
+  # A record of $head whose time is not a non-empty string is an error (the same
+  # standard as lag_check): date -u -d "" reads as today 0:00 UTC and would move
+  # the start of the CI cap without a sign.
   jq -r --arg h "$head" \
-    'select(.head == $h and (.time | type) == "string") | .time' <<<"$push_rec"
+    'select(.head == $h) | .time | if type == "string" and length > 0 then . else error("bad time") end' \
+    <<<"$push_rec" 2>/dev/null || die 3 "bad time in $dir/push.json"
 }
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/review-pr-state.XXXXXX")" || die 1 "mktemp failed"
