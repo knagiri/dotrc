@@ -15,6 +15,14 @@ set -euo pipefail
 # local review converged on but pr-bot-review has not waited for is not
 # distinguishable from "nothing arrived" otherwise.
 #
+# Apart from the record, an unresolved thread that is a person's to answer
+# (rp_human_threads in bin/lib/review-pr.sh, the same function and argument
+# bin/review-pr-state stops on) fails the check. last_seen alone lets one
+# through: a thread a person opened before the record was written is part of
+# the record's last_seen, so the comparison matches, and a person's thread must
+# not reach auto-merge unanswered. A person's review or comment outside a thread does not
+# fail it. Thread bodies are not read.
+#
 # last_seen is the latest time of a review or a comment someone other than the
 # PR's author wrote, leaving out approvals without an inline comment
 # (bin/lib/review-pr.sh, rp_last_seen); commit status times are not part of it.
@@ -33,8 +41,9 @@ set -euo pipefail
 # Exit codes (check):
 #   0  they match
 #   3  there is no usable record (missing, unreadable, or a detached HEAD)
-#   4  the record does not match; the reasons say which of pr/head/base/last_seen
-#   1  bad usage, or the PR / its comments could not be read
+#   4  the record does not match (the reasons say which of pr/head/base/last_seen),
+#      or a person's unresolved thread is left (with a usable record)
+#   1  bad usage, or the PR / its comments / its threads could not be read
 # stdout is always one JSON object once the PR was read:
 #   {ok, reasons: [...], pr, head, base, last_seen, approve_gate}
 # The values are those of now, approve_gate is
@@ -48,7 +57,10 @@ set -euo pipefail
 # gh-automerge); on both autoMergeRequest is null afterwards, so state is read
 # first. Exit 0, or 1 when the PR cannot be read.
 #
-# Sibling wrappers are called from $REVIEW_WRAPPER_DIR (default: the directory
+# A person's unresolved thread is also a reason when there is no usable record
+# (exit 3 stays).
+#
+# Sibling wrappers (gh-pr-comments, gh-list-threads) are called from $REVIEW_WRAPPER_DIR (default: the directory
 # of this script). gh goes through gh_mise (bin/lib/gh-mise.sh).
 #
 # Usage: review-merge-check <PR-number>
@@ -93,6 +105,8 @@ author="$(jq -er '.author.login' <<<"$view")" || die "PR $pr has no author"
 wrapper_dir="${REVIEW_WRAPPER_DIR:-$here}"
 comments="$("$wrapper_dir/gh-pr-comments" "$pr")" || die "cannot read the comments of PR $pr"
 last_seen="$(rp_last_seen "$author" <<<"$comments")" || exit 1
+threads="$("$wrapper_dir/gh-list-threads" "$pr")" || die "cannot read the threads of PR $pr"
+people="$(rp_human_threads "$author" <<<"$threads")" || exit 1
 
 reasons='[]'
 rc=0
@@ -111,6 +125,10 @@ else
       (if .last_seen != $ls then "last_seen moved: record \(.last_seen), now \($ls)" else empty end) ]
   ' <<<"$record")" || die "cannot compare with the record"
   [ "$reasons" = '[]' ] || rc=4
+fi
+if [ "$people" -gt 0 ]; then
+  reasons="$(jq -c --arg r "a person's unresolved thread is left ($people)" '. + [$r]' <<<"$reasons")"
+  [ "$rc" -ne 0 ] || rc=4
 fi
 
 jq -n --argjson reasons "$reasons" --arg pr "$pr" --arg head "$head" --arg base "$base" \

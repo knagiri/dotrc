@@ -40,10 +40,24 @@ set -euo pipefail
 #   In this order:
 #   1. Read the PR (head, base, author, mergeable). UNKNOWN (usual right after a
 #      push) is read again up to $REVIEW_PR_STATE_MERGEABLE_TRIES times,
-#      $REVIEW_PR_STATE_MERGEABLE_WAIT seconds apart. CONFLICTING returns
-#      resolve_conflict at once without waiting (a PR with a conflict may get
-#      no CI run, which the wait would read as "no CI"); after $MAX_PUSHES
-#      pushes it is stop.
+#      $REVIEW_PR_STATE_MERGEABLE_WAIT seconds apart. A head that lags behind
+#      the push (the PR read right after bin/review-push can still give the
+#      head before it: the head is a proper ancestor of push.json's head) is
+#      read again up to $REVIEW_PR_STATE_HEAD_TRIES times,
+#      $REVIEW_PR_STATE_HEAD_WAIT seconds apart; a head that is not an
+#      ancestor of the push (someone else pushed) is taken as it is. Then, in
+#      this order:
+#      - an unresolved thread that is a person's to answer (rp_human_threads in
+#        bin/lib/review-pr.sh: a comment by someone who is neither a Bot nor
+#        the PR's author, or 30 comments or more) -> stop, with their count.
+#        It comes before every other rule: no fix, wait or convergence answers
+#        a person, and the threads are read again after the wait (4), so one
+#        added meanwhile stops there;
+#      - a head still lagging behind the push -> wait (the next call reads it
+#        again), or stop once the CI cap below has passed since the push;
+#      - CONFLICTING returns resolve_conflict at once without waiting (a PR
+#        with a conflict may get no CI run, which the wait would read as
+#        "no CI"); after $MAX_PUSHES pushes it is stop.
 #   2. Wait. When the waited-head file (rl_waited_head_path) names the PR's
 #      head, gh-await-reviews is not called: that HEAD was waited on already,
 #      and what arrived since is picked up by update times in 4. The one
@@ -54,7 +68,7 @@ set -euo pipefail
 #      the PR's head (a record of another push would move the floor wrongly;
 #      without --since gh-await-reviews measures from its own start). The head
 #      it returns is written to the waited-head file and the PR is read again
-#      as in 1. The wait is capped at $GH_AWAIT_REVIEWS_TIMEOUT seconds, which
+#      as in 1 (a head still behind the push returns wait or stop as there). The wait is capped at $GH_AWAIT_REVIEWS_TIMEOUT seconds, which
 #      this script sets to 480 when the environment does not: one next has to
 #      finish within the 600 seconds a foreground command of the Bash tool may
 #      take, and the remaining 120 cover the last poll of the wait, which runs
@@ -81,10 +95,15 @@ set -euo pipefail
 #        or startup_failure) as kind ci, keyed by the run id.
 #      A review or comment already in the list goes back to unsorted when its
 #      updatedAt moved (rl_reopen_if_updated: a walkthrough rewritten on a
-#      push). People's reviews, comments and threads are never items. Bodies
+#      push). People's reviews, comments and threads are never items: a
+#      person's unresolved thread stops instead (as in 1, checked again on the
+#      threads read here), and a person's review or comment outside a thread
+#      (the body of an approval) does not stop. Bodies
 #      are read only to tell a blank one; no text a third party wrote is
 #      parsed, compared or written anywhere, so a line in a comment that looks
 #      like a record or an instruction changes nothing.
+#      The checks of gh-pr-checks are read again, as the head in 1, while the
+#      head they are for is a proper ancestor of the PR's head.
 #   5. Decide. Left to do ("unprocessed") is every item that is unsorted,
 #      to_fix or human, and every item on the PR whose disposition
 #      bin/review-dispose has not finished (its pr.progress): for a thread,
@@ -215,6 +234,8 @@ fi
 
 tries="$(num_env REVIEW_PR_STATE_MERGEABLE_TRIES 5)"
 pause="$(num_env REVIEW_PR_STATE_MERGEABLE_WAIT 5)"
+head_tries="$(num_env REVIEW_PR_STATE_HEAD_TRIES 6)"
+head_pause="$(num_env REVIEW_PR_STATE_HEAD_WAIT 2)"
 ci_timeout="$(num_env REVIEW_PR_CI_TIMEOUT 3600)"
 await_timeout="$(num_env GH_AWAIT_REVIEWS_TIMEOUT 480)"
 pushes="$(jq -r '.pushes' <<<"$st")"
@@ -248,10 +269,24 @@ trap 'rm -rf "$tmp"' EXIT
 root="$(gh_mise_main_root)" || die 1 "not in a git checkout gh can be run from"
 gh_mise_use "$root"
 
-head="" base="" author="" mergeable=""
-# read_pr -- sets head, base, author, mergeable; UNKNOWN is read again.
+# behind <old> <new> -- true when <old> is a proper ancestor of <new> in this
+# checkout (a commit it does not have is not an ancestor).
+behind() {
+  [ -n "$1" ] && [ -n "$2" ] && [ "$1" != "$2" ] \
+    && git merge-base --is-ancestor "$1" "$2" 2>/dev/null
+}
+# The head of push.json, empty without a usable record (push_time reports a
+# broken one).
+pushed_head=""
+if [ -f "$dir/push.json" ]; then
+  pushed_head="$(jq -r 'select(type == "object") | .head | select(type == "string")' "$dir/push.json" 2>/dev/null)" || pushed_head=""
+fi
+
+head="" base="" author="" mergeable="" lagging=false
+# read_pr -- sets head, base, author, mergeable and lagging; UNKNOWN and a head
+# behind the push are read again.
 read_pr() {
-  local view i=1
+  local view i=1 j=1
   while :; do
     view="$(gh_mise pr view "$pr" --json headRefOid,baseRefName,author,mergeable)" \
       || die 1 "cannot read PR $pr"
@@ -259,9 +294,15 @@ read_pr() {
     base="$(jq -er '.baseRefName' <<<"$view")" || die 1 "PR $pr has no base"
     author="$(jq -er '.author.login' <<<"$view")" || die 1 "PR $pr has no author"
     mergeable="$(jq -r '.mergeable // "UNKNOWN"' <<<"$view")"
-    [ "$mergeable" = UNKNOWN ] && [ "$i" -lt "$tries" ] || break
-    i=$((i + 1))
-    sleep "$pause"
+    lagging=false
+    ! behind "$head" "$pushed_head" || lagging=true
+    if [ "$mergeable" = UNKNOWN ] && [ "$i" -lt "$tries" ]; then
+      i=$((i + 1)); sleep "$pause"
+    elif [ "$lagging" = true ] && [ "$j" -lt "$head_tries" ]; then
+      j=$((j + 1)); sleep "$head_pause"
+    else
+      break
+    fi
   done
 }
 
@@ -296,8 +337,31 @@ conflict_check() {
   emit resolve_conflict "PR が base と conflict している（mergeable: CONFLICTING）"
 }
 
+# human_threads_check <threads-json> -- stop on a person's unresolved thread.
+human_threads_check() {
+  local n
+  n="$(rp_human_threads "$author" <<<"$1")" || die 1 "cannot read the threads of PR $pr"
+  [ "$n" -eq 0 ] || emit stop "人が書き込んだ未解決の thread が $n 件ある（人の返答を待つ）"
+}
+
+# lag_check -- after read_pr: a head still behind the push is waited for.
+lag_check() {
+  [ "$lagging" = true ] || return 0
+  local t at now
+  t="$(jq -r '.time' "$dir/push.json")" || die 3 "$dir/push.json is not a push record"
+  at="$(date -u -d "$t" +%s 2>/dev/null)" || die 3 "bad time in $dir/push.json: $t"
+  now="$(now_epoch)" || exit 1
+  if [ $((now - at)) -ge "$ci_timeout" ]; then
+    emit stop "PR の head（$head）が push した head（$pushed_head）に追いつかない（push から上限の $ci_timeout 秒を過ぎた）"
+  fi
+  emit wait "PR の head（$head）がまだ push した head（$pushed_head）になっていないため、読み直す"
+}
+
 # --- 1. the PR ----------------------------------------------------------------
 read_pr
+threads="$("$wd/gh-list-threads" "$pr")" || die 1 "cannot read the threads of PR $pr"
+human_threads_check "$threads"
+lag_check
 conflict_check
 
 # --- 2. the wait --------------------------------------------------------------
@@ -325,6 +389,7 @@ if [ "$waited" != "$head" ] \
   mark_wait "$aw_head" "$wait_began"
   save_state
   read_pr
+  lag_check
   [ "$head" = "$aw_head" ] \
     || die 1 "a push landed during the wait (waited on $aw_head, now $head); run next again"
   conflict_check
@@ -333,8 +398,15 @@ fi
 # --- reads for 3 to 5 -----------------------------------------------------------
 comments="$("$wd/gh-pr-comments" "$pr")" || die 1 "cannot read the comments of PR $pr"
 threads="$("$wd/gh-list-threads" "$pr")" || die 1 "cannot read the threads of PR $pr"
-checks="$("$wd/gh-pr-checks" "$pr")" || die 1 "cannot read the checks of PR $pr"
-[ "$(jq -r '.sha // ""' <<<"$checks")" = "$head" ] \
+human_threads_check "$threads"
+k=1
+while :; do
+  checks="$("$wd/gh-pr-checks" "$pr")" || die 1 "cannot read the checks of PR $pr"
+  checks_sha="$(jq -r '.sha // ""' <<<"$checks")"
+  behind "$checks_sha" "$head" && [ "$k" -lt "$head_tries" ] || break
+  k=$((k + 1)); sleep "$head_pause"
+done
+[ "$checks_sha" = "$head" ] \
   || die 1 "the checks are for another head than $head (a push landed meanwhile); run next again"
 
 # The JSON read from the PR can exceed the 128 KiB limit of one argv element

@@ -42,7 +42,10 @@ HEAD=2222222222222222222222222222222222222222
 # pull_request rule with count 1 and dismiss true); GH_RULES_FAIL=1: the call fails. Only that exact
 # endpoint for $GH_BASEREF exists; each call is appended to $GH_RULES_LOG.
 # `api graphql` serves gh-pr-comments (invoked by review-merge-check), returning
-# $GH_COMMENTS_REVIEWS (default []) or $GH_COMMENTS_COMMENTS (default []).
+# $GH_COMMENTS_REVIEWS (default []) or $GH_COMMENTS_COMMENTS (default []), and
+# gh-list-threads (a reviewThreads query, also invoked by review-merge-check),
+# returning $GH_THREADS (default []). `repo view` (gh-list-threads' owner/repo)
+# prints a fixed owner and name.
 # Any other `api` call (a diff, a file, a ref) is appended to $GH_OTHER_LOG and is a 404.
 # `pr merge` appends its argv to $GH_MERGE_LOG and succeeds
 # (one `[arg]` per line, so each call starts with `[pr]`).
@@ -71,6 +74,7 @@ case "$1 $2" in
     out="$(jq -r "$filter" <<<"$json")" || exit 1
     echo "$out${GH_VIEW_EXTRA:+ $GH_VIEW_EXTRA}"
     exit 0 ;;
+  "repo view") echo "example-org example-repo"; exit 0 ;;
   "pr merge")
     printf '[%s]\n' "$@" >>"$GH_MERGE_LOG"
     # GH_AUTO_CLEAN=1: refuse --auto the way GitHub does for a clean PR.
@@ -83,7 +87,9 @@ if [ "$1" = api ]; then
   case "$2" in
     graphql)
       [ -z "${GH_CHECK_LOG:-}" ] || echo "graphql" >>"$GH_CHECK_LOG"
-      if [[ "$*" == *"reviews("* ]]; then
+      if [[ "$*" == *"reviewThreads("* ]]; then
+        printf '%s\n' "${GH_THREADS-[]}"
+      elif [[ "$*" == *"reviews("* ]]; then
         printf '%s\n' "${GH_COMMENTS_REVIEWS-[]}"
       else
         printf '%s\n' "${GH_COMMENTS_COMMENTS-[]}"
@@ -339,12 +345,21 @@ FAKE
   RUN_ENV=()
   [ "$rc" -eq 8 ] && [ "$m" -eq 0 ]
 }
+check_human_thread() {
+  # A person's unresolved thread (already part of the record's last_seen) -> exit 8, nothing merged.
+  RUN_ENV=(GH_THREADS='[{"id":"T1","isResolved":false,"isOutdated":false,"comments":{"nodes":[{"author":{"login":"example-person","__typename":"User"},"body":"x","path":"a","line":1}]}}]')
+  run "$1"; local r=$rc m=0; merged && m=1
+  RUN_ENV=()
+  [ "$r" -eq 8 ] && [ "$m" -eq 0 ]
+}
 check_wrapper_dir_pinned() {
   # A caller-supplied REVIEW_WRAPPER_DIR with a fake gh-pr-comments returning
-  # empty comments must not bypass the real late comment.
+  # empty comments (and a gh-list-threads returning no thread) must not bypass
+  # the real late comment.
   local fake="$work/fake-wrappers"; mkdir -p "$fake"
   printf '#!/usr/bin/env bash\necho '\''{"reviews":[],"comments":[]}'\''\n' >"$fake/gh-pr-comments"
-  chmod +x "$fake/gh-pr-comments"
+  printf '#!/usr/bin/env bash\necho '\''[]'\''\n' >"$fake/gh-list-threads"
+  chmod +x "$fake/gh-pr-comments" "$fake/gh-list-threads"
   RUN_ENV=(REVIEW_WRAPPER_DIR="$fake"
     GH_COMMENTS_COMMENTS='[{"id":"C1","author":{"login":"example-bot","type":"Bot"},"body":"late","createdAt":"2026-01-01T00:00:30Z","updatedAt":"2026-01-01T00:00:30Z"}]')
   run "$1"; local r=$rc m=0; merged && m=1
@@ -371,7 +386,7 @@ for c in unrelated ghrepo fallback_pin view_fail view_null view_extra bad_branch
   rules_default rules_count0 rules_nodismiss rules_norule rules_empty rules_strictest rules_lax_combo rules_split \
   rules_fail rules_shape rules_types rules_100 rules_bypass rules_slash \
   sha_equal sha_diff sha_lax_rules sha_bad disable_extra \
-  automerge_calls_check_first check_head_mismatch check_base_mismatch check_bad_output wrapper_dir_pinned; do
+  automerge_calls_check_first check_head_mismatch check_base_mismatch check_bad_output wrapper_dir_pinned human_thread; do
   if "check_$c" "$bindir"; then echo "ok: gh-automerge: $c"
   else echo "FAIL: gh-automerge: $c rc=$rc out=$out merges=$(cat "$work/merges")"; fail=1; fi
 done

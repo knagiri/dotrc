@@ -26,6 +26,10 @@ merge 前の照合は、PR の今の head と base が、独立したレビュ�
 `local-review-loop` を通さない限り merge へ進まない。収束の記録より後に、PR の author 以外の review やコメント
 （行コメントの無い approve は除く）が届いていないこと（`last_seen`）も求める。
 
+人が書き込んだ未解決の thread が残っている PR は、`pr-bot-review` が停止し、merge 前の照合も通さない。bot の指摘と
+違い、人の指摘は一覧に載せて仕分けず、人の返答を待つ。`last_seen` だけでは、収束の記録より前に付いた人の thread が
+記録の値に含まれて照合を通る。thread にならない人の review やコメント（approve に添えた本文等）では止めない。
+
 review と merge は別の skill に分ける。grant の変更を含む PR のように merge を見送る理由があっても、review は
 必要だからである。
 
