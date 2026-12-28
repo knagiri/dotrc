@@ -30,7 +30,7 @@ allowed-tools: Read, Grep, Glob
    review-pr-state next <PR>
    ```
 
-   非 0 で終了したら停止し、stderr の内容を最終メッセージで報告する。
+   Bash ツールの timeout は 600000 ミリ秒を指定する（`next` は CI と bot を待つため既定の 120 秒を超える。600 秒に収まる根拠は `bin/review-pr-state` のヘッダにある）。非 0 で終了したら停止し、stderr の内容を最終メッセージで報告する。
 
 2. **`action` に従った処理**: 処理が終わったら手順 1 へ戻る。
 
