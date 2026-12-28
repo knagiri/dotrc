@@ -1,18 +1,18 @@
 # 専門レビューの codex 並走
 
-> **現在の状態**: `pr-review-loop` からの既定並走は終了し、現在は `--since <sha>` 指定時の増分範囲計算
-> （`codex-review --new-dir` / `--increment`）のみ `pr-review-loop` から呼び出している。`bin/codex-review` /
-> `bin/codex-review-tally` 本体は残置しており、以下はその設計仕様である。
+> **現在の状態**: 今の review の流れ（[review-flow.md](review-flow.md)）は `bin/codex-review` も
+> `bin/codex-review-tally` も呼ばない。専門レビューとその増分範囲の計算は `bin/review-specialist` と
+> `bin/agent-review-once` が持つ。`codex-review-tally` が読む verdict（`findings_to_fix` / `findings_gated`）を
+> 出力するレビュー役も今の流れには無い。2 本の本体は残してあり、以下は並走させていたときの設計仕様である。
 
-`pr-review-loop` の 1 巡目の専門レビュー（手順 2.a-0.5）で、pr-review-toolkit の agent と同じ観点の
+PR のレビューの繰り返しのうち、レビュー 1 回目の前に回す専門レビューで、pr-review-toolkit の agent と同じ観点の
 codex レビューを並走させ、レビュー役がどちらの指摘を採用したかをローカルのログに貯める仕組みの設計。
-増分範囲計算の呼び出しは `dot/claude/skills/pr-review-loop/SKILL.md` 手順 2.a-0.5、各コマンドの契約（入力・出力・
-終了コード）は `bin/codex-review` と `bin/codex-review-tally` のヘッダが正典である。
+各コマンドの契約（入力・出力・終了コード）は `bin/codex-review` と `bin/codex-review-tally` のヘッダが正典である。
 
 ## 目的
 
-`pr-review-loop` の token 消費の一部を Claude の利用枠から codex（ChatGPT プラン）へ分散させたい。
-委譲 session の実測では、1 巡目の専門レビュー（toolkit の agent はすべて opus）が全体の約 10〜40% を
+review の token 消費の一部を Claude の利用枠から codex（ChatGPT プラン）へ分散させたい。
+委譲 session の実測では、専門レビュー（toolkit の agent はすべて opus）が全体の約 10〜40% を
 占める。ただし置き換えてレビューが劣化するなら採らない。そこで今は codex を toolkit と**並走**させ、
 置き換えたときに何を失い何を得るかのデータを貯める。toolkit 側を外すかはデータを見て人間が判断し、
 別 PR で行う。レビュー役・修正役の codex 化は対象外である。
@@ -42,9 +42,9 @@ codex 内部の multi-agent で観点を分ける案は、`--ephemeral` 下で s
 `--ephemeral` を外すと rollout の後片付けが要り、subagent の出力にスキーマも強制できない。得るものが
 Claude 側の Bash 呼び出し数本の削減だけなので採らない。
 
-既存 PR に修正を積んで loop を回し直すとき（`pr-review-loop` に `--since <sha>` が渡されたとき）は、
+既存 PR に修正を積んでレビューし直すとき（`--since <sha>` が渡されたとき）は、
 toolkit も codex も範囲を「`<sha>` の後に PR が足した分」に絞る。前の周回でレビュー済みの部分に全観点を
-掛け直すと、修正を積むたびに codex の枠を 1 巡目と同じだけ消費するため。増分の外への影響は PR 全体を
+掛け直すと、修正を積むたびに codex の枠を PR 全体のレビューと同じだけ消費するため。増分の外への影響は PR 全体を
 見るレビュー役が拾う。
 増分は `git diff <sha> <head>` ではない。再委譲は base を PR へ merge するので、その diff には base 側の
 無関係な変更が混ざり、PR 全体より大きくなりうる。増分は `<sha>` に今回取り込んだ base を merge した
@@ -190,7 +190,7 @@ stderr に出して `/tmp` に作る。未設定なら黙って `/tmp` に作る
 
 ## 比較の数え方
 
-`codex-review-tally` は 1 巡目のレビュー verdict から、採用された指摘（`findings_to_fix` の全件と、
+`codex-review-tally` はレビュー 1 回目の verdict から、採用された指摘（`findings_to_fix` の全件と、
 `findings_gated` のうち `blocker: true` のもの）を `source` の出所で分ける。レビュー役には、toolkit と
 codex が同じ問題を指摘したら 1 項目にまとめて `source` に両方を書かせる。この指示は比較を `source`
 から数えるためのもので、比較を行わない構成では不要になる。
@@ -251,8 +251,8 @@ record には範囲（`codex_scope`。`--since` 付きなら `incremental`、無
 戻す（`codex-review` から負けた版を消す）ことで畳む。採用件数で `scoped` が劣らず、消費や枠切れが
 減っていれば `scoped` を残す。
 
-ログは `${XDG_STATE_HOME:-$HOME/.local/state}/codex-review/compare.jsonl` に、`pr-review-loop` の
-1 巡目 1 回につき 1 行で追記する（同じ PR を再実行すれば行が増える）。`codex-review-tally --summary` は
+ログは `${XDG_STATE_HOME:-$HOME/.local/state}/codex-review/compare.jsonl` に、
+`codex-review-tally` の 1 回の実行につき 1 行で追記する（同じ PR を再実行すれば行が増える）。`codex-review-tally --summary` は
 行数 `records` と PR の一意数 `prs` を分けて集計する。repo の外のローカルファイルなので業務 repo の名前を
 含みうる。tracked ファイル・PR 本文へは写さない。
 
@@ -260,4 +260,4 @@ record には範囲（`codex_scope`。`--since` 付きなら `incremental`、無
 
 opt-in の仕組みは持たず、codex が使える環境ではどの repo でも並走する。業務 repo のコードを codex に
 送ってよいことを前提にしている。codex が無い・未ログインの環境では全観点が失敗として扱われ、
-toolkit だけのレビューとして従来どおり進む。並走の失敗は収束条件にもイテレーション上限にも数えない。
+toolkit だけのレビューとして従来どおり進む。並走の失敗は収束条件にもレビュー回数の上限にも数えない。

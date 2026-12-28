@@ -170,7 +170,6 @@
       "Skill(harness-from-retrospective)",
       "Skill(design-from-observations)",
       "Skill(implement-and-review)",
-      "Skill(pr-review-loop)",
       "Skill(local-review-loop)",
       "Skill(pr-bot-review)",
       "Skill(pr-automerge)",

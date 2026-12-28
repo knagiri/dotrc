@@ -25,7 +25,6 @@ SKILL_DEFAULT_MAX=20480  # 20 KB default per SKILL.md
 
 skill_limit_for() {
   case "$1" in
-    pr-review-loop)       echo 46080 ;; # 45 KB
     delegate-to-worktree) echo 30720 ;; # 30 KB
     pr-automerge)         echo 20480 ;; # 20 KB
     implement-and-review) echo 15360 ;; # 15 KB

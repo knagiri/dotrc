@@ -32,10 +32,11 @@ sh -c 'exit 0' & dead=$!; wait "$dead"
 export LC_ALL=C
 
 # Each case below that waits out the 5 s limit runs in the background, in its
-# own subshell, and writes "<rc>" to $tmp/<name>.rc and stderr to $tmp/<name>.err.
+# own subshell, and writes "<rc>" to $tmp/<name>.rc, stderr to $tmp/<name>.err and
+# the elapsed whole seconds to $tmp/<name>.secs.
 bg() { # <name> <function> <args...>
   local name="$1"; shift
-  ( "$@" 2>"$tmp/$name.err"; echo $? >"$tmp/$name.rc" ) &
+  ( start=$SECONDS; "$@" 2>"$tmp/$name.err"; echo $? >"$tmp/$name.rc"; echo $((SECONDS - start)) >"$tmp/$name.secs" ) &
   bgpids+=($!)
 }
 bgpids=()
@@ -132,6 +133,8 @@ done
 check "an empty pid file is left as it was" test ! -s "$tmp/bad2/pid"
 check "a missing pid file: acquire gives up with exit 1" test "$(cat "$tmp/nopid.rc")" = 1
 check "a missing pid file: the dir is left" test -d "$tmp/nopid"
+secs="$(cat "$tmp/nopid.secs")"
+check "a missing pid file: acquire waits about 5 s before giving up (took ${secs}s)" test "$secs" -ge 4 -a "$secs" -lt 8
 check "no number was read as a holder: the message says there is no readable pid" bash -c "[[ \$(cat '$tmp/bad1.err') == *'no readable holder pid'* ]]"
 
 if [ -f "$tmp/ro.rc" ]; then

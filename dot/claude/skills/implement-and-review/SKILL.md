@@ -1,6 +1,6 @@
 ---
 name: implement-and-review
-description: worktree に委譲されたタスクを実装→merge で完遂する。HOW は委譲元で確定済みなので brainstorm せず、必要に応じて難度別の実装 subagent へ dispatch しつつ実装し、verification を経て pr-review-loop で review し、pr-automerge で自律 merge する。最後に（委譲プロンプトが内省スキップを明示しない限り）harness-from-retrospective で自己内省し、恒久ハーネスの候補を観測として起票する。delegate-to-worktree から渡されたプロンプト先頭の明示命令で起動される。
+description: worktree に委譲されたタスクを、実装・review から merge まで完遂するときに使う。delegate-to-worktree から渡されたプロンプト先頭の明示命令で起動される。
 ---
 
 # implement-and-review
@@ -57,7 +57,7 @@ description: worktree に委譲されたタスクを実装→merge で完遂す�
      review-specialist --base origin/<base> [--since <sha>] --perspectives <p1>[,<p2>...]
      ```
 
-     `failed` 非空時は `fallback` 各 `{perspective, diff, output}` に fresh subagent で `diff` を Read させ、`bin/review-specialist` ヘッダ契約の findings JSON 配列（`{perspective, title, detail, severity_label, file, line, confidence}`）で返させて完了後に `review-specialist fallback-done <output>...` を呼ぶ。Claude は `pr-review-toolkit:<perspective>` で `output` へ保存（書けなければ親が書く）。`agy` は定義非内蔵のため `invoke_subagent(TypeName: "research", Model: "pro")` へ定義パスか検査基準を渡し、`send_message` の JSON 配列を親が `output` へ書く。失敗・skip は止めず報告に載せる。
+     `failed` 非空時は `fallback` 各 `{perspective, diff, output}` に fresh subagent（`fork` 不可。実装の意図・HOW・担当領域は渡さない）で `diff` を Read させ、`bin/review-specialist` ヘッダ契約の findings JSON 配列（`{perspective, title, detail, severity_label, file, line, confidence}`）で返させて完了後に `review-specialist fallback-done <output>...` を呼ぶ。Claude は `pr-review-toolkit:<perspective>` で `output` へ保存（書けなければ親が書く）。`agy` は定義非内蔵のため `invoke_subagent(TypeName: "research", Model: "pro")` へ定義パスか検査基準を渡し、`send_message` の JSON 配列を親が `output` へ書く。`type-design-analyzer` の `severity_label` は優先度（1 が最上位）で書かせる。失敗・skip は止めず報告に載せる。
    - **新規 PR の流れ**:
      1. `local-review-loop --base origin/<base> --scope <scope-file>` を回す。収束せず停止したら PR を作らず手順 5・6 へ。
      2. **人の承認が要る変更を分ける**（`gh-request-approval --enabled` が exit 0 の repo のみ）: PR 作成前に `review-push -u origin HEAD` で push し、`gh-request-approval --preview <push した HEAD の SHA>` を掛ける。要承認パスが `<path><TAB><理由>` で出る（末尾 `/` は `dot/` 配下の追加・削除。変更に見当たらない行は先に default branch を取り込み再実行）。終了コード 0 = 該当なし、4 = 該当あり、1 = 判定不能（4 と同扱い。詳細: `bin/gh-request-approval`）。

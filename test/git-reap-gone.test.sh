@@ -119,6 +119,15 @@ exec "$REAL_GIT" "$@"
 SHIM
 chmod +x "$tmp/shim/git"
 
+# A sleep that returns at once and appends what it was asked for to $SLEEP_LOG: the
+# script's 5 s wait on a live lock is then measured as the sum of its sleeps. The
+# wait in real time is covered by test/wt-stash-lock.test.sh.
+mkdir -p "$tmp/nosleep"
+printf '%s\n' '#!/usr/bin/env bash' 'echo "$1" >>"$SLEEP_LOG"' >"$tmp/nosleep/sleep"
+chmod +x "$tmp/nosleep/sleep"
+export SLEEP_LOG="$tmp/sleeps"
+slept() { awk '{ s += $1 } END { printf "%d\n", s }' "$SLEEP_LOG"; } # whole seconds
+
 # --- A: merged branch + stale local base + worktree -> reaped ------------------
 # The regression this whole change exists for. Both the worktree AND the branch
 # must be gone; before the fix the worktree vanished and the branch survived.
@@ -908,9 +917,9 @@ git -C "$work" push -q origin --delete feat2
 git -C "$work" worktree add -q "$tmp/caseX/wt2" feat2
 sleep 60 & live=$!
 mkdir "$work/.git/git-wt-stash.lock"; echo "$live" >"$work/.git/git-wt-stash.lock/pid"
-start=$SECONDS
-out="$(cd "$work" && "$src" 2>&1)"; rc=$?
-waited=$((SECONDS - start))
+: >"$SLEEP_LOG"
+out="$(cd "$work" && PATH="$tmp/nosleep:$PATH" "$src" 2>&1)"; rc=$?
+waited="$(slept)"
 branch_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat >/dev/null && echo yes || echo no)
 branch2_left=$(git -C "$work" rev-parse --verify -q refs/heads/feat2 >/dev/null && echo yes || echo no)
 holder=$(cat "$work/.git/git-wt-stash.lock/pid" 2>/dev/null)
