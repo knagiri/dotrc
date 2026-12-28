@@ -83,8 +83,6 @@
       "command(gh-issue-mark-delegated)",
       "command(gh-issue-group)",
       "command(gh-issue-read)",
-      "command(codex-review)",
-      "command(codex-review-tally)",
       "command(db-query)"
     ],
     "deny": [

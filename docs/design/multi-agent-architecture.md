@@ -18,7 +18,7 @@
 
 非目標:
 
-- Codex へのレビュー一本化（既存の `codex-review` は現状維持のまま触れない）
+- Codex へのレビュー一本化
 - Gemini CLI（`gemini`）への同時対応（provider 抽象により将来の追加余地は残す）
 - Claude Code 固有機能（`claude --bg` 等）の廃止
 - Antigravity IDE / Antigravity 2.0 デスクトップアプリの統合管理（対象は tmux 上の CLI 開発フローに限る）
@@ -73,7 +73,7 @@ AGENT_ROLE_CRAWL=agy
 
 ## 命名と互換移行
 
-`bin/` 配下のエージェント操作コマンドは中立名へ統一し、旧名はリポジトリ管理下の相対 symlink として残す。すでにエージェント非依存のコマンド（`gh-*`, `git-reap-gone`, `git-wt-stash`, `ghq-tmux-session`, `codex-review*`, `db-query`）は名称を変えない。
+`bin/` 配下のエージェント操作コマンドは中立名へ統一し、旧名はリポジトリ管理下の相対 symlink として残す。すでにエージェント非依存のコマンド（`gh-*`, `git-reap-gone`, `git-wt-stash`, `ghq-tmux-session`, `db-query`）は名称を変えない。
 
 | 正典 | 互換 symlink | 備考 |
 |---|---|---|
@@ -254,14 +254,24 @@ worktree 作成（`<main-top>/.worktrees/<name>`）・`git fetch`・base 解決�
 
 ### クロスレビュー・セカンドオピニオン（`bin/agent-review-once`）
 
-`codex-review`（[codex-specialist-review.md](codex-specialist-review.md)）の安全設計を踏襲し、read-only・ephemeral・構造化出力固定の異種 agent 呼び出しラッパー `bin/agent-review-once` を設ける。
+read-only・ephemeral・構造化出力固定の異種 agent 呼び出しラッパー `bin/agent-review-once` を設ける。入力・出力・終了コード・安全の境界の契約は `bin/agent-review-once` のヘッダが正典である。
 
 - 用途: 実装後に `review-specialist` が呼ぶ専門レビュー 4 観点（`pr-test-analyzer` / `silent-failure-hunter` / `type-design-analyzer` / `comment-analyzer`、該当変更時のみ、`AGENT_ROLE_REVIEW=opposite`）および行き詰まり診断の `second-opinion`（`AGENT_ROLE_SECOND_OPINION=opposite`）で異種 agent を単発実行する（`local-review-loop` のレビュー役・修正役は実行セッションと同一 agent の subagent で動く）。
 - allowlist 境界: 素の `agy -p *` / `claude -p *` は allow せず、`agent-review-once *` のみを allow する。
 - read-only と構造化出力: `agy` 側は `env -u TMUX_PANE AGENT_QUEUE_IGNORE=1 agy --sandbox --settings '{"permissions":{"deny":["write_file(*)"]}}' --output-format json --json-schema <schema> -p "<prompt>"` で実行する（`--mode plan` はソフト延期のためハード境界に使わない）。
 - 独立性: PR 番号や一時ディレクトリ配下のブリーフファイルのみを受け取り、author の意図や HOW を渡さない。
 - 観点粒度の柔軟性: 観点指定は単一観点・複数観点まとめの双方を受けられる形にし、1 観点ずつの指摘の深さと 1 回まとめの token 効率を Claude / Gemini AI Ultra の実枠で観測して選べるようにする。
-- 失敗の扱い: 非 0・タイムアウト・スキーマ不一致では空結果を返さず非 0 で終わり、呼び出し側の同一 agent subagent へフォールバック可能にする。
+- 失敗の扱い: 非 0・タイムアウト・スキーマ不一致では空結果を返さず非 0 で終わり、呼び出し側の同一 agent subagent へフォールバック可能にする。空の findings 配列は、レビューが最後まで走り出力の検証を通ったときだけ意味を持つ。
+- 失敗の種別: stderr の最後の 1 行に `agent-review-once: failure: <種別>: <メッセージ>` を出し、枠切れ・認証・モデル・timeout・スキーマ不一致を後から見分けられるようにする。timeout は終了ステータスから、スキーマ不一致は出力の形から決めるが、枠切れ・認証・モデルの区別は agent のエラー文言の照合に頼る。文言は agent の契約ではなく変わりうるので、照合できないものは `other` に落とし、メッセージの抜粋を必ず残す。終了コードは種別ごとに分けない（種別は記録のためのもので、呼び出し側の分岐には使わないため）。
+- 出力の検証: agent に渡す schema（`bin/lib/review-findings-schema.json`）の観点の列挙を、要求した観点に絞る。agent の出力も `bin/lib/review-findings.jq` で、鍵と型が schema どおりで観点が要求したもののどれかであることを確かめる。agent が schema を守る保証は無く、壊れた出力を指摘として通さないため。jq の定義や schema が読めないときは agent を起動せずに止める（exit 6）。
+- PR の取得: PR はホスト側で gh から取得してデータとして渡す。渡すのは title・base branch・head commit・diff だけで、PR 本文は渡さない（第三者が書けるテキストで、レビューに要らず、仕込まれた指示に従う入口を 1 つ減らせるため）。head commit と base branch を diff の取得の前後で読み、食い違えば止める（exit 2）。食い違ったまま head commit を付けると、別の版の diff を今の head のレビューとして扱いうるため。リトライはせず呼び出し側の再実行に任せる。
+- 増分の範囲（`--since` / `--increment`）: 既存 PR に修正を積んでレビューし直すとき、範囲を「`<sha>` の後に PR が足した分」に絞る。前の周回でレビュー済みの部分を全観点で見直すと、修正を積むたびに PR 全体と同じだけ消費するため。増分の外への影響は PR 全体を見るレビュー役が拾う。増分は `git diff <sha> <head>` ではない。base を PR へ merge すると、その diff には base 側の無関係な変更が混ざるため。`<sha>` に今回取り込んだ base を merge した tree（`git merge-tree --write-tree`）と head の差分を取り、PR 側の新しい commit と衝突解消だけを残す。この計算は 1 箇所にあり、`review --since` が agent に渡す diff と、`--increment` が subagent へ渡す範囲（`bin/review-specialist` が使う）が同じになる。祖先でない・commit がローカルに無い・head と base の merge base がローカルで求まらない・merge が衝突するときは全体へ黙って広げず exit 7 で止め、全体へ戻すかは呼び出し側が決める。増分が空なら `--increment` は exit 8 を返し、呼び出し側が専門レビューを skip する。
+  実例: dotrc/docs/incidents/rereview-reruns-specialist-review.md
+- 一時ディレクトリ: 出力 dir は `agent-review-once --new-dir` が作る。手順に `printenv` / `mkdir` / `mktemp` を置くと、allowlist に無いコマンドや変数展開を含むコマンドで人間不在の session が承認待ちで止まるため、allow 済みのラッパーへ寄せる。`--increment` の出力先とブリーフファイルは `/tmp` と `$HOME/.claude/jobs` の下に限る。`TMPDIR` 等の env から基準を取らないのは、呼び出し側が `~/.config` のような場所へ向けられるため。この制限は任意のパスへ書かせない・読ませない摩擦であって、硬い境界ではない。
+  実例: dotrc/docs/incidents/codex-dir-steps-moved-into-wrapper.md
+- 観点の定義の版: 解決順は、`AGENT_REVIEW_PLUGIN_ROOT`（設定時は他より優先し、版 dir が無ければ exit 3）→ `${CLAUDE_CONFIG_DIR:-~/.claude}/plugins/installed_plugins.json` が記録する pr-review-toolkit の user scope の install（ちょうど 1 件）の `installPath` → plugin cache の最大版（`sort -V`）→ 組み込み基準。`installPath` を使うのは、Claude Code の session 内で動く toolkit agent が読む定義と揃えるため。エントリがあるのに読めない・JSON でない・user scope が 0 件か複数・`installPath` が使えないときは、別の版へ黙って落ちず止める（exit 3）。cache の最新版へ落ちるのはエントリ自体が無い（null・空配列を含む）ときだけで、落ちた先を stderr に出す。plugin が無い環境では組み込みの簡潔な基準で走り、出力の `definition_source` に残す。
+
+既知の限界: head と base が取得の前後で一致しても、diff がその版のものとは限らない（head が A→B→A と動く場合や、GitHub が push の後で diff を非同期に再計算する間）。この窓は塞いでいない。また、観点の定義を読む場所は env（`AGENT_REVIEW_PLUGIN_ROOT`・`CLAUDE_CONFIG_DIR`）で変えられるので、環境を制御できる呼び出し側には任意のファイルを agent へ送る経路が残る。
 
 ### Claude ⇔ `agy` セッション移行（`agent-session handoff`）
 

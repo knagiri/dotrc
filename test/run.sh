@@ -47,7 +47,7 @@ else
   # runs alone, and shards get about the same share of them. Only the order comes
   # from this list; a name that is gone or missing here changes nothing else.
   first=() rest=()
-  long=" review-pr-state approve-agent-pr issue-crawl gh-request-approval gh-wrappers codex-review review-dispose review-local-state "
+  long=" review-pr-state approve-agent-pr issue-crawl gh-request-approval gh-wrappers review-dispose review-local-state "
   for n in $long; do [ ! -f "$here/$n.test.sh" ] || first+=("$here/$n.test.sh"); done
   for f in "${files[@]}"; do
     n="$(basename "$f" .test.sh)"
