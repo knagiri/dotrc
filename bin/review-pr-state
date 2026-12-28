@@ -51,7 +51,8 @@ set -euo pipefail
 #      this order:
 #      - an unresolved thread that is a person's to answer (rp_human_threads in
 #        bin/lib/review-pr.sh: a comment by someone who is neither a Bot nor
-#        the PR's author, or 30 comments or more) -> stop, with their count.
+#        the PR's author, or 30 comments or more) -> stop, with their count;
+#        100 threads or more (not every thread could be read) -> stop as well.
 #        It comes before every other rule: no fix, wait or convergence answers
 #        a person, and the threads are read again after the wait (2), so one
 #        added meanwhile stops there;
@@ -359,9 +360,12 @@ conflict_check() {
 
 # human_threads_check <threads-json> -- stop on a person's unresolved thread.
 human_threads_check() {
-  local n
-  n="$(rp_human_threads "$author" <<<"$1")" || die 1 "cannot read the threads of PR $pr"
+  local r n
+  r="$(rp_human_threads "$author" <<<"$1")" || die 1 "cannot read the threads of PR $pr"
+  n="$(jq -r '.people' <<<"$r")"
   [ "$n" -eq 0 ] || emit stop "人が書き込んだ未解決の thread が $n 件ある（人の返答を待つ）"
+  [ "$(jq -r '.truncated' <<<"$r")" != true ] \
+    || emit stop "thread が 100 件以上あり、全件を読めない（人の thread が読めない分に含まれうる）"
 }
 
 # lag_check -- after read_pr: a head still behind the push is waited for.

@@ -20,7 +20,8 @@ set -euo pipefail
 # bin/review-pr-state stops on) fails the check. last_seen alone lets one
 # through: a thread a person opened before the record was written is part of
 # the record's last_seen, so the comparison matches, and a person's thread must
-# not reach auto-merge unanswered. A person's review or comment that is not in
+# not reach auto-merge unanswered. 100 threads or more fail it as well
+# (truncated: the threads past the first 100 were not read). A person's review or comment that is not in
 # a thread does not fail the thread check, but one that arrived after the
 # record (a plain approval apart) moves last_seen and fails the comparison
 # (exit 4). Thread bodies are not read.
@@ -108,7 +109,9 @@ wrapper_dir="${REVIEW_WRAPPER_DIR:-$here}"
 comments="$("$wrapper_dir/gh-pr-comments" "$pr")" || die "cannot read the comments of PR $pr"
 last_seen="$(rp_last_seen "$author" <<<"$comments")" || exit 1
 threads="$("$wrapper_dir/gh-list-threads" "$pr")" || die "cannot read the threads of PR $pr"
-people="$(rp_human_threads "$author" <<<"$threads")" || exit 1
+tcheck="$(rp_human_threads "$author" <<<"$threads")" || exit 1
+people="$(jq -r '.people' <<<"$tcheck")"
+truncated="$(jq -r '.truncated' <<<"$tcheck")"
 
 reasons='[]'
 rc=0
@@ -130,6 +133,10 @@ else
 fi
 if [ "$people" -gt 0 ]; then
   reasons="$(jq -c --arg r "a person's unresolved thread is left ($people)" '. + [$r]' <<<"$reasons")"
+  [ "$rc" -ne 0 ] || rc=4
+fi
+if [ "$truncated" = true ]; then
+  reasons="$(jq -c '. + ["100 threads or more: not every thread could be read"]' <<<"$reasons")"
   [ "$rc" -ne 0 ] || rc=4
 fi
 

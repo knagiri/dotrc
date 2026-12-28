@@ -279,6 +279,18 @@ suite() {
   next
   if [ "$action" = stop ] && [[ "$(jq -r .reason <<<"$out")" == *"1 件"* ]]; then pass bot_thread_joined_by_person_stops
   else nope "bot_thread_joined_by_person_stops out=$out"; fi
+  # 100 threads (all resolved bot threads): not every thread could be read, stop with
+  # a reason of its own and no made-up count
+  reset
+  set_threads "$(jq -cn --argjson t "$(thr TH1 Bot true)" '[range(100) | $t]')"
+  next
+  if [ "$action" = stop ] && [[ "$(jq -r .reason <<<"$out")" == *"100 件以上"* ]] && [[ "$(jq -r .reason <<<"$out")" != *"人が書き込んだ"* ]]; then pass truncated_threads_stop
+  else nope "truncated_threads_stop out=$out"; fi
+  reset
+  set_threads "$(jq -cn --argjson t "$(thr TH1 Bot true)" '[range(99) | $t]')"
+  next
+  if [ "$action" = converged ]; then pass ninety_nine_threads_converge
+  else nope "ninety_nine_threads_converge out=$out"; fi
   # a deleted account (author null) is a person
   reset
   set_threads "[$(thr TH1 Bot false User | jq -c '.comments.nodes[1].author = null')]"
@@ -1000,6 +1012,7 @@ try_mutant human_thread_not_left -e 's/(.pr.id | IN(\$people\[\]) | not)/true/'
 try_mutant human_threads_not_checked_first -e '0,/^human_threads_check "\$threads"$/{/^human_threads_check "\$threads"$/d;}'
 try_mutant human_threads_not_checked_after_wait -e '/^  human_threads_check "\$threads"$/d'
 try_mutant human_threads_never_stop -e 's/\[ "\$n" -eq 0 \] || emit stop/:/'
+try_mutant truncated_threads_not_stopped -e 's/\[ "\$(jq -r .\.truncated. <<<"\$r")" != true \] \\$/true \\/'
 try_mutant lagging_head_not_read_again -e 's/^    if \[ "\$lagging" = true \]; then$/    if false; then/'
 try_mutant lagging_head_not_waited -e 's/^  \[ "\$lagging" = true \] || return 0$/  return 0/'
 try_mutant lag_for_any_other_head -e 's/ && git merge-base --is-ancestor "\$1" "\$2" 2>\/dev\/null$//'
