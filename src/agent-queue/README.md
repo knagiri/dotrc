@@ -489,7 +489,7 @@ bind-key C-l run-shell "agent-queue nav forward --client '#{client_name}' --pane
 
 ## Manual verification checklist
 
-自動で回る gate は `.github/workflows/ci.yml` の 3 job（go / bash / shellcheck）。
+自動で回る gate は `.github/workflows/ci.yml` の go / bash / shellcheck（bash は `bash-shard` に分けて走り、結果を `bash` が集める）。
 Go 側は手元でも同じものを回せる：
 
 ```
@@ -498,7 +498,7 @@ make -C src/agent-queue test vet fmt-check
 
 `fmt-check` は `gofmt -l .` の出力が非空なら落ちる。`go vet` は整形崩れを見ないので、
 これが無いと未整形の Go が全 gate を通る。崩れたファイル名が出るので `gofmt -w` を当てる。
-残る 2 job は repo root の `test/*.test.sh` と `bin/` の shellcheck で、対象は workflow が持つ。
+残る 2 つは repo root の `test/*.test.sh`（手元では `test/run.sh`）と `bin/` の shellcheck で、対象は workflow が持つ。
 
 以下は自動化できない、手で確かめる項目。PR 作成時に description に貼って確認：
 
