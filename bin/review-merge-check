@@ -62,7 +62,8 @@ set -euo pipefail
 # first. Exit 0, or 1 when the PR cannot be read.
 #
 # Sibling wrappers (gh-pr-comments, gh-list-threads) are called from
-# $REVIEW_WRAPPER_DIR (default: the directory of this script). gh goes through gh_mise (bin/lib/gh-mise.sh).
+# $REVIEW_WRAPPER_DIR (default: the directory of this script). gh goes through
+# gh_mise (bin/lib/gh-mise.sh).
 #
 # Usage: review-merge-check <PR-number>
 #        review-merge-check status <PR-number>
