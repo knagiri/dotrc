@@ -32,13 +32,15 @@ set -euo pipefail
 # conflict resolutions remain. --increment writes the same diff, and its file
 # list, that `review --since` sends, so both sides review one range. When <sha>
 # or the head is not in the local checkout, <sha> is not an ancestor of the
-# head, or the merge conflicts, it stops with exit 7 instead of widening to the
-# whole PR; the caller decides whether to fall back.
+# head, no merge base of the head and the base exists locally (e.g. origin/<base>
+# is absent), or the merge conflicts (or the increment diff fails), it stops
+# with exit 7 instead of widening to the whole PR; the caller decides whether to
+# fall back.
 #
 # Safety boundaries:
 # - The grant `agent-review-once *` means only "let a read-only agent of the
-#   other family read a review diff, or a second-opinion brief, once". Raw `claude -p` / `agy -p` are not
-#   allowed, and no caller flag reaches the target agent except the resolved
+#   other family read a review diff, or a second-opinion brief, once". Raw
+#   `claude -p` / `agy -p` are not allowed, and no caller flag reaches the target agent except the resolved
 #   --model value.
 # - Allowlist surface: callers only pass a numeric PR number, a <brief-file>
 #   under /tmp or $HOME/.claude/jobs, and an --increment <dir> output dir
@@ -77,8 +79,9 @@ set -euo pipefail
 #                            to the --settings allow (merged with settings.json's
 #                            allow list) so read-only git (second-opinion) can
 #                            read it; review mode still denies command(*)
-# - PR metadata (title, base branch, head commit) is read before and after the
-#   diff is fetched; a moved head or a retargeted base is exit 2 (no retry),
+# - PR metadata (title, base branch, head commit) is read before the diff is
+#   fetched, and the head commit and base branch again after it; a moved head
+#   or a retargeted base is exit 2 (no retry),
 #   so the output never pairs a diff with another version's head_sha. This only
 #   proves the two reads agree: a head that moves A->B->A, or a diff GitHub is
 #   still recomputing after a push, can slip through.
