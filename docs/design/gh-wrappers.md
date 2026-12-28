@@ -213,6 +213,11 @@ Read）は通る。
   run が 1 件以上現れてから全件の完了を待つ。この repo の PR では、PR の作成から最初の run の登録まで
   2〜8 秒だった（2026-12 時点の 119 件の PR で、`actions/runs?event=pull_request` の最初の run の
   `created_at` と PR の `createdAt` の差）。CI 無しとみなすまでの既定の 90 秒は、これに十分な余裕を持つ
+- 1 回の待ちの上限は、参加者がいつまでも完了しない場合に備えたものである。Actions の run は必ず終わるので、
+  CI の待ちはこの上限で打ち切らない。上限までに CI が終わらなければ、PR の状態を判定する
+  `bin/review-pr-state` が `wait` を返し、同じ HEAD を待ち直させる。待ち直しは、push から CI の上限（既定
+  3600 秒）までとする。1 回の待ちを延ばさずに待ち直すのは、Bash ツールの foreground の上限（600 秒）を
+  超えると、呼び出した側が foreground で結果を受け取れないためである。規則の詳細は `bin/review-pr-state` のヘッダが正典である
 - `--since`（呼び出し側が記録した push 時刻）が無いとき、activity を数え始める時刻は HEAD の commit 時刻
   （と PR の作成時刻の遅いほう）にするが、CI 無しの判定と参加者を探す時間は、その時刻と呼び出された時刻の
   遅いほうから数える。commit 時刻は push 時刻を表さず、commit から 90 秒以上後に push してすぐ呼ぶと、

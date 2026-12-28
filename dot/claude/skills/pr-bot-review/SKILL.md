@@ -48,6 +48,9 @@ allowed-tools: Read, Grep, Glob
    - `action` が `"dispose"`:
      下の「PR 上の処置」を実行する。
 
+   - `action` が `"wait"`:
+     手順 1 へ戻る。
+
    - `action` が `"converged"` または `"stop"`:
      繰り返しを終えて手順 3 へ進む。
 

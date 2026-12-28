@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # review-pr-state -- the state of one pull request in the review flow: wait for
-# CI and the bots once per HEAD, add what arrived to the findings list, and say
+# CI and the bots on each HEAD, add what arrived to the findings list, and say
 # what to do next. Every rule (when to wait, what counts as left to do, the push
 # cap, narrowing, when to stop or converge) lives here; the caller only follows
 # the action it prints.
@@ -30,6 +30,10 @@ set -euo pipefail
 #                       local convergence record (a commit after the review)
 #     dispose           everything is sorted; run bin/review-dispose for what is
 #                       left to carry out on the PR (e.g. after it failed)
+#     wait              CI has not finished, or the wait ended before CI
+#                       finished with a participant not done, and the CI cap is
+#                       not reached: call next again, which waits on the same
+#                       HEAD again
 #     converged         the PR convergence record was written
 #     stop              hand back to the delegator; reason says why
 #
@@ -42,13 +46,21 @@ set -euo pipefail
 #      pushes it is stop.
 #   2. Wait. When the waited-head file (rl_waited_head_path) names the PR's
 #      head, gh-await-reviews is not called: that HEAD was waited on already,
-#      and what arrived since is picked up by update times in 4. Otherwise
+#      and what arrived since is picked up by update times in 4. The one
+#      exception is a previous next that returned `wait` for this head: it is
+#      waited on again, with the same --since. Otherwise
 #      `gh-await-reviews <PR> [--since <time>]` runs; --since is the time of
 #      push.json (bin/review-push) and is passed only when push.json's head is
 #      the PR's head (a record of another push would move the floor wrongly;
 #      without --since gh-await-reviews measures from its own start). The head
 #      it returns is written to the waited-head file and the PR is read again
-#      as in 1.
+#      as in 1. The wait is capped at $GH_AWAIT_REVIEWS_TIMEOUT seconds, which
+#      this script sets to 480 when the environment does not: one next has to
+#      finish within the 600 seconds a foreground command of the Bash tool may
+#      take, and the remaining 120 cover the last poll of the wait, which runs
+#      past its cap, and the reads and UNKNOWN pauses of 1 and 3 to 5. It is
+#      set here and not as the default of gh-await-reviews because only this
+#      script knows what else it does in the same call.
 #   3. Rebuild. When no item of the list is on the PR (a worktree that never
 #      handled this PR, e.g. a new delegation for an existing PR), the items are
 #      rebuilt from the records of the PR body section (rdr_read in
@@ -91,10 +103,13 @@ set -euo pipefail
 #        $MAX_PUSHES pushes and a to_fix item left          -> stop
 #        unsorted / to_fix left                             -> run_local_review
 #        dispositions left                                  -> dispose
-#        CI not completed (pending, or no run and the wait
-#          did not report `none`)                           -> stop (the same
-#                                                              HEAD is not
-#                                                              waited on again)
+#        Actions not completed (a run pending, or no run
+#          and the wait did not report `none`), or the wait
+#          on this head hit its cap before CI finished with
+#          a participant that was not done:
+#            CI cap not reached                             -> wait
+#            Actions not completed at the CI cap            -> stop
+#        a commit status still pending                      -> stop
 #        the wait on this head timed out with a participant
 #          that was not done (state await)                  -> stop (no
 #                                                              convergence
@@ -106,6 +121,13 @@ set -euo pipefail
 #        local convergence record not for this HEAD and the
 #          PR's base (rl_local_record_valid)                -> run_local_review
 #        otherwise                                          -> converged
+#      The CI cap is $REVIEW_PR_CI_TIMEOUT seconds (default 3600) after the
+#      push (push.json, when its head is the PR's head) or, without that
+#      record, after the first wait on the head began. It is apart from the cap
+#      of one wait because that one is for a bot that never answers, while an
+#      Actions run always ends. A pending commit status alone does not get
+#      `wait`: gh-await-reviews does not count it as CI, so waiting again could
+#      return at once each time.
 #      Before run_local_review or dispose is returned, a round that changed
 #      nothing stops: when the previous next of this PR saw the same head and
 #      the same unprocessed items (id, state, updatedAt, progress) and returned
@@ -127,9 +149,14 @@ set -euo pipefail
 #
 # State: <rl_dir>/pr-state-<PR>.json
 #   {pr, pushes, await: {head, ci, timed_out, open} | null,
+#    ci_wait: {head, since} (since: epoch at which the first wait on head began;
+#    absent before any wait),
 #    last: {head, action, unprocessed, signature} | null}
 # plus the files of bin/lib/review-list.sh (list, records, waited-head) and
 # push.json of bin/review-push. They live in the git dir of the worktree.
+#
+# Tests set REVIEW_PR_STATE_CLOCK_FILE, a file that holds the current epoch, to
+# replace the clock the CI cap is measured with. It is only read.
 #
 # Sibling wrappers (gh-await-reviews, gh-pr-comments, gh-pr-checks,
 # gh-list-threads) are run from $REVIEW_WRAPPER_DIR, by default the directory
@@ -188,7 +215,32 @@ fi
 
 tries="$(num_env REVIEW_PR_STATE_MERGEABLE_TRIES 5)"
 pause="$(num_env REVIEW_PR_STATE_MERGEABLE_WAIT 5)"
+ci_timeout="$(num_env REVIEW_PR_CI_TIMEOUT 3600)"
+await_timeout="$(num_env GH_AWAIT_REVIEWS_TIMEOUT 480)"
 pushes="$(jq -r '.pushes' <<<"$st")"
+
+now_epoch() {
+  if [ -n "${REVIEW_PR_STATE_CLOCK_FILE:-}" ]; then
+    local v; v="$(<"$REVIEW_PR_STATE_CLOCK_FILE")"
+    [[ "$v" =~ ^[0-9]+$ ]] || die 1 "bad clock file value: $v"
+    printf '%s' "$v"
+  else date -u +%s; fi
+}
+# mark_wait <head> <epoch> -- remember when the first wait on <head> began.
+mark_wait() {
+  st="$(jq -c --arg h "$1" --argjson t "$2" \
+    'if .ci_wait.head? == $h then . else .ci_wait = {head: $h, since: $t} end' <<<"$st")"
+}
+# push_time -- the recorded push time of $head; empty when there is no record.
+# A push.json that cannot be read as a record is not "no record": die 3 (the
+# caller runs this in $(...), so it has to pass the status on).
+push_time() {
+  [ -f "$dir/push.json" ] || return 0
+  local rec
+  rec="$(jq -ce 'select(type == "object")' "$dir/push.json")" || die 3 "$dir/push.json is not a push record"
+  jq -r --arg h "$head" \
+    'select(.head == $h and (.time | type) == "string") | .time' <<<"$rec"
+}
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/review-pr-state.XXXXXX")" || die 1 "mktemp failed"
 trap 'rm -rf "$tmp"' EXIT
@@ -252,13 +304,16 @@ conflict_check
 waited_path="$(rl_waited_head_path)" || die 3 "no review state dir"
 waited=""
 [ ! -f "$waited_path" ] || waited="$(head -n 1 "$waited_path")"
-if [ "$waited" != "$head" ]; then
+if [ "$waited" != "$head" ] \
+  || jq -e --arg h "$head" '.last != null and .last.head == $h and .last.action == "wait"' <<<"$st" >/dev/null; then
   args=("$pr")
-  if [ -f "$dir/push.json" ] \
-    && jq -e --arg h "$head" '.head == $h and (.time | type) == "string"' "$dir/push.json" >/dev/null 2>&1; then
-    args+=(--since "$(jq -r '.time' "$dir/push.json")")
-  fi
-  aw="$("$wd/gh-await-reviews" "${args[@]}")" || die 1 "gh-await-reviews failed for PR $pr"
+  since="$(push_time)" || exit 3
+  [ -z "$since" ] || args+=(--since "$since")
+  # Saved before the wait, so that a next killed while waiting keeps the time.
+  wait_began="$(now_epoch)" || exit 1
+  mark_wait "$head" "$wait_began"
+  save_state
+  aw="$(GH_AWAIT_REVIEWS_TIMEOUT="$await_timeout" "$wd/gh-await-reviews" "${args[@]}")" || die 1 "gh-await-reviews failed for PR $pr"
   aw_head="$(jq -r '.head // ""' <<<"$aw")" || die 1 "gh-await-reviews printed no JSON"
   [ -n "$aw_head" ] || emit stop "待機で PR の head を読めなかった（gh-await-reviews の head が null）"
   printf '%s\n' "$aw_head" >"$waited_path.tmp" && mv -f "$waited_path.tmp" "$waited_path" \
@@ -267,6 +322,7 @@ if [ "$waited" != "$head" ]; then
     --argjson to "$(jq -c '(.timed_out // false) == true' <<<"$aw")" \
     --argjson open "$(jq -c '[(.participants // [])[] | select(.done != true)] | length' <<<"$aw")" \
     '.await = {head: $h, ci: $ci, timed_out: $to, open: $open}' <<<"$st")"
+  mark_wait "$aw_head" "$wait_began"
   save_state
   read_pr
   [ "$head" = "$aw_head" ] \
@@ -430,6 +486,7 @@ facts="$(jq -n --slurpfile lf "$tmp/list.json" --slurpfile tf "$tmp/threads.json
      unprocessed: ($left | length),
      signature: ($left | map({id, state, updatedAt: (.pr.updatedAt // null), progress: (.pr.progress // null)}) | sort_by(.id)),
      runs: ($runs | length),
+     runs_pending: any($runs[]; .status != "completed"),
      ci_pending: (any($runs[]; .status != "completed")
                   or any($k.checks[]; .source == "status" and .status == "pending")),
      failures: ($run_fail + $status_fail),
@@ -444,6 +501,8 @@ if [ "$(f runs)" -gt 0 ]; then
 elif jq -e --arg h "$head" '.await != null and .await.head == $h and .await.ci == "none"' <<<"$st" >/dev/null; then
   ci_done=true ci_none=true
 fi
+actions_done="$ci_done"
+[ "$(f runs_pending)" != true ] || actions_done=false
 # A run or commit status still pending is not done, whether or not Actions runs exist.
 [ "$(f ci_pending)" != true ] || ci_done=false
 
@@ -476,8 +535,28 @@ if [ "$(f dispose)" -gt 0 ]; then
   no_change_check
   emit dispose "仕分け済みで PR 上の処置が済んでいない項目が $(f dispose) 件ある"
 fi
+# The wait on this head was cut off before CI finished, so a participant that was
+# not done then says nothing about whether it finishes after CI.
+wait_cut=false
+if jq -e --arg h "$head" '.await != null and .await.head == $h and .await.ci == "timed_out" and (.await.open // 0) > 0' <<<"$st" >/dev/null; then
+  wait_cut=true
+fi
+if [ "$actions_done" != true ] || [ "$wait_cut" = true ]; then
+  now="$(now_epoch)" || exit 1
+  mark_wait "$head" "$now"
+  since="$(push_time)" || exit 3
+  if [ -n "$since" ]; then
+    ci_from="$(date -u -d "$since" +%s)" || die 3 "bad time in $dir/push.json: $since"
+  else
+    ci_from="$(jq -r '.ci_wait.since' <<<"$st")"
+  fi
+  if [ $((now - ci_from)) -lt "$ci_timeout" ]; then
+    emit wait "CI が完了していないか、完了する前に待機が切れたため、待ち直す（$((now - ci_from)) 秒経過、上限 $ci_timeout 秒）"
+  fi
+  [ "$actions_done" = true ] || emit stop "CI が完了していない（上限の $ci_timeout 秒に達した）"
+fi
 if [ "$ci_done" != true ]; then
-  emit stop "CI が完了していない（この HEAD では待ち直さない）"
+  emit stop "CI が完了していない（完了していない commit status がある。この HEAD では待ち直さない）"
 fi
 if jq -e --arg h "$head" '.await != null and .await.head == $h and .await.timed_out == true and (.await.open // 0) > 0' <<<"$st" >/dev/null; then
   emit stop "bot の review の待機が時間切れになり、done でない participant が $(jq -r '.await.open' <<<"$st") 件残っている（この HEAD では待ち直さない）"
