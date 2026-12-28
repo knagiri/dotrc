@@ -70,8 +70,6 @@ jobs:
             bin/agent-worktree \
             bin/claude-hook-main-branch-guard \
             bin/claude-schedule \
-            bin/codex-review \
-            bin/codex-review-tally \
             bin/db-query \
             bin/doc-template \
             bin/dotrc-config-template \
@@ -140,8 +138,6 @@ jobs:
             test/claude-stop-bg.test.sh \
             test/claude-token-analyze.test.sh \
             test/claude-worktree.test.sh \
-            test/codex-review.test.sh \
-            test/codex-review-tally.test.sh \
             test/configured-hooks.test.sh \
             test/context-size-limits.test.sh \
             test/db-query.test.sh \
