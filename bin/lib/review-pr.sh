@@ -65,9 +65,9 @@ rp_last_seen() {
 # threads or more: gh-list-threads returns the first 100, so a person's thread
 # may be among those not returned. A caller stops on it as on people > 0 (a
 # thread that was not read is not passed), but it is not added to people, which
-# stays the number of threads seen. A resolved thread never
-# counts. A review or a comment that is not in a thread (the body of an
-# approval, a standalone comment) is not part of the input, so it never counts.
+# counts only the threads that were read. A resolved thread never counts. A
+# review or a comment that is not in a thread (the body of an approval, a
+# standalone comment) is not part of the input, so it never counts.
 #
 # A null author (a deleted account) is a person. Logins are compared lower-cased
 # with a trailing `[bot]` removed, as in rp_last_seen. No body is read.
