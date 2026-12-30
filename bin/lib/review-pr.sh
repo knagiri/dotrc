@@ -48,3 +48,45 @@ rp_last_seen() {
         | map(select(. != null)) | max ) // null
   ' || { echo "review-pr: rp_last_seen could not read the comments JSON" >&2; return 1; }
 }
+
+# rp_human_threads <pr-author-login> -- say how many unresolved threads are a
+# person's to answer, and whether every thread was read.
+#
+# Reads the JSON array of bin/gh-list-threads on stdin and prints one JSON
+# object {people, truncated}. people is the number of such threads. An
+# unresolved thread (isResolved not true) counts when any of its comments has
+# an author who is neither a Bot (author.__typename "Bot") nor the PR's author,
+# or when it has 30 comments or more. The first rule covers a thread a person
+# started and a thread a Bot started that a person joined. A thread only the
+# PR's author and Bots wrote in does not count: the author is the one the flow
+# acts for, and its replies are posted with the author's token. The second rule
+# is there because gh-list-threads returns the first 30 comments of a thread,
+# so a person may be past them. truncated is true when the input holds 100
+# threads or more: gh-list-threads returns the first 100, so a person's thread
+# may be among those not returned. A caller stops on it as on people > 0 (a
+# thread that was not read is not passed), but it is not added to people, which
+# counts only the threads that were read. A resolved thread never counts. A
+# review or a comment that is not in a thread (the body of an approval, a
+# standalone comment) is not part of the input, so it never counts.
+#
+# A null author (a deleted account) is a person. Logins are compared lower-cased
+# with a trailing `[bot]` removed, as in rp_last_seen. No body is read.
+#
+# Returns 1 with a message on stderr when the input is not exactly one JSON
+# array of threads, each an object whose comments.nodes is an array (a missing
+# or null one is not read as "no comments": a thread that cannot be read is not
+# passed).
+rp_human_threads() {
+  [ $# -eq 1 ] && [ -n "$1" ] || { echo "review-pr: rp_human_threads needs the PR author (and nothing else)" >&2; return 1; }
+  jq -n --arg author "$1" '
+    def norm: (. // "") | ascii_downcase | sub("\\[bot\\]$"; "");
+    def person: ((.author.__typename // "") != "Bot")
+                and (((.author.login // null) == null) or ((.author.login | norm) != ($author | norm)));
+    ([inputs] | if length == 1 and (.[0] | type) == "array" then .[0] else error("expected one JSON array") end)
+    | (if all(.[]; type == "object" and ((.comments.nodes | type) == "array")) then . else error("a thread without comments.nodes") end)
+    | {people: ([ .[] | select(.isResolved != true)
+                  | .comments.nodes as $n
+                  | select(($n | length) >= 30 or any($n[]; person)) ] | length),
+       truncated: (length >= 100)}
+  ' || { echo "review-pr: rp_human_threads could not read the threads JSON" >&2; return 1; }
+}

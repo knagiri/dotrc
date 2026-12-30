@@ -49,13 +49,26 @@ cat >"$tmp/wrappers/gh-pr-comments" <<'STUB'
 [ ! -f "$FIX/comments-fail" ] || exit 1
 cat "$FIX/comments.json"
 STUB
-chmod +x "$tmp/stub/gh" "$tmp/stub/mise" "$tmp/wrappers/gh-pr-comments"
+cat >"$tmp/wrappers/gh-list-threads" <<'STUB'
+#!/usr/bin/env bash
+[ ! -f "$FIX/threads-fail" ] || exit 1
+cat "$FIX/threads.json"
+STUB
+chmod +x "$tmp/stub/gh" "$tmp/stub/mise" "$tmp/wrappers/gh-pr-comments" "$tmp/wrappers/gh-list-threads"
 
 set_view() { # <head> <base> [<state> [<automerge-json>]]
   jq -n --arg h "$1" --arg b "$2" --arg s "${3:-OPEN}" --argjson a "${4:-null}" \
     '{headRefOid: $h, baseRefName: $b, author: {login: "Author-Bot"}, state: $s, autoMergeRequest: $a}' >"$fix/view.json"
 }
 set_comments() { printf '%s\n' "$1" >"$fix/comments.json"; }
+set_threads() { printf '%s\n' "$1" >"$fix/threads.json"; }
+thr() { # <resolved> <first-login> <first-type> [<second-login> <second-type>]
+  jq -cn --argjson r "$1" --arg l "$2" --arg t "$3" --arg l2 "${4:-}" --arg t2 "${5:-}" '
+    {id: "TH", isResolved: $r, isOutdated: false,
+     comments: {nodes: ([{author: {login: $l, __typename: $t}, body: "x", path: "a", line: 1}]
+                        + (if $l2 == "" then [] else [{author: {login: $l2, __typename: $t2}, body: "y", path: "a", line: 1}] end))}}'
+}
+set_threads '[]'
 set_record() { # <json>  -- the PR convergence record of feature/foo
   (cd "$repo" && . "$bin/lib/review-list.sh" && printf '%s' "$1" | rl_write "$(rl_pr_record_path)")
 }
@@ -223,6 +236,50 @@ run "$bin/review-merge-check" 42
 if [ "$rc" -eq 4 ] && jq -e '.last_seen == "'$T3'"' <<<"$out" >/dev/null; then pass deleted_account_comment_moves_last_seen; else nope "deleted_account_comment_moves_last_seen rc=$rc out=$out"; fi
 set_comments "$(doc "[$reviewer]" '[]')"
 
+# --- a person's unresolved thread fails the check ----------------------------------------
+set_record "$(base_rec "\"$T1\"")"; set_comments "$(doc "[$reviewer]" '[]')"
+set_threads "[$(thr false example-person User)]"
+run "$bin/review-merge-check" 42
+if [ "$rc" -eq 4 ] && [[ "$err" == *"person's unresolved thread is left (1)"* ]] && jq -e '.ok == false' <<<"$out" >/dev/null; then pass human_thread_fails
+else nope "human_thread_fails rc=$rc out=$out err=$err"; fi
+set_threads "[$(thr true example-person User)]"
+run "$bin/review-merge-check" 42
+if [ "$rc" -eq 0 ]; then pass resolved_human_thread_passes; else nope "resolved_human_thread_passes rc=$rc err=$err"; fi
+set_threads "[$(thr false example-bot Bot example-person User)]"
+run "$bin/review-merge-check" 42
+if [ "$rc" -eq 4 ]; then pass bot_thread_joined_by_person_fails; else nope "bot_thread_joined_by_person_fails rc=$rc err=$err"; fi
+set_threads "[$(thr false Author-Bot User example-bot Bot), $(thr false example-bot Bot 'author-bot[bot]' Bot)]"
+run "$bin/review-merge-check" 42
+if [ "$rc" -eq 0 ]; then pass author_thread_passes; else nope "author_thread_passes rc=$rc err=$err"; fi
+set_threads "[$(thr false example-bot Bot)]"
+run "$bin/review-merge-check" 42
+if [ "$rc" -eq 0 ]; then pass bot_thread_passes; else nope "bot_thread_passes rc=$rc err=$err"; fi
+# 100 threads (the most gh-list-threads returns): one past them may be a person's.
+# A reason of its own; the count of a person's threads is not made up.
+set_threads "$(jq -cn --argjson t "$(thr true example-bot Bot)" '[range(100) | $t]')"
+run "$bin/review-merge-check" 42
+if [ "$rc" -eq 4 ] && [[ "$err" == *"not every thread could be read"* ]] && [[ "$err" != *"person's unresolved thread"* ]]; then pass hundred_threads_fail
+else nope "hundred_threads_fail rc=$rc err=$err"; fi
+set_threads "$(jq -cn --argjson t "$(thr true example-bot Bot)" '[range(99) | $t]')"
+run "$bin/review-merge-check" 42
+if [ "$rc" -eq 0 ]; then pass ninety_nine_threads_pass; else nope "ninety_nine_threads_pass rc=$rc err=$err"; fi
+# without a record the exit stays 3, with the thread among the reasons
+clear_record; set_threads "[$(thr false example-person User)]"
+run "$bin/review-merge-check" 42
+if [ "$rc" -eq 3 ] && [[ "$err" == *"person's unresolved thread"* ]]; then pass human_thread_without_record_rc3; else nope "human_thread_without_record_rc3 rc=$rc err=$err"; fi
+set_record "$(base_rec "\"$T1\"")"
+touch "$fix/threads-fail"
+run "$bin/review-merge-check" 42
+if [ "$rc" -eq 1 ] && [ -z "$out" ]; then pass threads_failure_is_1; else nope "threads_failure_is_1 rc=$rc out=$out"; fi
+rm -f "$fix/threads-fail"
+# a thread whose comments cannot be read is not "no comments"
+for bad in '' '{}' '[] []' '[null]' '[{"id":"TH","isResolved":false}]' '[{"id":"TH","isResolved":false,"comments":{"nodes":null}}]' '[{"id":"TH","isResolved":false,"comments":null}]'; do
+  printf '%s' "$bad" >"$fix/threads.json"
+  run "$bin/review-merge-check" 42
+  if [ "$rc" -eq 1 ] && [ -z "$out" ]; then pass "bad_threads_json_is_1 [$bad]"; else nope "bad_threads_json_is_1 [$bad] rc=$rc out=$out"; fi
+done
+set_threads '[]'
+
 # --- a detached HEAD has no record: rc 3, ok false ---------------------------------------
 git -C "$repo" switch -q --detach
 run "$bin/review-merge-check" 42
@@ -295,6 +352,20 @@ mutant approve_thread lib/review-pr.sh 's/plain_approval: \(.*\) and \.commentCo
 mutant deleted_counted lib/review-pr.sh 's/def theirs: .*;$/def theirs: ((.author.login \/\/ null) != null) and ((.author.login | norm) != ($author | norm));/' fx_deleted
 mutant base_compare   review-merge-check '/\.base != \$base/d'                  fx_base
 set_view "$HEAD1" main
+fx_clear()  { set_comments "$(doc "[$reviewer]" '[]')"; }
+fx_hthread(){ fx_clear; set_threads "[$(thr false example-person User)]"; }
+fx_joined() { fx_clear; set_threads "[$(thr false example-bot Bot example-person User)]"; }
+fx_long()   { fx_clear; set_threads "[$(jq -cn '{id: "TH", isResolved: false, comments: {nodes: [range(30) | {author: {login: "example-bot", __typename: "Bot"}, body: "x"}]}}')]"; }
+fx_ghost()  { fx_clear; set_threads "[$(thr false example-bot Bot x User | jq -c '.comments.nodes[1].author = null')]"; }
+fx_hundred(){ fx_clear; set_threads "$(jq -cn --argjson t "$(thr true example-bot Bot)" '[range(100) | $t]')"; }
+mutant hundred_not_counted lib/review-pr.sh 's/truncated: (length >= 100)}/truncated: false}/' fx_hundred
+mutant hundred_not_checked review-merge-check 's/if \[ "\$truncated" = true \]; then/if false; then/' fx_hundred
+mutant human_thread_ignored review-merge-check 's/if \[ "\$people" -gt 0 \]; then/if false; then/' fx_hthread
+mutant joined_not_counted lib/review-pr.sh 's/select((\$n | length) >= 30 or any(\$n\[\]; person))/select(($n | length) >= 30 or ($n[0] | person))/' fx_joined
+mutant long_not_counted lib/review-pr.sh 's/(\$n | length) >= 30 or //' fx_long
+mutant ghost_not_person lib/review-pr.sh 's/(((.author.login \/\/ null) == null) or /(((.author.login \/\/ null) != null) and /' fx_ghost
+set_threads '[]'
+
 
 mutant_rc0() { # <name> <file> <sed> <fixture-fn>: the original passes, the mutant must fail with rc 4
   local name="$1" f="$2" expr="$3" fx="$4" o m; shift 4
@@ -307,6 +378,18 @@ mutant_rc0() { # <name> <file> <sed> <fixture-fn>: the original passes, the muta
 }
 mutant_rc0 author_excluded lib/review-pr.sh 's/def theirs: .*;$/def theirs: true;/' fx_author
 mutant_rc0 author_normalized lib/review-pr.sh 's/ | sub([^)]*)//' fx_suffix
+fx_resolved() { fx_clear; set_threads "[$(thr true example-person User)]"; }
+fx_athread()  { fx_clear; set_threads "[$(thr false Author-Bot User), $(thr false example-bot Bot 'author-bot[bot]' Bot)]"; }
+fx_bthread()  { fx_clear; set_threads "[$(thr false example-bot Bot)]"; }
+fx_athread_suffix() { fx_clear; set_threads "[$(thr false 'Author-Bot[bot]' User)]"; }
+fx_athread_case()   { fx_clear; set_threads "[$(thr false 'AUTHOR-BOT' User)]"; }
+mutant_rc0 thread_suffix_not_removed lib/review-pr.sh '/^rp_human_threads/,$ s/ | sub([^)]*)//' fx_athread_suffix
+mutant_rc0 thread_case_not_ignored lib/review-pr.sh '/^rp_human_threads/,$ s/ascii_downcase | //' fx_athread_case
+mutant_rc0 resolved_counted lib/review-pr.sh 's/select(.isResolved != true)/select(true)/' fx_resolved
+mutant_rc0 author_thread_counted lib/review-pr.sh 's/def person: ((.author.__typename \/\/ "") != "Bot")$/def person: ((.author.__typename \/\/ "") != "Bot") or true/' fx_athread
+mutant_rc0 bot_thread_counted lib/review-pr.sh 's/def person: ((.author.__typename \/\/ "") != "Bot")$/def person: true/' fx_bthread
+set_threads '[]'
+
 # Narrowing the approval back to bots, to reviews without a body, or to the current head must be caught.
 fx_human() { fx_approve "$(rev example-person User APPROVED $HEAD1 0 $T3 | jq -c '.body = "LGTM"')"; }
 fx_body()  { fx_approve "$(rev example-approver Bot APPROVED $HEAD1 0 $T3 | jq -c '.body = "Looks good."')"; }

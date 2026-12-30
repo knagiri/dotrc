@@ -73,7 +73,7 @@ PR の中身を判定しない。
   （`bin/lib/review-list.sh` の `rl_pr_record_path`）を読むため、この skill と `gh-automerge` は PR の
   head branch を checkout した worktree から実行する必要がある（別 branch や main checkout から呼ぶと
   記録が見つからず、または別 PR の記録と一致せず exit 8 になる）
-- exit 8: `review-merge-check <PR>` が非 0（記録無し・読み取り不可・detached HEAD、pr / head / base / `last_seen` 不一致、または PR / コメントの読み取り失敗）、
+- exit 8: `review-merge-check <PR>` が非 0（記録無し・読み取り不可・detached HEAD、pr / head / base / `last_seen` 不一致、人が書き込んだ未解決の thread・thread 100 件以上（全件を読めない）、または PR / コメント / thread の読み取り失敗）、
   または照合結果の JSON 解析失敗・head / base 不一致。設定せず終わる
 - `--admin` 等のフラグは付けられず、branch protection は fallback 後も GitHub 側でそのまま効く
 
@@ -91,7 +91,7 @@ PR の中身を判定しない。
    review-merge-check <PR>
    ```
 
-   非 0（exit 3: 記録無し・読み取り不可・detached HEAD、exit 4: pr / head / base / `last_seen` 不一致、exit 1: 引数不正または PR / コメントの
+   非 0（exit 3: 記録無し・読み取り不可・detached HEAD、exit 4: pr / head / base / `last_seen` 不一致か人が書き込んだ未解決の thread・thread 100 件以上（全件を読めない）、exit 1: 引数不正または PR / コメント / thread の
    読み取り失敗）なら merge せず手順 5（停止・報告）へ抜け、stderr の理由をそのまま書く（遅れて review が
    届いた PR に approve を依頼しないため、依頼の前にここで止める）。exit 0 の stdout JSON から `head` と
    `approve_gate` を得る。

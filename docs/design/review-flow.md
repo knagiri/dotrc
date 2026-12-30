@@ -26,6 +26,13 @@ merge 前の照合は、PR の今の head と base が、独立したレビュ�
 `local-review-loop` を通さない限り merge へ進まない。収束の記録より後に、PR の author 以外の review やコメント
 （行コメントの無い approve は除く）が届いていないこと（`last_seen`）も求める。
 
+人が書き込んだ未解決の thread が残っている PR は、`pr-bot-review` が停止し、merge 前の照合も通さない。bot の指摘と
+違い、人の指摘は一覧に載せて仕分けず、人の返答を待つ。`last_seen` だけでは、収束の記録より前に付いた人の thread が
+記録の値に含まれて照合を通る。thread にならない人の review やコメント（approve に添えた本文等）では止めない。
+`gh-list-threads` は先頭 100 件の thread と、各 thread の先頭 30 件のコメントしか返さない。コメントが 30 件以上の
+未解決 thread は人の thread として数え、thread が 100 件以上なら全件を読めないこと自体で止める。人の指摘が
+読まれないまま merge されるのを防ぐため、読めない分は止める側に倒す。
+
 review と merge は別の skill に分ける。grant の変更を含む PR のように merge を見送る理由があっても、review は
 必要だからである。
 
