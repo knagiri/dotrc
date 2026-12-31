@@ -85,11 +85,23 @@ agent_record() {  # agent_record <name> <args...>
   printf '%s-dir entries=%s\n' "$1" "$(ls -A | wc -l)" >>"$CALLS"
   : >"$FIX/claude_ran"
 }
+agent_save_stdin() {
+  [ -n "${AGENT_BATCH_DIR:-}" ] || return 0
+  local n=0
+  [ ! -f "$AGENT_BATCH_DIR/count" ] || n="$(cat "$AGENT_BATCH_DIR/count")"
+  n=$((n + 1))
+  printf '%s\n' "$n" >"$AGENT_BATCH_DIR/count"
+  cp "$AGENT_STDIN" "$AGENT_BATCH_DIR/stdin-$n"
+  AGENT_BATCH_NUM="$n"
+}
 agent_plan() {
-  local token
+  local token plan_file="$FIX/plan.json"
+  if [ -n "${AGENT_BATCH_DIR:-}" ] && [ -n "${AGENT_BATCH_NUM:-}" ] && [ -e "$AGENT_BATCH_DIR/plan-$AGENT_BATCH_NUM.json" ]; then
+    plan_file="$AGENT_BATCH_DIR/plan-$AGENT_BATCH_NUM.json"
+  fi
   token="$(sed -n 's/^input_end token: //p' "$AGENT_STDIN" | tail -n1)"
   [ -z "${AGENT_NO_TOKEN:-}" ] || token="@TOKEN@"
-  sed "s/@TOKEN@/$token/g" "$FIX/plan.json"
+  sed "s/@TOKEN@/$token/g" "$plan_file"
 }
 STUB
 cat >"$stubdir/claude" <<'STUB'
@@ -97,6 +109,7 @@ cat >"$stubdir/claude" <<'STUB'
 . "$(dirname "$0")/agent-stub-lib"
 agent_record claude "$@"
 cat >"$AGENT_STDIN"
+agent_save_stdin
 [ -z "${AGENT_ERR:-}" ] || printf '%s\n' "$AGENT_ERR" >&2
 # AGENT_RAW replaces the answer (exit AGENT_RC, default 0).
 [ -z "${AGENT_RAW:-}" ] || { printf '%s\n' "$AGENT_RAW"; exit "${AGENT_RC:-0}"; }
@@ -107,7 +120,8 @@ cat >"$stubdir/agy" <<'STUB'
 #!/usr/bin/env bash
 . "$(dirname "$0")/agent-stub-lib"
 agent_record agy "$@"
-jq -r '.message.content' >"$AGENT_STDIN"
+jq -jr '.message.content' >"$AGENT_STDIN"
+agent_save_stdin
 [ -z "${AGENT_ERR:-}" ] || printf '%s\n' "$AGENT_ERR" >&2
 [ -z "${AGENT_RAW:-}" ] || { printf '%s\n' "$AGENT_RAW"; exit "${AGENT_RC:-0}"; }
 [ -z "${AGENT_RC:-}" ] || exit "$AGENT_RC"
@@ -1113,7 +1127,30 @@ plan_mutant() {
 plan_mutant token token 's/elif $plan.input_end != $token then/elif false then/'
 plan_mutant candidate not-a-candidate 's/if $g\[$o.group | tostring\] == null then "op/if false then "op/'
 plan_mutant recent not-recent 's/if $ob\[tostring\] == null then "op/if false then "op/'
-plan_mutant parent already-parented 's/elif $ob\[tostring\].parent != null then/elif false then/'
+# already-parented is doubly guarded: issue-crawl only passes the batch's
+# unparented observations to plan_errors, and plan_errors also rejects
+# parent != null. Break the crawler's filter first (plan_errors alone still
+# rejects #11 with "already has a parent"), then break both to confirm writes.
+mk_mroot plan-parent
+sed 's|--slurpfile o <(jq -c '\''map({number, parent: null})'\'' "\$cdir/batch.json")|--slurpfile o <(jq -c '\''map({number, parent})'\'' "$cdir/obs.json")|' \
+  "$crawl" >"$mroot/bin/issue-crawl"; chmod +x "$mroot/bin/issue-crawl"
+if cmp -s "$crawl" "$mroot/bin/issue-crawl"; then
+  echo "FAIL: the parent crawler mutant is identical; the check below is a no-op"; fail=1
+fi
+jq -c "${reject_jq[already-parented]}" <<<"$base_plan" >"$fix/plan.json"
+run_script "$mroot/bin/issue-crawl"
+if plan_rejected && grep -q 'observation #11 already has a parent' "$tmp/err"; then
+  echo "ok: when obs.json is passed through, plan_errors alone still rejects an already-parented observation"
+else echo "FAIL: parent single-mutant rc=$rc err=$(cat "$tmp/err")"; fail=1; fi
+sed 's/elif $ob\[tostring\].parent != null then/elif false then/' \
+  "$here/../bin/lib/issue-crawl-plan.jq" >"$mroot/bin/lib/issue-crawl-plan.jq"
+if cmp -s "$here/../bin/lib/issue-crawl-plan.jq" "$mroot/bin/lib/issue-crawl-plan.jq"; then
+  echo "FAIL: the parent validator mutant is identical; the check below is a no-op"; fail=1
+fi
+run_script "$mroot/bin/issue-crawl"
+if grep -q '^gh-issue-group ' "$calls"; then
+  echo "ok: without both the batch filter and the parent rule the already-parented plan is written (the case above is discriminating)"
+else echo "FAIL: parent double-mutant still rejected rc=$rc err=$(cat "$tmp/err")"; fail=1; fi
 plan_mutant duplicate assigned-twice 's/| "plan: observation #\\(.\[0\]) is assigned more than once" ]/| empty ]/'
 plan_mutant create-two create-one 's/(\$o.observations | length) < 2/false/'
 plan_mutant title-long title-long 's/length <= 120/true/'
@@ -1508,5 +1545,358 @@ if [ "$rc" -eq 2 ] && ! grep -qE '^(tmux|agent-queue|agent-worktree) ' "$calls" 
   && grep -q 'unsupported delegate agent: bogus' "$tmp/err"; then
   echo "ok: delegate_gate rejects an unsupported agent explicitly instead of falling back to agy"
 else echo "FAIL: delegate bogus agent rc=$rc calls=$(cat "$calls") err=$(cat "$tmp/err")"; fail=1; fi
+
+# --- cluster prompt byte budget, batching and diagnostics ------------------------
+# Invalid ISSUE_CRAWL_CLUSTER_MAX_BYTES values fail before any issue/PR read or write.
+for bad_budget in 0 -5 abc 010; do
+  ISSUE_CRAWL_CLUSTER_MAX_BYTES="$bad_budget" run
+  if [ "$rc" -eq 1 ] && ! grep -qE '^(gh issue|gh pr|gh-issue-group|claude|agy|agent-worktree) ' "$calls" \
+    && grep -q 'ISSUE_CRAWL_CLUSTER_MAX_BYTES' "$tmp/err"; then
+    echo "ok: ISSUE_CRAWL_CLUSTER_MAX_BYTES=$bad_budget exits 1 before reading issues or writing"
+  else echo "FAIL: bad budget ($bad_budget) rc=$rc calls=$(cat "$calls") err=$(cat "$tmp/err")"; fail=1; fi
+done
+mk_mroot budget-env
+sed 's/^\[\[ "\$cluster_max_bytes" =~ \^\[1-9\]\[0-9\]\*\$ \]\] || die .*$/:/' "$crawl" >"$mroot/bin/issue-crawl"; chmod +x "$mroot/bin/issue-crawl"
+if cmp -s "$crawl" "$mroot/bin/issue-crawl"; then
+  echo "FAIL: the budget-env mutant is identical; the check below is a no-op"; fail=1
+fi
+ISSUE_CRAWL_CLUSTER_MAX_BYTES=0 run_script "$mroot/bin/issue-crawl"
+if [ "$rc" -ne 1 ]; then
+  echo "ok: without the env validation ISSUE_CRAWL_CLUSTER_MAX_BYTES=0 is not rejected with exit 1 (the case above is discriminating)"
+else echo "FAIL: budget-env mutant still exited 1"; fail=1; fi
+
+# Extract the JSON payload between BEGIN-DATA-... and END-DATA-... from a saved prompt.
+prompt_json() { sed -n '/^BEGIN-DATA-/,/^END-DATA-/{ /^BEGIN-DATA-/d; /^END-DATA-/d; p; }' "$1"; }
+prompt_obs_ids() { prompt_json "$1" | jq -c '[.observations[].number]'; }
+prompt_group_ids() { prompt_json "$1" | jq -c '[.groups[].number]'; }
+prompt_token() { sed -n 's/^input_end token: //p' "$1" | tail -n1; }
+
+# Four unparented observations in unsorted (newest-first) order, with a
+# createdAt tie between #91 and #92 so tie-breaking by number is exercised too.
+{ echo '['; group 1 OPEN agent-task,group "" "" 11; echo ']'; } >"$fix/groups.json"
+rm -f "$fix/groups_after.json"
+pad500="$(printf 'p%.0s' {1..500})"
+bobs=(
+  "$(obs 11 1 2026-06-20T00:00:00Z p11)"
+  "$(obs 94 null 2026-06-28T00:00:00Z u94 OPEN "obs-94-$pad500")"
+  "$(obs 92 null 2026-06-25T00:00:00Z u92 OPEN "obs-92-$pad500")"
+  "$(obs 91 null 2026-06-25T00:00:00Z u91 OPEN "obs-91-$pad500")"
+  "$(obs 90 null 2026-06-20T00:00:00Z u90 OPEN "obs-90-$pad500")"
+)
+(IFS=,; printf '[%s]\n' "${bobs[*]}") >"$fix/obs_recent.json"
+echo '[]' >"$fix/obs_open.json"
+: >"$fix/branches.txt"
+prs
+printf '%s\n' "$noop_plan" >"$fix/plan.json"
+
+# Measure exact prompt sizes from a single-batch run so the budget adapts to
+# cluster-prompt.md edits without brittle hardcoded constants.
+bdir="$tmp/batches"; rm -rf "$bdir"; mkdir -p "$bdir"
+AGENT_BATCH_DIR="$bdir" run
+all4_bytes="$(wc -c <"$bdir/stdin-1")"
+obs4_json_bytes="$(prompt_json "$bdir/stdin-1" | jq -c '.observations' | tr -d '\n' | wc -c)"
+obs1_json_bytes="$(prompt_json "$bdir/stdin-1" | jq -c '.observations[0]' | tr -d '\n' | wc -c)"
+# base_bytes = prompt with observations: [] (2 bytes instead of $obs4_json_bytes)
+base_prompt_bytes=$((all4_bytes - obs4_json_bytes + 2))
+# Budget that fits 2 observations (with room for groups_after growth) but not 3.
+two_obs_budget=$((base_prompt_bytes + obs1_json_bytes * 2 + 250))
+
+# (1) Oldest-first batching, fresh tokens per batch, and group re-read after a
+# write so batch 2 sees the newly created group #500.
+{
+  echo '['
+  group 1 OPEN agent-task,group "" "" 11; echo ,
+  group 500 OPEN agent-task,group "" "" 90,91
+  echo ']'
+} >"$fix/groups_after.json"
+rm -rf "$bdir"; mkdir -p "$bdir"
+jq -nc --argjson a "$(op create 0 0 0 '[90,91]' 'batched root cause' "$body_create")" \
+  '{input_end:"@TOKEN@", operations:[$a]}' >"$bdir/plan-1.json"
+jq -nc --argjson a "$(op attach 500 0 0 '[92,94]' '' '')" \
+  '{input_end:"@TOKEN@", operations:[$a]}' >"$bdir/plan-2.json"
+AGENT_BATCH_DIR="$bdir" ISSUE_CRAWL_CLUSTER_MAX_BYTES="$two_obs_budget" run
+b1_bytes="$(wc -c <"$bdir/stdin-1" 2>/dev/null || echo 0)"
+b2_bytes="$(wc -c <"$bdir/stdin-2" 2>/dev/null || echo 0)"
+group_reads="$(grep -c '^gh issue list .* --label group ' "$calls")"
+if [ "$rc" -eq 0 ] && [ "$(cat "$bdir/count" 2>/dev/null)" = 2 ] \
+  && [ "$(prompt_obs_ids "$bdir/stdin-1")" = '[90,91]' ] \
+  && [ "$(prompt_obs_ids "$bdir/stdin-2")" = '[92,94]' ] \
+  && [ "$b1_bytes" -le "$two_obs_budget" ] && [ "$b2_bytes" -le "$two_obs_budget" ] \
+  && [ "$(prompt_group_ids "$bdir/stdin-1")" = '[1]' ] \
+  && [ "$(prompt_group_ids "$bdir/stdin-2")" = '[1,500]' ] \
+  && [ "$(prompt_token "$bdir/stdin-1")" != "$(prompt_token "$bdir/stdin-2")" ] \
+  && [ "$group_reads" -eq 4 ] \
+  && called "gh-issue-group attach 500 90 91" && called "gh-issue-group attach 500 92 94"; then
+  echo "ok: unparented observations split oldest-first into budget-sized batches, with fresh tokens and group re-read after writes"
+else echo "FAIL: multi-batch oldest-first rc=$rc count=$(cat "$bdir/count" 2>/dev/null) b1=$(prompt_obs_ids "$bdir/stdin-1" 2>/dev/null) b2=$(prompt_obs_ids "$bdir/stdin-2" 2>/dev/null) g2=$(prompt_group_ids "$bdir/stdin-2" 2>/dev/null) greads=$group_reads err=$(cat "$tmp/err")"; fail=1; fi
+
+# Discrimination (1a): without sort_by(.createdAt, .number), newest-first input
+# puts [94,92] in batch 1 instead of [90,91].
+mk_mroot batch-sort
+sed 's/ | sort_by(\.createdAt, \.number)//' "$crawl" >"$mroot/bin/issue-crawl"; chmod +x "$mroot/bin/issue-crawl"
+if cmp -s "$crawl" "$mroot/bin/issue-crawl"; then
+  echo "FAIL: the batch-sort mutant is identical; the check below is a no-op"; fail=1
+fi
+rm -rf "$bdir"; mkdir -p "$bdir"
+AGENT_BATCH_DIR="$bdir" ISSUE_CRAWL_CLUSTER_MAX_BYTES="$two_obs_budget" run_script "$mroot/bin/issue-crawl"
+if [ "$(prompt_obs_ids "$bdir/stdin-1")" = '[94,92]' ]; then
+  echo "ok: without sorting batch 1 receives newest observations first (the oldest-first case above is discriminating)"
+else echo "FAIL: batch-sort mutant b1=$(prompt_obs_ids "$bdir/stdin-1" 2>/dev/null)"; fail=1; fi
+
+# Discrimination (1b): without the batch-packing budget break, all 4
+# observations are sent in a single oversized prompt.
+mk_mroot batch-pack
+sed 's/\[ "\$next_bytes" -le "\$cluster_max_bytes" \] || break/true/' "$crawl" >"$mroot/bin/issue-crawl"; chmod +x "$mroot/bin/issue-crawl"
+if cmp -s "$crawl" "$mroot/bin/issue-crawl"; then
+  echo "FAIL: the batch-pack mutant is identical; the check below is a no-op"; fail=1
+fi
+rm -rf "$bdir"; mkdir -p "$bdir"
+AGENT_BATCH_DIR="$bdir" ISSUE_CRAWL_CLUSTER_MAX_BYTES="$two_obs_budget" run_script "$mroot/bin/issue-crawl"
+if [ "$(cat "$bdir/count" 2>/dev/null)" = 1 ] && [ "$(wc -c <"$bdir/stdin-1")" -gt "$two_obs_budget" ]; then
+  echo "ok: without the packing budget check all observations go in one oversized batch (the split case above is discriminating)"
+else echo "FAIL: batch-pack mutant count=$(cat "$bdir/count" 2>/dev/null) bytes=$(wc -c <"$bdir/stdin-1" 2>/dev/null)"; fail=1; fi
+
+# Discrimination (1c): without re-reading groups after a write, batch 2 does
+# not see group #500 and fails validation.
+mk_mroot batch-reread
+sed 's/if \[ "\$need_reread" = 1 \]; then/if false; then/' "$crawl" >"$mroot/bin/issue-crawl"; chmod +x "$mroot/bin/issue-crawl"
+if cmp -s "$crawl" "$mroot/bin/issue-crawl"; then
+  echo "FAIL: the batch-reread mutant is identical; the check below is a no-op"; fail=1
+fi
+rm -rf "$bdir"; mkdir -p "$bdir"
+jq -nc --argjson a "$(op create 0 0 0 '[90,91]' 'batched root cause' "$body_create")" \
+  '{input_end:"@TOKEN@", operations:[$a]}' >"$bdir/plan-1.json"
+jq -nc --argjson a "$(op attach 500 0 0 '[92,94]' '' '')" \
+  '{input_end:"@TOKEN@", operations:[$a]}' >"$bdir/plan-2.json"
+AGENT_BATCH_DIR="$bdir" ISSUE_CRAWL_CLUSTER_MAX_BYTES="$two_obs_budget" run_script "$mroot/bin/issue-crawl"
+if [ "$rc" -eq 2 ] && [ "$(prompt_group_ids "$bdir/stdin-2")" = '[1]' ] \
+  && grep -q 'group #500 is not a candidate' "$tmp/err"; then
+  echo "ok: without group re-read batch 2 misses group #500 and rejects the plan (the re-read case above is discriminating)"
+else echo "FAIL: batch-reread mutant rc=$rc g2=$(prompt_group_ids "$bdir/stdin-2" 2>/dev/null) err=$(cat "$tmp/err")"; fail=1; fi
+
+# Re-read before batch 2 also re-runs the sub-issue completeness check.
+jq '(.[] | select(.number == 500) | .subIssuesSummary.total) = 99' "$fix/groups_after.json" >"$tmp/ga.json"
+cp "$fix/groups_after.json" "$tmp/ga.keep"; mv "$tmp/ga.json" "$fix/groups_after.json"
+rm -rf "$bdir"; mkdir -p "$bdir"
+jq -nc --argjson a "$(op create 0 0 0 '[90,91]' 'batched root cause' "$body_create")" \
+  '{input_end:"@TOKEN@", operations:[$a]}' >"$bdir/plan-1.json"
+jq -nc --argjson a "$(op attach 500 0 0 '[92,94]' '' '')" \
+  '{input_end:"@TOKEN@", operations:[$a]}' >"$bdir/plan-2.json"
+AGENT_BATCH_DIR="$bdir" ISSUE_CRAWL_CLUSTER_MAX_BYTES="$two_obs_budget" run
+if [ "$rc" -eq 2 ] && [ "$(cat "$bdir/count" 2>/dev/null)" = 1 ] \
+  && grep -q 'sub-issue list of group(s) #500 is incomplete' "$tmp/err"; then
+  echo "ok: an incomplete sub-issue list on group re-read stops before batch 2 runs"
+else echo "FAIL: reread sub-issues rc=$rc count=$(cat "$bdir/count" 2>/dev/null) err=$(cat "$tmp/err")"; fail=1; fi
+mv "$tmp/ga.keep" "$fix/groups_after.json"
+
+# (2) Empty operations or unassigned observations terminate without looping,
+# never send an observation twice, and skip group re-read when nothing wrote.
+rm -f "$fix/groups_after.json"
+rm -rf "$bdir"; mkdir -p "$bdir"
+printf '%s\n' "$noop_plan" >"$fix/plan.json"
+AGENT_BATCH_DIR="$bdir" ISSUE_CRAWL_CLUSTER_MAX_BYTES="$two_obs_budget" run
+group_reads="$(grep -c '^gh issue list .* --label group ' "$calls")"
+if [ "$rc" -eq 0 ] && [ "$(cat "$bdir/count" 2>/dev/null)" = 2 ] \
+  && [ "$(prompt_obs_ids "$bdir/stdin-1")" = '[90,91]' ] \
+  && [ "$(prompt_obs_ids "$bdir/stdin-2")" = '[92,94]' ] \
+  && [ "$group_reads" -eq 2 ]; then
+  echo "ok: empty plans across batches finish without looping, never resend observations, and do not re-read groups"
+else echo "FAIL: empty multi-batch rc=$rc count=$(cat "$bdir/count" 2>/dev/null) greads=$group_reads err=$(cat "$tmp/err")"; fail=1; fi
+
+# Partial assignment (leaving #91 and #94 unparented) also terminates cleanly.
+rm -rf "$bdir"; mkdir -p "$bdir"
+jq -nc --argjson a "$(op attach 1 0 0 '[90]' '' '')" '{input_end:"@TOKEN@", operations:[$a]}' >"$bdir/plan-1.json"
+jq -nc --argjson a "$(op attach 1 0 0 '[92]' '' '')" '{input_end:"@TOKEN@", operations:[$a]}' >"$bdir/plan-2.json"
+AGENT_BATCH_DIR="$bdir" ISSUE_CRAWL_CLUSTER_MAX_BYTES="$two_obs_budget" run
+if [ "$rc" -eq 0 ] && [ "$(cat "$bdir/count" 2>/dev/null)" = 2 ] \
+  && [ "$(prompt_obs_ids "$bdir/stdin-1")" = '[90,91]' ] \
+  && [ "$(prompt_obs_ids "$bdir/stdin-2")" = '[92,94]' ] \
+  && called "gh-issue-group attach 1 90" && called "gh-issue-group attach 1 92"; then
+  echo "ok: leaving ambiguous observations unparented does not resend them or loop"
+else echo "FAIL: partial assignment rc=$rc count=$(cat "$bdir/count" 2>/dev/null) b2=$(prompt_obs_ids "$bdir/stdin-2" 2>/dev/null) err=$(cat "$tmp/err")"; fail=1; fi
+
+# Discrimination (2a): always setting need_reread=1 triggers an unnecessary
+# group re-read on empty plans.
+mk_mroot noop-reread
+sed 's/\[ "\$batch_wrote" = 0 \] || need_reread=1/need_reread=1/' "$crawl" >"$mroot/bin/issue-crawl"; chmod +x "$mroot/bin/issue-crawl"
+if cmp -s "$crawl" "$mroot/bin/issue-crawl"; then
+  echo "FAIL: the noop-reread mutant is identical; the check below is a no-op"; fail=1
+fi
+rm -rf "$bdir"; mkdir -p "$bdir"
+AGENT_BATCH_DIR="$bdir" ISSUE_CRAWL_CLUSTER_MAX_BYTES="$two_obs_budget" run_script "$mroot/bin/issue-crawl"
+if [ "$(grep -c '^gh issue list .* --label group ' "$calls")" -eq 3 ]; then
+  echo "ok: without the batch_wrote gate an empty batch still re-reads groups (the no-reread check above is discriminating)"
+else echo "FAIL: noop-reread mutant greads=$(grep -c '^gh issue list .* --label group ' "$calls")"; fail=1; fi
+
+# Discrimination (2b): slicing from 0 instead of $batch_start resends earlier
+# observations in batch 2.
+mk_mroot batch-slice
+sed 's/\.\[\$start:\$end\]/.[0:$end]/' "$crawl" >"$mroot/bin/issue-crawl"; chmod +x "$mroot/bin/issue-crawl"
+if cmp -s "$crawl" "$mroot/bin/issue-crawl"; then
+  echo "FAIL: the batch-slice mutant is identical; the check below is a no-op"; fail=1
+fi
+rm -rf "$bdir"; mkdir -p "$bdir"
+AGENT_BATCH_DIR="$bdir" ISSUE_CRAWL_CLUSTER_MAX_BYTES="$two_obs_budget" run_script "$mroot/bin/issue-crawl"
+if [ "$(prompt_obs_ids "$bdir/stdin-2")" != '[92,94]' ]; then
+  echo "ok: slicing from 0 resends batch 1 observations in batch 2 (the non-resend check above is discriminating)"
+else echo "FAIL: batch-slice mutant still gave [92,94]"; fail=1; fi
+
+# (3) Fixed prompt (instructions + markers + groups + empty observations + token)
+# exceeding budget stops with exit 2 without invoking the agent.
+too_small_budget=$((base_prompt_bytes - 1))
+ISSUE_CRAWL_CLUSTER_MAX_BYTES="$too_small_budget" run
+if [ "$rc" -eq 2 ] && ! grep -qE '^(claude|agy|gh-issue-group) ' "$calls" \
+  && grep -q "fixed prompt alone is $base_prompt_bytes bytes (budget $too_small_budget)" "$tmp/err"; then
+  echo "ok: fixed prompt exceeding budget exits 2 with bytes and budget on stderr without starting the agent"
+else echo "FAIL: fixed-prompt budget rc=$rc calls=$(cat "$calls") err=$(cat "$tmp/err")"; fail=1; fi
+mk_mroot base-budget
+sed 's/if \[ "\$base_bytes" -gt "\$cluster_max_bytes" \]; then/if false; then/' "$crawl" >"$mroot/bin/issue-crawl"; chmod +x "$mroot/bin/issue-crawl"
+if cmp -s "$crawl" "$mroot/bin/issue-crawl"; then
+  echo "FAIL: the base-budget mutant is identical; the check below is a no-op"; fail=1
+fi
+ISSUE_CRAWL_CLUSTER_MAX_BYTES="$too_small_budget" run_script "$mroot/bin/issue-crawl"
+if ! grep -q 'fixed prompt alone' "$tmp/err"; then
+  echo "ok: without the fixed-prompt guard the fixed-prompt error disappears (the case above is discriminating)"
+else echo "FAIL: base-budget mutant still printed fixed prompt error"; fail=1; fi
+
+# (4) One huge observation that alone exceeds the budget is skipped (logged with
+# number and bytes, failed=1 -> exit 2), while the remaining observations still
+# run and write.
+pad2500="$(printf 'h%.0s' {1..2500})"
+hobs=(
+  "$(obs 11 1 2026-06-20T00:00:00Z p11)"
+  "$(obs 90 null 2026-06-20T00:00:00Z u90 OPEN "small-90")"
+  "$(obs 91 null 2026-06-22T00:00:00Z u91 OPEN "huge-91-$pad2500")"
+  "$(obs 92 null 2026-06-25T00:00:00Z u92 OPEN "small-92")"
+)
+(IFS=,; printf '[%s]\n' "${hobs[*]}") >"$fix/obs_recent.json"
+huge_budget=$((base_prompt_bytes + 500))
+rm -rf "$bdir"; mkdir -p "$bdir"
+jq -nc --argjson a "$(op attach 1 0 0 '[90]' '' '')" '{input_end:"@TOKEN@", operations:[$a]}' >"$bdir/plan-1.json"
+jq -nc --argjson a "$(op attach 1 0 0 '[92]' '' '')" '{input_end:"@TOKEN@", operations:[$a]}' >"$bdir/plan-2.json"
+AGENT_BATCH_DIR="$bdir" ISSUE_CRAWL_CLUSTER_MAX_BYTES="$huge_budget" run
+if [ "$rc" -eq 2 ] && [ "$(cat "$bdir/count" 2>/dev/null)" = 2 ] \
+  && [ "$(prompt_obs_ids "$bdir/stdin-1")" = '[90]' ] \
+  && [ "$(prompt_obs_ids "$bdir/stdin-2")" = '[92]' ] \
+  && called "gh-issue-group attach 1 90" && called "gh-issue-group attach 1 92" \
+  && grep -qE 'observation #91 is too large to fit \([0-9]+ bytes with fixed prompt, [0-9]+ bytes alone; budget '"$huge_budget"'\)' "$tmp/err"; then
+  echo "ok: an observation exceeding the budget alone is skipped with number/bytes logged, exit 2, and others still run"
+else echo "FAIL: huge single obs rc=$rc count=$(cat "$bdir/count" 2>/dev/null) err=$(cat "$tmp/err") calls=$(cat "$calls")"; fail=1; fi
+
+# Discrimination (4a): forgetting failed=1 when skipping exits 0 instead of 2.
+mk_mroot huge-fail
+sed '/observation #\${obs_nums\[idx\]} is too large/{n; s/failed=1/:/;}' "$crawl" >"$mroot/bin/issue-crawl"; chmod +x "$mroot/bin/issue-crawl"
+if cmp -s "$crawl" "$mroot/bin/issue-crawl"; then
+  echo "FAIL: the huge-fail mutant is identical; the check below is a no-op"; fail=1
+fi
+rm -rf "$bdir"; mkdir -p "$bdir"
+jq -nc --argjson a "$(op attach 1 0 0 '[90]' '' '')" '{input_end:"@TOKEN@", operations:[$a]}' >"$bdir/plan-1.json"
+jq -nc --argjson a "$(op attach 1 0 0 '[92]' '' '')" '{input_end:"@TOKEN@", operations:[$a]}' >"$bdir/plan-2.json"
+AGENT_BATCH_DIR="$bdir" ISSUE_CRAWL_CLUSTER_MAX_BYTES="$huge_budget" run_script "$mroot/bin/issue-crawl"
+if [ "$rc" -eq 0 ]; then
+  echo "ok: without failed=1 a skipped oversized observation exits 0 (the exit-2 check above is discriminating)"
+else echo "FAIL: huge-fail mutant rc=$rc"; fail=1; fi
+
+# Discrimination (4b): without the single-observation budget check, #91 is sent
+# to the agent in an oversized prompt.
+mk_mroot huge-skip
+sed 's/if \[ "\$one_bytes" -gt "\$cluster_max_bytes" \]; then/if false; then/' "$crawl" >"$mroot/bin/issue-crawl"; chmod +x "$mroot/bin/issue-crawl"
+if cmp -s "$crawl" "$mroot/bin/issue-crawl"; then
+  echo "FAIL: the huge-skip mutant is identical; the check below is a no-op"; fail=1
+fi
+rm -rf "$bdir"; mkdir -p "$bdir"
+printf '%s\n' "$noop_plan" >"$fix/plan.json"
+AGENT_BATCH_DIR="$bdir" ISSUE_CRAWL_CLUSTER_MAX_BYTES="$huge_budget" run_script "$mroot/bin/issue-crawl"
+if grep -q '"number":91' "$bdir"/stdin-*; then
+  echo "ok: without the single-observation guard the huge observation is sent to the agent (the skip case above is discriminating)"
+else echo "FAIL: huge-skip mutant did not send #91"; fail=1; fi
+
+# (5) Validation failure prints the batch prompt's exact bytes and the first 80
+# bytes of input_end on one line, with newlines and control characters stripped.
+dobs=(
+  "$(obs 11 1 2026-06-20T00:00:00Z p11)"
+  "$(obs 90 null 2026-06-20T00:00:00Z u90 OPEN "SECRET-OBS-BODY")"
+)
+(IFS=,; printf '[%s]\n' "${dobs[*]}") >"$fix/obs_recent.json"
+long_ie=$'trunc\nline2\r\t\x07\x1b'
+long_ie="${long_ie}$(printf 'Z%.0s' {1..90})TAIL-MUST-NOT-APPEAR"
+jq -nc --arg ie "$long_ie" '{input_end:$ie, operations:[]}' >"$fix/plan.json"
+run
+actual_prompt_bytes="$(wc -c <"$tmp/stdin")"
+diag_line="$(grep '^error: cluster: the plan breaks the rules' "$tmp/err")"
+if plan_rejected && [ "$(printf '%s\n' "$diag_line" | wc -l)" -eq 1 ] \
+  && grep -qF "prompt=$actual_prompt_bytes bytes, input_end=trunc line2  $(printf 'Z%.0s' {1..67})" <<<"$diag_line" \
+  && ! grep -q 'TAIL-MUST-NOT-APPEAR' "$tmp/err" \
+  && ! grep -q 'SECRET-OBS-BODY' "$tmp/err" \
+  && ! LC_ALL=C grep -q $'[\x01-\x08\x0b-\x1f\x7f]' <<<"$diag_line"; then
+  echo "ok: validation failure logs exact prompt bytes and sanitized first 80 bytes of input_end on one line without leaking obs bodies"
+else echo "FAIL: validation diag rc=$rc bytes=$actual_prompt_bytes diag=[$diag_line] err=$(cat "$tmp/err")"; fail=1; fi
+
+# Discrimination (5a): without head -c 80, text past 80 bytes leaks into stderr.
+mk_mroot diag-trunc
+sed 's/ | head -c 80//' "$crawl" >"$mroot/bin/issue-crawl"; chmod +x "$mroot/bin/issue-crawl"
+if cmp -s "$crawl" "$mroot/bin/issue-crawl"; then
+  echo "FAIL: the diag-trunc mutant is identical; the check below is a no-op"; fail=1
+fi
+run_script "$mroot/bin/issue-crawl"
+if plan_rejected && grep -q 'TAIL-MUST-NOT-APPEAR' "$tmp/err"; then
+  echo "ok: without head -c 80 the tail past 80 bytes appears on stderr (the truncation check above is discriminating)"
+else echo "FAIL: diag-trunc mutant still truncated rc=$rc err=$(cat "$tmp/err")"; fail=1; fi
+
+# Discrimination (5b): without stripping control chars, raw ESC/BEL/newline leak.
+mk_mroot diag-ctrl
+sed 's/| LC_ALL=C tr '\''\\r\\n\\t'\'' '\''   '\'' | LC_ALL=C tr -d '\''\\000-\\037\\177'\'' //' "$crawl" >"$mroot/bin/issue-crawl"; chmod +x "$mroot/bin/issue-crawl"
+if cmp -s "$crawl" "$mroot/bin/issue-crawl"; then
+  echo "FAIL: the diag-ctrl mutant is identical; the check below is a no-op"; fail=1
+fi
+run_script "$mroot/bin/issue-crawl"
+if plan_rejected && { grep -q '^line2' "$tmp/err" || LC_ALL=C grep -q $'[\x07\x1b]' "$tmp/err"; }; then
+  echo "ok: without sanitization newlines/control chars leak into stderr (the sanitization check above is discriminating)"
+else echo "FAIL: diag-ctrl mutant did not leak control chars rc=$rc err=$(cat "$tmp/err")"; fail=1; fi
+
+# Discrimination (5c): without printing prompt bytes and input_end, both disappear.
+mk_mroot diag-info
+sed 's/ (prompt=\$prompt_bytes bytes, input_end=\$ie)//' "$crawl" >"$mroot/bin/issue-crawl"; chmod +x "$mroot/bin/issue-crawl"
+if cmp -s "$crawl" "$mroot/bin/issue-crawl"; then
+  echo "FAIL: the diag-info mutant is identical; the check below is a no-op"; fail=1
+fi
+run_script "$mroot/bin/issue-crawl"
+if plan_rejected && ! grep -q "prompt=$actual_prompt_bytes bytes" "$tmp/err" && ! grep -q 'input_end=' "$tmp/err"; then
+  echo "ok: without the diagnostic suffix prompt bytes and input_end disappear (the diagnostic check above is discriminating)"
+else echo "FAIL: diag-info mutant still logged diagnostics rc=$rc err=$(cat "$tmp/err")"; fail=1; fi
+
+# (6) A plan referencing an unparented observation that belongs to another batch
+# is rejected with nothing written, and subsequent batches do not run.
+oobs=(
+  "$(obs 11 1 2026-06-20T00:00:00Z p11)"
+  "$(obs 90 null 2026-06-20T00:00:00Z u90 OPEN "obs-90-$pad500")"
+  "$(obs 91 null 2026-06-25T00:00:00Z u91 OPEN "obs-91-$pad500")"
+)
+(IFS=,; printf '[%s]\n' "${oobs[*]}") >"$fix/obs_recent.json"
+one_obs_budget=$((base_prompt_bytes + obs1_json_bytes + 50))
+rm -rf "$bdir"; mkdir -p "$bdir"
+jq -nc --argjson a "$(op attach 1 0 0 '[91]' '' '')" '{input_end:"@TOKEN@", operations:[$a]}' >"$bdir/plan-1.json"
+printf '%s\n' "$noop_plan" >"$bdir/plan-2.json"
+AGENT_BATCH_DIR="$bdir" ISSUE_CRAWL_CLUSTER_MAX_BYTES="$one_obs_budget" run
+if plan_rejected && [ "$(cat "$bdir/count" 2>/dev/null)" = 1 ] \
+  && [ "$(prompt_obs_ids "$bdir/stdin-1")" = '[90]' ]; then
+  echo "ok: a plan referencing an observation outside the current batch is rejected and stops before batch 2"
+else echo "FAIL: out-of-batch ref rc=$rc count=$(cat "$bdir/count" 2>/dev/null) err=$(cat "$tmp/err") calls=$(cat "$calls")"; fail=1; fi
+
+# Discrimination (6): passing all of obs.json instead of batch.json lets batch 1
+# attach #91 even though #91 was not in batch 1's prompt.
+mk_mroot out-of-batch
+sed 's|--slurpfile o <(jq -c '\''map({number, parent: null})'\'' "\$cdir/batch.json")|--slurpfile o <(jq -c '\''map({number, parent})'\'' "$cdir/obs.json")|' \
+  "$crawl" >"$mroot/bin/issue-crawl"; chmod +x "$mroot/bin/issue-crawl"
+if cmp -s "$crawl" "$mroot/bin/issue-crawl"; then
+  echo "FAIL: the out-of-batch mutant is identical; the check below is a no-op"; fail=1
+fi
+rm -rf "$bdir"; mkdir -p "$bdir"
+jq -nc --argjson a "$(op attach 1 0 0 '[91]' '' '')" '{input_end:"@TOKEN@", operations:[$a]}' >"$bdir/plan-1.json"
+printf '%s\n' "$noop_plan" >"$bdir/plan-2.json"
+AGENT_BATCH_DIR="$bdir" ISSUE_CRAWL_CLUSTER_MAX_BYTES="$one_obs_budget" run_script "$mroot/bin/issue-crawl"
+if [ "$rc" -eq 0 ] && called "gh-issue-group attach 1 91"; then
+  echo "ok: validating against obs.json lets an out-of-batch observation be written (the batch-only check above is discriminating)"
+else echo "FAIL: out-of-batch mutant rc=$rc calls=$(cat "$calls") err=$(cat "$tmp/err")"; fail=1; fi
 
 exit "$fail"
