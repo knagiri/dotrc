@@ -28,7 +28,7 @@ done になる。閉じ忘れた委譲先は最後のターンが完了報告の
 もう走っているので、失うのは link だけにする）。
 
 link には委譲先の `repo`（worktree の origin が GitHub なら `owner/repo`）と `branch` も載せ、
-`claude-queue watch` が後から `pr`（その branch の PR 番号）を埋める。picker で PR 番号・branch 名から
+`agent-queue watch` が後から `pr`（その branch の PR 番号）を埋める。picker で PR 番号・branch 名から
 tree を引くためで、`claude-worktree` 自身は gh を呼ばない（token の無い起動経路でも link を書けるよう、
 解決は watch が tick ごとに再試行する）。re-link は repo と branch が両方変わらないときだけ `pr` を保つ。
 
@@ -84,7 +84,7 @@ gone はプロセスの軸の値で、その導出は [claude-queue-instances.md
 link の循環は `claude-worktree` からは生じないが、テーブルは禁じていない。session id 順に祖先を上り、
 既に訪れた id へ戻る link を切って root にする。
 
-## 休眠での扱い（`claude-queue watch`）
+## 休眠での扱い（`agent-queue watch`）
 
 休眠（[claude-queue-lifecycle.md](claude-queue-lifecycle.md)「休眠」節）は、最後の assistant ターンに
 `SendMessage` がある session を返信待ちとみなして止めない。委譲元へ質問して返信を待つ委譲先を止めると、
@@ -108,7 +108,7 @@ idle であることの検査は孤児でも変えない。
 gone として一覧に残り、resume すれば同じ session id で戻る。
 
 ```
-claude-queue watch [--idle-minutes <n>] [--dry-run]
+agent-queue watch [--idle-minutes <n>] [--dry-run]
 ```
 
 - **作業は done にしない**。interactive は claude プロセスに SIGTERM を送り、`claude agents` の一覧から
