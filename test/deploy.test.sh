@@ -961,4 +961,142 @@ else
   echo "skip: jq or flock not available; agy and claude settings migration not exercised"
 fi
 
+# --- Case O: machine-local ~/.gitconfig creation -----------------------------
+# Created with comments only when absent so `git config --global` writes there
+# instead of into the tracked dot/git/config; any pre-existing file (filled or
+# empty) or symlink (valid or broken) is left untouched.
+orepo="$sandbox/orepo"
+mkdir -p "$orepo/bin" "$orepo/rc" "$orepo/dot/git"
+: >"$orepo/rc/bashrc"
+printf '[user]\n\tname = xdg-user\n[pull]\n\trebase = false\n' >"$orepo/dot/git/config"
+cp "$src" "$orepo/bin/deploy.sh"
+chmod +x "$orepo/bin/deploy.sh"
+orepo="$(cd "$orepo" && pwd -P)"
+
+# O1: absent -> created with comments only, valid for git, and redirects --global.
+home_o1="$sandbox/home_o1"; mkdir -p "$home_o1/.config"
+stderr_o1="$sandbox/stderr_o1"
+run_capture_stderr "$orepo/bin/deploy.sh" "$home_o1" "$stderr_o1"; rc_o1=$?
+o1_cfg="$home_o1/.gitconfig"
+o1_list="$(git config -f "$o1_cfg" --list 2>/dev/null)"; o1_list_rc=$?
+check "a missing ~/.gitconfig is created as a comment-only regular file and reported on stderr" \
+  "$(if [ "$rc_o1" -eq 0 ] && [ -f "$o1_cfg" ] && [ ! -L "$o1_cfg" ] && [ -s "$o1_cfg" ] \
+       && grep -qF "deploy.sh: created $o1_cfg; set user.signingkey (or gpg.ssh.defaultKeyCommand) there" "$stderr_o1" \
+       && ! grep -qE '^[[:space:]]*[^#[:space:]]' "$o1_cfg" \
+       && [ "$o1_list_rc" -eq 0 ] && [ -z "$o1_list" ]
+     then echo 0; else echo 1; fi)"
+
+xdg_before="$(cat "$orepo/dot/git/config")"
+sandboxed "$home_o1" git config --global user.name local-user
+xdg_after="$(cat "$orepo/dot/git/config")"
+check "with deployed ~/.gitconfig, git config --global writes there without touching dot/git/config and overrides XDG" \
+  "$(if [ "$xdg_before" = "$xdg_after" ] \
+       && [ "$(sandboxed "$home_o1" git config --get user.name 2>/dev/null)" = "local-user" ] \
+       && [ "$(sandboxed "$home_o1" git config --get pull.rebase 2>/dev/null)" = "false" ] \
+       && grep -qF 'name = local-user' "$o1_cfg"
+     then echo 0; else echo 1; fi)"
+
+# O2: pre-existing regular file with content -> left untouched, quiet on re-run.
+stderr_o2="$sandbox/stderr_o2"
+o1_before="$(cat "$o1_cfg")"
+run_capture_stderr "$orepo/bin/deploy.sh" "$home_o1" "$stderr_o2"; rc_o2=$?
+check "a re-run leaves an existing ~/.gitconfig with content untouched" \
+  "$(if [ "$rc_o2" -eq 0 ] && [ "$(cat "$o1_cfg")" = "$o1_before" ] \
+       && ! grep -qF "deploy.sh: created $o1_cfg" "$stderr_o2"
+     then echo 0; else echo 1; fi)"
+
+# O3: pre-existing empty regular file -> left empty.
+home_o3="$sandbox/home_o3"; mkdir -p "$home_o3/.config"
+: >"$home_o3/.gitconfig"
+stderr_o3="$sandbox/stderr_o3"
+run_capture_stderr "$orepo/bin/deploy.sh" "$home_o3" "$stderr_o3"; rc_o3=$?
+check "an existing empty ~/.gitconfig is left empty" \
+  "$(if [ "$rc_o3" -eq 0 ] && [ -f "$home_o3/.gitconfig" ] && [ ! -L "$home_o3/.gitconfig" ] \
+       && [ ! -s "$home_o3/.gitconfig" ] \
+       && ! grep -qF "deploy.sh: created $home_o3/.gitconfig" "$stderr_o3"
+     then echo 0; else echo 1; fi)"
+
+# O4: pre-existing valid symlink -> symlink and its target content stay intact.
+home_o4="$sandbox/home_o4"; mkdir -p "$home_o4/.config"
+o4_target="$sandbox/o4-target.gitconfig"
+printf '[user]\n\tname = symlink-user\n' >"$o4_target"
+ln -s "$o4_target" "$home_o4/.gitconfig"
+stderr_o4="$sandbox/stderr_o4"
+run_capture_stderr "$orepo/bin/deploy.sh" "$home_o4" "$stderr_o4"; rc_o4=$?
+check "an existing valid ~/.gitconfig symlink and its target are left untouched" \
+  "$(if [ "$rc_o4" -eq 0 ] && links_to "$home_o4/.gitconfig" "$o4_target" \
+       && [ "$(cat "$o4_target")" = "$(printf '[user]\n\tname = symlink-user')" ] \
+       && ! grep -qF "deploy.sh: created $home_o4/.gitconfig" "$stderr_o4"
+     then echo 0; else echo 1; fi)"
+
+# O5: pre-existing broken symlink -> kept untouched, target not created, reported on stderr.
+home_o5="$sandbox/home_o5"; mkdir -p "$home_o5/.config"
+o5_missing="$sandbox/o5-missing.gitconfig"
+ln -s "$o5_missing" "$home_o5/.gitconfig"
+stderr_o5="$sandbox/stderr_o5"
+run_capture_stderr "$orepo/bin/deploy.sh" "$home_o5" "$stderr_o5"; rc_o5=$?
+check "a broken ~/.gitconfig symlink is kept, its target is not created, and the skip is reported" \
+  "$(if [ "$rc_o5" -eq 0 ] && links_to "$home_o5/.gitconfig" "$o5_missing" \
+       && [ ! -e "$o5_missing" ] \
+       && grep -qF "is a broken symlink; skipped creating $home_o5/.gitconfig" "$stderr_o5"
+     then echo 0; else echo 1; fi)"
+
+# O6: pre-existing directory -> left untouched, quiet (neither created nor skipped).
+home_o_dir="$sandbox/home_o_dir"; mkdir -p "$home_o_dir/.config" "$home_o_dir/.gitconfig"
+stderr_o_dir="$sandbox/stderr_o_dir"
+run_capture_stderr "$orepo/bin/deploy.sh" "$home_o_dir" "$stderr_o_dir"; rc_o_dir=$?
+check "an existing ~/.gitconfig directory is left untouched and reported as neither created nor skipped" \
+  "$(if [ "$rc_o_dir" -eq 0 ] && [ -d "$home_o_dir/.gitconfig" ] && [ ! -L "$home_o_dir/.gitconfig" ] \
+       && ! grep -qF "deploy.sh: created $home_o_dir/.gitconfig" "$stderr_o_dir" \
+       && ! grep -qF "skipped creating $home_o_dir/.gitconfig" "$stderr_o_dir"
+     then echo 0; else echo 1; fi)"
+
+# O7: unwritable HOME -> failure reported on stderr, exits 0, no file created.
+if [ "$(id -u)" -ne 0 ]; then
+  home_o_ro="$sandbox/home_o_ro"; mkdir -p "$home_o_ro/.config"
+  chmod a-w "$home_o_ro"
+  stderr_o_ro="$sandbox/stderr_o_ro"
+  run_capture_stderr "$orepo/bin/deploy.sh" "$home_o_ro" "$stderr_o_ro"; rc_o_ro=$?
+  chmod u+w "$home_o_ro"
+  check "an unwritable HOME reports failed creation on stderr, leaves no ~/.gitconfig, and exits 0" \
+    "$(if [ "$rc_o_ro" -eq 0 ] && [ ! -e "$home_o_ro/.gitconfig" ] && [ ! -L "$home_o_ro/.gitconfig" ] \
+         && grep -qF "deploy.sh: failed to create $home_o_ro/.gitconfig" "$stderr_o_ro"
+       then echo 0; else echo 1; fi)"
+else
+  echo "skip: running as root; unwritable HOME ~/.gitconfig test skipped"
+fi
+
+# Discrimination controls for ~/.gitconfig.
+mutate_bad_o=0
+mutate_o() {  # mutate_o <out> <sed-expr>
+  mutate_file "$orepo/bin/deploy.sh" "$orepo/bin/$1" "$2" \
+    || { echo "  mutant $1: $mutate_err"; mutate_bad_o=1; }
+  chmod +x "$orepo/bin/$1"
+}
+mutate_o deploy-nogitcfg.sh 's|^if \[ ! -e "${__gitconfig}" \] && \[ ! -L "${__gitconfig}" \]; then$|if false; then|'
+mutate_o deploy-clobber-gitcfg.sh 's|^if \[ ! -e "${__gitconfig}" \] && \[ ! -L "${__gitconfig}" \]; then$|if true; then|'
+mutate_o deploy-clobber-broken-gitcfg.sh 's|^if \[ ! -e "${__gitconfig}" \] && \[ ! -L "${__gitconfig}" \]; then$|if [ ! -e "${__gitconfig}" ]; then|'
+check "the ~/.gitconfig controls really differ from deploy.sh" "$mutate_bad_o"
+
+home_o_c1="$sandbox/home_o_c1"; mkdir -p "$home_o_c1/.config"
+run "$orepo/bin/deploy-nogitcfg.sh" "$home_o_c1"; rc_o_c1=$?
+check "control: without the creation block, a missing ~/.gitconfig is not created" \
+  "$(if [ "$rc_o_c1" -eq 0 ] && [ ! -e "$home_o_c1/.gitconfig" ] && [ ! -L "$home_o_c1/.gitconfig" ]
+     then echo 0; else echo 1; fi)"
+
+home_o_c2="$sandbox/home_o_c2"; mkdir -p "$home_o_c2/.config"
+printf '[user]\n\tname = keep-me\n' >"$home_o_c2/.gitconfig"
+run "$orepo/bin/deploy-clobber-gitcfg.sh" "$home_o_c2"; rc_o_c2=$?
+check "control: without the absence check, an existing ~/.gitconfig would be overwritten" \
+  "$(if [ "$rc_o_c2" -eq 0 ] && ! grep -qF 'keep-me' "$home_o_c2/.gitconfig"
+     then echo 0; else echo 1; fi)"
+
+home_o_c3="$sandbox/home_o_c3"; mkdir -p "$home_o_c3/.config"
+o_c3_missing="$sandbox/o_c3-missing.gitconfig"
+ln -s "$o_c3_missing" "$home_o_c3/.gitconfig"
+run "$orepo/bin/deploy-clobber-broken-gitcfg.sh" "$home_o_c3"; rc_o_c3=$?
+check "control: without ! -L, a broken ~/.gitconfig symlink target would be created" \
+  "$(if [ "$rc_o_c3" -eq 0 ] && [ -f "$o_c3_missing" ]
+     then echo 0; else echo 1; fi)"
+
 exit "$fail"
