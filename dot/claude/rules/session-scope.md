@@ -1,6 +1,6 @@
 ## session のスコープのルール
 
-session のスコープは起動した cwd の repo（linked worktree ならその worktree）。**明示指示なしに外へ書き込まない**（別 repo・別 `.worktrees/<name>`・main checkout へ波及させない）。理由: レビューと履歴を迂回し、`~/.claude/` は main への symlink のため未 commit のまま全 session へ波及し、並行作業の巻き込みや git 二重チェックアウト破綻を招くため。
+session のスコープは起動した cwd の repo（linked worktree ならその worktree）。**明示指示なしに外へ書き込まない**（別 repo・別 `.worktrees/<name>`・main checkout へ波及させない）。理由: レビューと履歴を迂回し、`~/.claude/` の展開物（`settings.json` 以外）は main への symlink のため未 commit のまま全 session へ波及し、並行作業の巻き込みや git 二重チェックアウト破綻を招くため。
 
 - **例外**: `/tmp`・scratchpad、system prompt 指定の Claude Code 管理領域（auto-memory 等）、read-only 参照（§3）。
 - **dotrc harness**: `~/.claude/` 展開物の変更は dotrc session で自 checkout の `dot/claude/` を編集する（他 repo では編集せず `gh-issue-file` で起票、依頼時は `harness-from-feedback`。委譲せず `spin-off-session` で切り出す）。

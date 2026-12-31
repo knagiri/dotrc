@@ -89,9 +89,11 @@ permission rule の置き場所は 3 つあり、伝播の経路がそれぞれ�
 
 | 置き場所 | 伝播経路 | 何を置くか |
 |---|---|---|
-| `~/.claude/settings.json`（dotrc の `dot/claude/settings.json`） | dotrc の git 管理下だが、効くのは `bin/deploy.sh` が張る symlink 経由（[dotrc-deploy.md](./dotrc-deploy.md) §2 参照）。linked worktree で編集しても、そのまま委譲先には効かない | 複数 repo で使うもの |
+| `~/.claude/settings.json`（共通元は dotrc の `dot/claude/settings.json`） | `bin/dotrc-settings-sync` により、main checkout の共通設定とマシンローカルの overlay から実ファイルとして生成される（[dotrc-deploy.md](./dotrc-deploy.md) §2〜§3）。`dot/claude/settings.json` を編集しても、`bin/deploy.sh`・`bin/dotrc-settings-sync` または main working tree の既定ブランチでの `githooks/post-merge` による同期まで live には反映されない。`bin/deploy.sh` と `--repo` 無しの `bin/dotrc-settings-sync` は共通設定を main checkout からしか読まないため、linked worktree での編集は main checkout へ統合して同期するまで live に反映されない | 複数 repo で使う共通設定 |
 | `<repo>/.claude/settings.json` | **repo の git 管理下**。branch を checkout すれば載る | repo 固有で、worktree へ伝播させたいもの |
 | `<repo>/.claude/settings.local.json` | 管理外 | その checkout 限りの一時的なもの |
+
+Claude Code によって `~/.claude/settings.json`（live）へ書き込まれた変更はその場で効き、次の同期でマシンローカルの overlay へ取り込まれるため、共通設定（`dot/claude/settings.json`）は汚れない。合成規則や状態ファイルなどの詳細は `dotrc/docs/design/machine-local-config-overlay.md` と `dotrc/bin/dotrc-settings-sync` のヘッダを参照する。
 
 `git worktree add` は branch を checkout するだけなので、git 管理外の `settings.local.json` は
 新しい worktree に一切載らない。そして UI の「don't ask again」が書き込む先はこの
@@ -101,9 +103,8 @@ permission rule の置き場所は 3 つあり、伝播の経路がそれぞれ�
 人間が同席していれば承認プロンプトはその場で捌けるが、background 委譲先は人間不在で走るので
 そこで固まる。しかも承認は代理できない（cross-session permission laundering）ため、回収に
 人手が要る。したがって**委譲先でも要る定型の検証コマンド**（テスト実行、`git fetch origin` 等）の
-rule は、tracked な置き場所へ昇格させる（複数 repo で使うなら `~/.claude/settings.json` = dotrc の
-`dot/claude/settings.json`、repo 固有なら `<repo>/.claude/settings.json`。振り分けは上の表の
-とおり）。その checkout 限りの実験や、ローカルのパスに依存する許可は local に残してよい
+rule は、tracked な置き場所へ昇格させる（複数 repo で使うなら dotrc の `dot/claude/settings.json`、
+repo 固有なら `<repo>/.claude/settings.json`。振り分けは上の表のとおり）。その checkout 限りの実験や、ローカルのパスに依存する許可は local に残してよい
 （他人の checkout では dead rule になるだけで、伝播させる価値が無いため）。
 
 ### skill の `allowed-tools` と `Skill(name)` allow
