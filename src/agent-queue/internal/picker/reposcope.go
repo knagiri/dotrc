@@ -1,6 +1,9 @@
 package picker
 
 import (
+	"errors"
+	"io/fs"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -10,13 +13,19 @@ import (
 
 // repoKey identifies the repository a cwd belongs to by an id its main checkout
 // and every one of its linked worktrees share: the absolute --git-common-dir,
-// which is "<repo>/.git" for all of them. "" means cwd is not inside a git repo
-// (or git is unavailable) -- the caller treats that as "cannot scope by repo".
+// which is "<repo>/.git" for all of them. When cwd does not exist on disk
+// (os.Stat reports fs.ErrNotExist, e.g. a reaped worktree), repoKey walks up to
+// the nearest existing ancestor before running git, so "<repo>/.worktrees/<name>"
+// resolves through "<repo>/.worktrees" to the same "<repo>/.git". Other stat
+// errors (such as permission failures) do not walk up and are left to git. ""
+// means cwd (or its nearest existing ancestor) is not inside a git repo, or git
+// failed -- the caller treats that as "cannot scope by repo".
 func repoKey(cwd string) string {
 	if cwd == "" {
 		return ""
 	}
-	out, err := exec.Command("git", "-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir").Output()
+	dir := existingAncestor(cwd)
+	out, err := exec.Command("git", "-C", dir, "rev-parse", "--path-format=absolute", "--git-common-dir").Output()
 	if err != nil {
 		return ""
 	}
@@ -25,6 +34,30 @@ func repoKey(cwd string) string {
 		return ""
 	}
 	return filepath.Clean(key)
+}
+
+// existingAncestor returns path unchanged when os.Stat succeeds or fails for a
+// reason other than fs.ErrNotExist. When path does not exist, it walks up
+// parent directories until it reaches an existing entry, a non-ErrNotExist
+// error, or the root of the path.
+func existingAncestor(path string) string {
+	if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+		return path
+	}
+	dir := filepath.Clean(path)
+	if dir == path {
+		dir = filepath.Dir(dir)
+	}
+	for {
+		if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return dir
+		}
+		dir = parent
+	}
 }
 
 // repoKeyCache memoizes repoKey per cwd. The picker resolves a key for every
