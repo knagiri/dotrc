@@ -20,6 +20,12 @@ import (
 // errors (such as permission failures) do not walk up and are left to git. ""
 // means cwd (or its nearest existing ancestor) is not inside a git repo, or git
 // failed -- the caller treats that as "cannot scope by repo".
+//
+// Because existingAncestor does not verify whether the reached ancestor belongs
+// to the same repository as the deleted cwd, ancestor traversal can cross
+// repository boundaries: a deleted nested repository or sibling worktree
+// located inside another git repository's tree resolves to that outer
+// repository's key.
 func repoKey(cwd string) string {
 	if cwd == "" {
 		return ""
@@ -39,7 +45,9 @@ func repoKey(cwd string) string {
 // existingAncestor returns path unchanged when os.Stat succeeds or fails for a
 // reason other than fs.ErrNotExist. When path does not exist, it walks up
 // parent directories until it reaches an existing entry, a non-ErrNotExist
-// error, or the root of the path.
+// error, or the root of the path. path is expected to be absolute; if a
+// non-existent relative path is passed, filepath.Dir walks up to "." (the
+// process's working directory) and stops there.
 func existingAncestor(path string) string {
 	if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
 		return path

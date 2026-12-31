@@ -125,6 +125,9 @@ func TestRepoKey_ReapedCwd(t *testing.T) {
 		if got := repoKey(underFile); got != "" {
 			t.Errorf("repoKey(%q) = %q, want empty", underFile, got)
 		}
+		if got := existingAncestor(underFile); got != underFile {
+			t.Errorf("existingAncestor(%q) = %q, want unchanged %q", underFile, got, underFile)
+		}
 	})
 
 	t.Run("non-not-exist error (permission denied) does not climb", func(t *testing.T) {
@@ -156,6 +159,28 @@ func TestRepoKey_ReapedCwd(t *testing.T) {
 		}
 		if got := repoKey(loop); got != "" {
 			t.Errorf("repoKey(%q) = %q, want empty", loop, got)
+		}
+	})
+
+	t.Run("deleted nested repo resolves to outer repo key", func(t *testing.T) {
+		inner := filepath.Join(repo, "nested-repo")
+		if err := os.MkdirAll(inner, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command("git", "-C", inner, "init", "-q").CombinedOutput(); err != nil {
+			t.Fatalf("git init nested: %v: %s", err, out)
+		}
+		innerWant := filepath.Join(inner, ".git")
+		if got := repoKey(inner); got != innerWant {
+			t.Fatalf("repoKey(%q) before removal = %q, want %q", inner, got, innerWant)
+		}
+		if err := os.RemoveAll(inner); err != nil {
+			t.Fatal(err)
+		}
+		// Intentional consequence of resolving missing paths via the nearest
+		// existing ancestor without repository-boundary tracking.
+		if got := repoKey(inner); got != want {
+			t.Errorf("repoKey(%q) = %q, want outer %q", inner, got, want)
 		}
 	})
 }
